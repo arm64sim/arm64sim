@@ -869,6 +869,14 @@ __attribute__((constructor)) static void shim_mtllib_setup(void)
 	_dyld_register_func_for_add_image(shim_mtllib_added);
 }
 
+// mprotect over the host pages holding [p, p + len) of code being patched: 16 KB ones on Apple silicon under Asahi,
+// where a start on a 4 KB boundary is refused (EINVAL) and the patch was never made
+static int protect_code(const void* p, size_t len, int prot)
+{
+	uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE), a = (uintptr_t) p & ~(pg - 1), e = ((uintptr_t) p + len + pg - 1) & ~(pg - 1);
+	return mprotect((void*) a, e - a, prot);
+}
+
 // x86Sim: colour attachments read in fragment shaders (framebuffer fetch) in device builds. Every iPhone GPU can read
 // the render target, so a device build may do it without asking (Rive's renderer in a device build always does).
 // The simulator runtime's compiler refuses such a function: MTLCompilerObject::runFragmentPasses passes a flag from
@@ -906,13 +914,12 @@ static void shim_mtlc_added(const struct mach_header* mh, intptr_t slide)
 		fprintf(stderr, "simshim: MTLCompiler render-target read flag: %d matches, not patched\n", hits);
 		return;
 	}
-	uintptr_t page = (uintptr_t) hit & ~(uintptr_t) 4095;
-	if (mprotect((void*) page, 4096, PROT_READ | PROT_WRITE) != 0) {
+	if (protect_code(hit, 4, PROT_READ | PROT_WRITE) != 0) {
 		fprintf(stderr, "simshim: MTLCompiler render-target read flag: mprotect %d\n", errno);
 		return;
 	}
 	*hit = 0x52800024u;  // mov w4, #1
-	mprotect((void*) page, 4096, PROT_READ | PROT_EXEC);
+	protect_code(hit, 4, PROT_READ | PROT_EXEC);
 	// The runtime's code is translated ahead of time, and the translator finds an AOT block to drop only by its first
 	// instruction: invalidate from up to 4 KB before the patch, so the block holding it (it starts after the last
 	// branch before it) is dropped too, not only blocks that start at the patched instruction.
@@ -1166,11 +1173,10 @@ __attribute__((constructor)) static void shim_wb_init(void)
 	uint32_t* insn = (uint32_t*)((uintptr_t)mh + (0x10001a4f4 - 0x100000000));
 	uint32_t* insn2 = (uint32_t*)((uintptr_t)mh + (0x10001a4a0 - 0x100000000));
 	if (*insn != 0x08dffd17u || *insn2 != 0x52800088u) { fprintf(stderr, "simshim: wakeboardd run check not found (%#x %#x)\n", *insn, *insn2); return; }
-	uintptr_t page = (uintptr_t)insn2 & ~(uintptr_t)4095;
-	if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE) != 0) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
+	if (protect_code(insn2, (uintptr_t)(insn + 1) - (uintptr_t)insn2, PROT_READ | PROT_WRITE) != 0) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
 	*insn = 0x52800037u;    // mov w23, #1
 	*insn2 = 0x528000e8u;   // mov w8, #7
-	mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+	protect_code(insn2, (uintptr_t)(insn + 1) - (uintptr_t)insn2, PROT_READ | PROT_EXEC);
 	sys_icache_invalidate(insn2, 0x60);
 	fprintf(stderr, "simshim: wakeboardd always runs its compositor\n");
 }
@@ -1252,11 +1258,10 @@ __attribute__((constructor)) static void shim_sfb_init(void)
 		fprintf(stderr, "simshim: SurfBoard headset blank not found (%#x %#x): kept\n", *insn, *insn2);
 		return;
 	}
-	uintptr_t page = (uintptr_t)insn2 & ~(uintptr_t)4095;
-	if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE) != 0) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
+	if (protect_code(insn2, (uintptr_t)(insn + 1) - (uintptr_t)insn2, PROT_READ | PROT_WRITE) != 0) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
 	*insn = 0xd65f03c0u;   // ret
 	*insn2 = 0xd65f03c0u;  // ret
-	mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+	protect_code(insn2, (uintptr_t)(insn + 1) - (uintptr_t)insn2, PROT_READ | PROT_EXEC);
 	sys_icache_invalidate(insn2, 0x848);
 	fprintf(stderr, "simshim: SurfBoard never blanks the headset (simulator display stays on)\n");
 }

@@ -29,6 +29,7 @@ extern xpc_connection_t x86_xpc_connection_create_mach_service(const char* name,
 extern id<MTLDevice> VKMTLCreateSystemDefaultDevice(void);
 extern NSArray* VKMTLCopyAllDevices(void);
 extern int VKMTLRebind(const char* image_name_part, void* real, void* ours);
+extern int VKMTLProtect(const void* p, size_t len, int prot);
 extern void VKMTLSocketAddress(struct sockaddr_un* a);
 
 #define RT_MTLSIMIMPL "/System/Library/PrivateFrameworks/MTLSimImplementation.framework/MTLSimImplementation"
@@ -70,8 +71,7 @@ static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 // to ours ("ldr x16, #8; br x16; .quad ours"), in this process only (the cache's text is a private mapping).
 static int patch_entry(void* fn, void* ours) {
 	if (!fn || !ours) return 0;
-	uintptr_t page = (uintptr_t)fn & ~(uintptr_t)4095;
-	if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE) != 0) {
+	if (VKMTLProtect(fn, 16, PROT_READ | PROT_WRITE) != 0) {
 		fprintf(stderr, "metalhostd: cannot make %p writable: %d\n", fn, errno);
 		return 0;
 	}
@@ -79,7 +79,7 @@ static int patch_entry(void* fn, void* ours) {
 	w[0] = 0x58000050u;  // ldr x16, #8
 	w[1] = 0xd61f0200u;  // br x16
 	memcpy(&w[2], &ours, sizeof(ours));
-	mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+	VKMTLProtect(fn, 16, PROT_READ | PROT_EXEC);
 	sys_icache_invalidate(fn, 16);
 	return 1;
 }

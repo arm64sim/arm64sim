@@ -2780,6 +2780,13 @@ NSArray* VKMTLCopyAllDevices(void) {
 // Points every GOT entry of `image_name_part` images that holds `real` at `ours` (the images bind
 // MTLCreateSystemDefaultDevice from Metal.framework; chained fixups are resolved at load, so a scan for the
 // bound value finds them).
+// mprotect over the host pages holding [p, p + len): 16 KB ones on Apple silicon under Asahi, where a start on a 4 KB
+// boundary is refused (EINVAL) and a patch made that way was never made
+int VKMTLProtect(const void* p, size_t len, int prot) {
+	uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE), a = (uintptr_t)p & ~(pg - 1), e = ((uintptr_t)p + len + pg - 1) & ~(pg - 1);
+	return mprotect((void*)a, e - a, prot);
+}
+
 int VKMTLRebind(const char* image_name_part, void* real, void* ours) {
 	int patched = 0;
 	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -2801,8 +2808,7 @@ int VKMTLRebind(const char* image_name_part, void* real, void* ours) {
 				size_t n = sect[s].size / sizeof(void*);
 				for (size_t k = 0; k < n; k++) {
 					if (p[k] != real) continue;
-					uintptr_t page = (uintptr_t)&p[k] & ~(uintptr_t)4095;
-					mprotect((void*)page, 8192, PROT_READ | PROT_WRITE);
+					VKMTLProtect(&p[k], sizeof(void*), PROT_READ | PROT_WRITE);
 					p[k] = ours;
 					patched++;
 				}
