@@ -914,6 +914,13 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     ] {
         child.put(k, v.clone());
     }
+    // Where the runtime's dyld cache is, as CoreSimulator tells every simulator process: logd_helper harvests the
+    // cache's format strings from there into uuidtext/dsc (without them `log show` printed "<compose failure [shared
+    // UUID]>"), and Darling's mldr reserves the cache's range for the processes that have it. libarm64jit gives the
+    // same to the code it translates; code the host runs natively has only this.
+    if !crate::aot::TRANSLATED {
+        child.put("DYLD_SHARED_CACHE_DIR", format!("{rt}/System/Library/Caches/com.apple.dyld/"));
+    }
     let mut sim = child.clone();
     for (k, v) in [("DYLD_ROOT_PATH", &rt), ("IPHONE_SIMULATOR_ROOT", &rt), ("SIMULATOR_ROOT", &rt), ("IPHONE_SHARED_RESOURCES_DIRECTORY", &home), ("SIMULATOR_SHARED_RESOURCES_DIRECTORY", &home)] {
         sim.put(k, v.clone());
