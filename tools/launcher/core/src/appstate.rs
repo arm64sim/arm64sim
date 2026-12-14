@@ -282,14 +282,17 @@ fn launchd_log_at(inst: &Instance, state: &std::path::Path, prefix: &std::path::
 /// The newest abort line in a file: simshim's records ("<time> abort_with_reason namespace 1 code 0x2a: ...") or the
 /// translator's ("_abort_with_payload: namespace 6 code 0x4: Symbol not found: ... (lr 0x...)"). The translator's own
 /// fatal message ("translator fatal: dynarmic assertion failed: ...") comes first: it is why that process died.
+const CRASH_LABEL: &str = if crate::aot::TRANSLATED { "translator" } else { "crash" };
+
 fn abort_line(text: &str) -> Option<String> {
     if let Some(l) = text.lines().filter_map(|l| l.split_once("translator fatal: ")).next_back() {
         return Some(format!("translator: {}", l.1.trim()));
     }
     // a fault, exception or signal no guest handler took (SIGSEGV / SIGBUS / SIGTRAP; one sent by kill), or a fault in
-    // native code
+    // native code. Without a translator (an arm64 host) Darling's signal handler writes the record: a crash, not the
+    // translator's
     if let Some(l) = text.lines().find(|l| ["guest fault at pc", "fatal native fault", "guest exception ", "no guest action: default action"].iter().any(|m| l.contains(m))) {
-        return Some(format!("translator: {}", l.trim()));
+        return Some(format!("{}: {}", CRASH_LABEL, l.trim()));
     }
     let l = text.lines().rev().find(|l| (l.contains("abort_with_payload") || l.contains("abort_with_reason")) && l.contains("namespace"))?;
     let i = l.find("namespace")?;
@@ -694,13 +697,16 @@ mod tests {
         );
         assert_eq!(
             abort_line("jitcache: loaded\nguest fault at pc 0x1e674be84 cache (signal 11): no guest handler, killing pid 1944\n").as_deref(),
-            Some("translator: guest fault at pc 0x1e674be84 cache (signal 11): no guest handler, killing pid 1944")
+            Some(format!("{CRASH_LABEL}: guest fault at pc 0x1e674be84 cache (signal 11): no guest handler, killing pid 1944").as_str())
         );
         assert_eq!(
             abort_line("signal 11 sent by pid 0 (code 0), no guest action: default action\n").as_deref(),
-            Some("translator: signal 11 sent by pid 0 (code 0), no guest action: default action")
+            Some(format!("{CRASH_LABEL}: signal 11 sent by pid 0 (code 0), no guest action: default action").as_str())
         );
-        assert_eq!(abort_line("fatal native fault (rip not in JIT code): killing pid 7\n").as_deref(), Some("translator: fatal native fault (rip not in JIT code): killing pid 7"));
+        assert_eq!(
+            abort_line("fatal native fault (rip not in JIT code): killing pid 7\n").as_deref(),
+            Some(format!("{CRASH_LABEL}: fatal native fault (rip not in JIT code): killing pid 7").as_str())
+        );
     }
 
     /// a pooled phone handed on after an "apps" reset keeps its boot and launchd's log: the last holder's crash of an
