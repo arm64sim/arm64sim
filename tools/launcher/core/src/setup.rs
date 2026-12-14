@@ -266,8 +266,21 @@ pub fn checks() -> Vec<Check> {
     let missing: Vec<&str> = ["sse4_1", "popcnt", "cx16"].into_iter().filter(|f| !flags.contains(f)).collect();
     let model = cpu.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split(':').nth(1)).unwrap_or("").trim().to_string();
     let cores = cpu.lines().filter(|l| l.starts_with("processor")).count();
-    v.push(if std::env::consts::ARCH != "x86_64" {
-        check("Processor", Level::Fail, format!("{} (x86-64 needed)", std::env::consts::ARCH), "x86Sim runs on 64-bit Intel and AMD processors.")
+    v.push(if std::env::consts::ARCH == "aarch64" {
+        // arm64sim: the runtime's code runs natively. Apple builds it for its own CPUs; what it needs is what the
+        // translator gives it on x86-64 (an M1's LSE/LSE2, LRCPC, FP16, JSCVT, CRC32, AES/SHA1/SHA256/PMULL, sysctl_hw.c in
+        // Darling's xnu), here by their names in /proc/cpuinfo
+        let have: Vec<&str> = cpu.lines().find(|l| l.starts_with("Features")).map(|l| l.split_whitespace().collect()).unwrap_or_default();
+        let missing: Vec<&str> = ["atomics", "uscat", "lrcpc", "fphp", "asimdhp", "jscvt", "crc32", "aes", "sha1", "sha2", "pmull"].into_iter().filter(|f| !have.contains(f)).collect();
+        let model = read("/proc/device-tree/model").trim_end_matches('\0').trim().to_string();
+        let model = if model.is_empty() { "arm64".to_string() } else { model };
+        if !missing.is_empty() {
+            check("Processor", Level::Fail, format!("{model}: no {}", missing.join(", ")), "The simulator's code needs the CPU features of an Apple M1 or later.")
+        } else {
+            check("Processor", if cores >= 4 { Level::Ok } else { Level::Warn }, format!("{model}, {cores} cores"), if cores >= 4 { "" } else { "4 or more cores recommended." })
+        }
+    } else if std::env::consts::ARCH != "x86_64" {
+        check("Processor", Level::Fail, format!("{} (x86-64 or arm64 needed)", std::env::consts::ARCH), "x86Sim runs on 64-bit Intel and AMD processors, Arm64Sim on arm64 ones.")
     } else if !missing.is_empty() {
         check("Processor", Level::Fail, format!("{model}: no {}", missing.join(", ")), "The translator needs SSE4.1, POPCNT and CMPXCHG16B (any x86-64 CPU since about 2009).")
     } else {
