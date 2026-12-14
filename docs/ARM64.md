@@ -29,6 +29,8 @@ arm64 host runs them natively under Darling's aarch64 build:
 | File watches (`EVFILT_VNODE`) work | darling-xnu `base.c` `__linux_syscall` (variadic, as declared); libkqueue `vnode.c` (each architecture's inotify numbers) | Darwin's arm64 ABI passes variadic arguments on the stack, and libkqueue used x86-64's numbers. Every watch failed with EINVAL, so no process got a memory warning (`x86sim memwarn`, jetsam) |
 | A Darwin `svc #0x80` from the shared cache (IOKit's `iokit_user_client_trap`) is answered as XNU would | mldr `trap_darwin_svc` (a seccomp filter on the cache's range); darling-xnu `sigexc.c` `emulate_darwin_svc` | An arm64 kernel would run it as Linux syscall x8. libarm64jit does the same on x86-64 |
 | `DYLD_SHARED_CACHE_DIR` in the device's environment | core `mksimdevice.rs` | CoreSimulator sets it; libarm64jit adds it on x86-64. logd_helper needs it to harvest the cache's strings (`log show`) and mldr to reserve the cache's range |
+| An app's own `DYLD_*` (`X86SIM_A64_GENV_<NAME>`) reaches it as `NAME` | mldr `apply_guest_env` | libarm64jit does it on x86-64. launchd_sim forces the device's `DYLD_INSERT_LIBRARIES` on every job; without this, `x86sim launch --env`, simctl launch's environment and `x86sim test`'s injection never arrived |
+| `mach_vm_map`'s alignment mask is honoured on the MIG path | darlingserver `memory.c` (`x86sim_vm_map_external`) | libarm64jit aligns the mapping first on x86-64. JavaScriptCore's structure heap (512 MB, 512 MB-aligned) asserted: Safari and every WKWebView died with SIGTRAP at their first web view |
 | `host/simhost/simhost` is universal (x86_64 + arm64) | `build/mac-build-simhost.sh` | It runs on the host under Darling |
 | Honeykrisp's `hk_enable_vertex_pipeline_stores_atomics` | mtlvk `gpus.rs` | metal2vulkan's floor needs vertexPipelineStoresAndAtomics |
 | The Processor check accepts arm64 with the features the runtimes use | core `setup.rs` | |
@@ -43,6 +45,7 @@ MacBook Pro M1 Pro, Fedora Asahi (kernel 7.3, 16 KB pages), Mesa 26.2.8 (Honeykr
   face or room.
 - `mtlvk selftest` and `selftest-compute` pass on the GPU, and every GPU buffer is shared by udmabuf (none copied).
 - `x86sim log show` decodes the shared cache's messages; launchd's job run times are right.
+- Safari opens a page (example.com). `x86sim memwarn` reaches SpringBoard and the daemons that watch for it.
 
 ## Checked and not a gap
 
@@ -71,7 +74,8 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 ## Known gaps
 
-- Safari dies with SIGTRAP at launch.
+- A native process's crash leaves no backtrace: `x86sim logs` and `app-state` report the signal, but on x86-64 the
+  translator's log carries the registers and frames, and nothing writes them here.
 
 ## Keeping up with x86Sim
 
