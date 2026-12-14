@@ -73,5 +73,5 @@ for t in clang clang++ ld.lld ld64.lld llvm-ar llvm-nm llvm-ranlib llvm-strip ll
 done
 clang --version | head -1
 # Darling's fseventsd (fanotify) includes <linux/types.h> with Darling's include path, which misses Debian's multiarch
-# asm/ dir (Arch and Fedora have /usr/include/asm)
-[ -e /usr/include/asm ] || ln -s x86_64-linux-gnu/asm /usr/include/asm
+# asm/ dir (Arch and Fedora have /usr/include/asm); the multiarch triplet is the machine's (x86_64- or aarch64-linux-gnu)
+[ -e /usr/include/asm ] || ln -s "$(uname -m)-linux-gnu/asm" /usr/include/asm
