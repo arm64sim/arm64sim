@@ -372,8 +372,9 @@ fn busy_reason(runtimes: &[PathBuf]) -> Option<String> {
     (queued > 0).then(|| format!("{queued} app install(s) still being translated"))
 }
 
+/// No pre-translate pass on its own: X86SIM_NO_AUTO_AOT=1, or a host that runs the code natively (aot::TRANSLATED)
 fn no_auto_env() -> bool {
-    std::env::var_os("X86SIM_NO_AUTO_AOT").is_some_and(|v| v == "1")
+    !aot::TRANSLATED || std::env::var_os("X86SIM_NO_AUTO_AOT").is_some_and(|v| v == "1")
 }
 
 fn read_progress(p: &aot::Paths) -> Option<aot::Progress> {

@@ -1044,7 +1044,7 @@ impl Boot {
     /// command may start: `upkeep_wait` (a phone taken from a pool puts it off, X86SIM_AOT_POOL_WAIT).
     fn aot_upkeep(&self, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> Option<std::thread::JoinHandle<()>> {
         let aot = crate::aot::bin();
-        if !is_exec(&aot) {
+        if !crate::aot::TRANSLATED || !is_exec(&aot) {
             return None;
         }
         // the installed translator must key its cache as x86sim aot names the image (core key.rs): said at once

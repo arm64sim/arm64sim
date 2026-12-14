@@ -173,7 +173,7 @@ fn runtime_item(r: &crate::host::Runtime, aot: bool) -> Item {
             "Fetch it again (x86sim runtime fetch BUILD) or delete it (x86sim runtime delete BUILD).",
         );
     }
-    if !aot {
+    if !aot || !crate::aot::TRANSLATED {
         return item(name, Level::Ok, format!("{} installed", r.build), "");
     }
     let p = crate::aot::Paths::new(&r.jc);

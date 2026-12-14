@@ -124,7 +124,7 @@ pub fn app_aot_mode() -> AppAot {
 /// The device's AOT cache dir and how installs update it (None: they don't)
 fn app_aot_jc(dev: &Path) -> Option<(PathBuf, AppAot)> {
     let mode = app_aot_mode();
-    if mode == AppAot::Off {
+    if mode == AppAot::Off || !crate::aot::TRANSLATED {
         return None;
     }
     Dev::new(dev).sim_env("X86SIM_A64_JITCACHE_DIR").map(|j| (PathBuf::from(j), mode))

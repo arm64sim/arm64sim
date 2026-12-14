@@ -99,6 +99,12 @@ pub fn set_bin(exe: PathBuf) {
     let _ = SELF_BIN.set(exe);
 }
 
+/// Whether this host translates the simulator's arm64 code: an x86-64 host does (libarm64jit, the AOT image and JIT
+/// cache of each runtime). An arm64 host runs it natively under Darling (arm64sim, docs/ARM64.md): there is nothing to
+/// pre-translate, so the boot's AOT upkeep, the hub's automatic runs, the install-time app tier and the AOT lines of
+/// the checks are off.
+pub const TRANSLATED: bool = cfg!(target_arch = "x86_64");
+
 /// The x86sim program: the running one ([`set_bin`]), beside the running one (a build in place), else the repo's build
 pub fn bin() -> PathBuf {
     if let Some(b) = SELF_BIN.get() {
