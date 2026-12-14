@@ -198,6 +198,10 @@ and the one a running device renders on.
   still render through. mtlvk writes the device it chose next to its socket (`mtlvk<key>.gpu`), which is how a
   start finds a helper on the same GPU and how a running device's GPU is shown (`phones_list`'s `gpu_name`, the
   hub's device list and overview).
+- **Driver options** (`gpus.rs` `DRIVER_OPTIONS`): mtlvk sets the Mesa driconf options the floor needs in its own
+  environment, unless already set. Honeykrisp (Apple M-series GPUs on Asahi Linux) reports
+  `vertexPipelineStoresAndAtomics` only with `hk_enable_vertex_pipeline_stores_atomics=true`; without it the GPU is
+  below the floor and phones draw on lavapipe.
 - **Lifetime**: an mtlvk's users are the other devices whose darlingservers or booting `x86sim-boot` processes name
   its resolved socket path in their environment (each device once, by its prefix); it is stopped only when none is left. Stopping a device starts
   no mtlvk.
@@ -234,6 +238,7 @@ paths that the driver accepts:
    Setup page checks it on AMD) and a range within udmabuf's `size_limit_mb`. `MTLVK_UDMABUF=0` turns it off,
    `MTLVK_UDMABUF=<path>` names another device node. On RADV a texture over an imported IOSurface is used in place
    instead of being copied into an image of the runtime's own (our metal2vulkan fork).
+   Ranges are whole host pages (`sysconf(_SC_PAGESIZE)`: 16 KB on Apple silicon); udmabuf refuses anything else.
 3. **Mirrored**: where both are refused, mtlvk keeps a buffer of its own and copies the guest's bytes in and out
    around each command buffer. This works everywhere and is slow (mtlvk then spends most of its time in `memmove`).
 
