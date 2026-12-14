@@ -12,12 +12,16 @@ X=$(cd "$(dirname "$0")/.." && pwd)
 W=$X/tools/launcher/web
 T=${X86SIM_WEB_TOOLS:-$HOME/.cache/x86sim/web-tools}
 TW_VERSION=4.3.5
-TW_SHA256=e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc
+# the release's sha256sums.txt, per machine
+case $(uname -m) in
+aarch64 | arm64) TW_ARCH=arm64 TW_SHA256=ffcd0d21dbd7c605dc12743ff0c0b47debc963c86b399674084c1c8f2c96ecad ;;
+*) TW_ARCH=x64 TW_SHA256=e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc ;;
+esac
 mkdir -p "$T/bin"
 # Tailwind's standalone CLI (no Node), checked against its release checksum
-tw=$T/bin/tailwindcss-$TW_VERSION
+tw=$T/bin/tailwindcss-$TW_VERSION-$TW_ARCH
 if [ ! -x "$tw" ]; then
-	curl -fsSL -o "$tw.part" "https://github.com/tailwindlabs/tailwindcss/releases/download/v$TW_VERSION/tailwindcss-linux-x64"
+	curl -fsSL -o "$tw.part" "https://github.com/tailwindlabs/tailwindcss/releases/download/v$TW_VERSION/tailwindcss-linux-$TW_ARCH"
 	echo "$TW_SHA256  $tw.part" | sha256sum -c --quiet
 	chmod +x "$tw.part"
 	mv "$tw.part" "$tw"
