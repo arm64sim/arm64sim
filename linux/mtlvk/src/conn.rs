@@ -794,7 +794,12 @@ impl State {
     }
 }
 
-const PAGE: u64 = 4096;
+/// The host's page: mmap offsets and udmabuf ranges are in whole pages (4 KB on x86-64, 16 KB on Apple silicon)
+fn page() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // SAFETY: sysconf reads a constant of the system
+    *P.get_or_init(|| u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|p| p.is_power_of_two()).unwrap_or(4096))
+}
 static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// x86Sim: smallest render target (in pixels) drawn in VRAM (MTLVK_VRAM_MIN_PIXELS, default 1,000,000: the screen
 /// and the compositor's full-size passes). Smaller surfaces stay in their host pages: iconservicesagent's icons
@@ -1344,9 +1349,10 @@ impl State {
                 self.buf_keys.insert(id, (st.st_dev as u64, st.st_ino as u64, off));
             }
         }
-        let map_off = off & !(PAGE - 1);
+        let page = page();
+        let map_off = off & !(page - 1);
         let delta = off - map_off;
-        let map_len = ((delta + length.max(1) + PAGE - 1) & !(PAGE - 1)) as usize;
+        let map_len = ((delta + length.max(1) + page - 1) & !(page - 1)) as usize;
         // SAFETY: mapping a memfd we were given.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), map_off as libc::off_t) };
         if base == libc::MAP_FAILED {
