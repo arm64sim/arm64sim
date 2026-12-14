@@ -22,31 +22,48 @@ arm64 host runs them natively under Darling's aarch64 build:
 | Darwin TSD reads (`mrs TPIDRRO_EL0`, which reads 0 on Linux) are rewritten when they fault | darling-xnu `sigexc.c` (`rewrite_arm64_tsd_fault`); mldr `tsd_rewrite.h` for the main image and dyld | Code dyld_sim maps is rewritten lazily, at its first fault |
 | `executable_boothash` in apple[] | mldr `stack.c` | iOS 27's libmalloc traps launchd_sim without it |
 | A simulator program's Linux task is named after it | mldr `mldr.c` (`LC_BUILD_VERSION` platform) | The launch check and jetsam find launchd_sim, SpringBoard, ... by name |
-| Host pages (16 KB) instead of 4 KB | darling-xnu mincore, madvise, vm_protect, OOL frees; mtlvk `conn.rs` `page()` | Asahi's kernel uses 16 KB pages |
+| Host pages (16 KB) instead of 4 KB | darling-xnu mincore, madvise, vm_protect, OOL frees, `hw.pagesize`; darlingserver `memory.c`; mtlvk `conn.rs` `page()`; metalhostd and simshim code patches | Asahi's kernel uses 16 KB pages. `getpagesize()` said 4096 while `vm_page_size` said 16384, and an mprotect from a 4 KB boundary fails: on tvOS metalhostd's Metal patch failed and no frame was drawn |
 | Mappings darlingserver makes in a task go below Darwin's arm64 limit | darling-xnu `__darling_mmap_place_low` | Linux places them near 2^48; vm_region refused them and CoreAnimation dropped commits (no icons or app content) |
 | No thread-group asserts in the bank code | darlingserver `bank.c` | XNU has thread groups on ARM; darlingserver has none |
-| Guest shims make Linux syscalls with arm64 numbers (`svc #0xffe9`) | `host/{simfb,simshim,openurl,fseventsd}`; libarm64jit maps them on x86-64 | An arm64 kernel runs the instruction as it is |
+| Guest shims make Linux syscalls with arm64 numbers (`svc #0xffe9`) | `host/{simfb,simshim,openurl,fseventsd}` for iOS, tvOS, watchOS and visionOS; libarm64jit maps them on x86-64 | An arm64 kernel runs the instruction as it is |
+| A Darwin `svc #0x80` from the shared cache (IOKit's `iokit_user_client_trap`) is answered as XNU would | mldr `trap_darwin_svc` (a seccomp filter on the cache's range); darling-xnu `sigexc.c` `emulate_darwin_svc` | An arm64 kernel would run it as Linux syscall x8. libarm64jit does the same on x86-64 |
+| `DYLD_SHARED_CACHE_DIR` in the device's environment | core `mksimdevice.rs` | CoreSimulator sets it; libarm64jit adds it on x86-64. logd_helper needs it to harvest the cache's strings (`log show`) and mldr to reserve the cache's range |
 | `host/simhost/simhost` is universal (x86_64 + arm64) | `build/mac-build-simhost.sh` | It runs on the host under Darling |
 | Honeykrisp's `hk_enable_vertex_pipeline_stores_atomics` | mtlvk `gpus.rs` | metal2vulkan's floor needs vertexPipelineStoresAndAtomics |
 | The Processor check accepts arm64 with the features the runtimes use | core `setup.rs` | |
 
 ## Tested
 
-MacBook Pro M1 Pro, Fedora Asahi (kernel 7.3, 16 KB pages), Mesa 26.2.8 (Honeykrisp), iOS 27.2 runtime: an iPhone 17
-Pro boots to its home screen; the home screen, Settings and Photos draw on the GPU through Metal. `mtlvk selftest` and
-`selftest-compute` pass on the GPU, and every GPU buffer is shared by udmabuf (none copied).
+MacBook Pro M1 Pro, Fedora Asahi (kernel 7.3, 16 KB pages), Mesa 26.2.8 (Honeykrisp), 27.2 runtimes:
+
+- iOS (iPhone 17 Pro): boots to its home screen; the home screen, Settings and Photos draw on the GPU through Metal.
+  A first boot stopped at 10 s or at 40 s boots normally the next time.
+- tvOS (Apple TV 4K), watchOS (Apple Watch SE 3) and visionOS (Apple Vision Pro): each boots to its home screen, watch
+  face or room.
+- `mtlvk selftest` and `selftest-compute` pass on the GPU, and every GPU buffer is shared by udmabuf (none copied).
+- `x86sim log show` decodes the shared cache's messages; launchd's job run times are right.
+
+## Checked and not a gap
+
+- Reads of the hardware counter. All 35 in iOS 27.2's shared cache are accounted for. WTF's ApproximateTime (JavaScriptCore,
+  25) calibrates the counter against mach time and scales it by `CNTFRQ_EL0`, so it agrees with `mach_absolute_time` on
+  any counter frequency. VFX's 10 read the counter only when the commpage's `USER_TIMEBASE` asks for it, and Darling
+  leaves that 0, so VFX calls the mach clock instead. After a host suspend, a process's ApproximateTime runs ahead of
+  mach time by the time suspended, as it does on a device that slept.
+
+## Fixed on both architectures
+
+These changes also fix x86-64 hosts and are candidates for upstream:
+
+- Rusage times are in mach units on mach time's clock, and an exited job has its exit time. launchd logged "ran for
+  12297698399586ms". (darling-xnu `proc_info.c`)
+- The hub no longer shows a stopped phone as starting: the boot it started is reaped, and a zombie is not counted as a
+  phone's process. (core `instance.rs`)
 
 ## Known gaps
 
-- The tvOS, watchOS and visionOS guest shims are not rebuilt yet (their simulator SDKs were not on the build machine).
-  They still make syscalls with x86_64 numbers, which are wrong on an arm64 host.
-- IOKit's `iokit_user_client_trap` is a `svc #0x80` with x16 = -100, which Linux takes as its own syscall.
-- JavaScriptCore (WTF's ApproximateTime) and VFX read the hardware counter directly. It counts the time the host spent
-  suspended, which Darling's `mach_absolute_time` (CLOCK_MONOTONIC) does not. WTF calibrates against mach time; VFX
-  sees a clock ahead by the host's total suspended time.
-- launchd_sim logs impossible run times for exited jobs ("ran for 12286872229139ms").
-- `x86sim log show` prints `<compose failure [shared UUID]>` for messages from the shared cache (no `uuidtext/dsc`).
-- An interrupted first boot can leave a device that boots to a black screen; `x86sim erase` fixes it.
+- logd's vnode watch fails at every boot (`BUG in libdispatch client: kevent add: "Invalid argument"` for a
+  `[vnode]` source, in `x86sim log show --process logd`). Not yet looked into, and not yet compared with an x86-64 host.
 
 ## Keeping up with x86Sim
 
@@ -61,7 +78,9 @@ To take an update:
    git merge main`.
 2. Submodules: in each changed one, merge x86Sim's `x86sim` branch into `arm64sim`, then commit the new pointers.
 3. Guest binaries: if x86Sim changed a shim's source, rebuild it with `build/mac-build-arm64-shims.sh <name>` (never
-   take either side's binary by hand); `host/simhost/simhost` with `build/mac-build-simhost.sh`.
+   take either side's binary by hand), for each platform it has binaries for (`X86SIM_PLATFORM=tvos|watchos|xros`; their
+   SDKs come from `build/sdk/sim-sdk.py --runtime runtimes/<dir>`); `host/simhost/simhost` with
+   `build/mac-build-simhost.sh`.
 4. Check on the arm64 host: boot a phone, open an app, `mtlvk selftest`.
 
 Keep each fork change small, gated on the architecture, and in the layer that owns the job. Most of the changes above
