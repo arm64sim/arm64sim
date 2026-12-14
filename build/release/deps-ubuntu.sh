@@ -68,7 +68,9 @@ if ! command -v clang-$LLVM_VERSION >/dev/null; then
 	bash /tmp/llvm.sh "$LLVM_VERSION"
 	apt-get install -y -q --no-install-recommends lld-$LLVM_VERSION llvm-$LLVM_VERSION-dev libclang-$LLVM_VERSION-dev
 fi
-for t in clang clang++ ld.lld ld64.lld llvm-ar llvm-nm llvm-ranlib llvm-strip llvm-objcopy llvm-config lld; do
+# (and the tools build/linux-bin/xcrun runs for lipo, otool, install_name_tool, size, objdump: build/mac-build-simhost.sh)
+for t in clang clang++ ld.lld ld64.lld llvm-ar llvm-nm llvm-ranlib llvm-strip llvm-objcopy llvm-config lld \
+	llvm-lipo llvm-otool llvm-install-name-tool llvm-size llvm-objdump; do
 	[ -x /usr/bin/$t-$LLVM_VERSION ] && ln -sfn /usr/bin/$t-$LLVM_VERSION /usr/local/bin/$t
 done
 clang --version | head -1
