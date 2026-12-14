@@ -51,6 +51,10 @@ MacBook Pro M1 Pro, Fedora Asahi (kernel 7.3, 16 KB pages), Mesa 26.2.8 (Honeykr
   any counter frequency. VFX's 10 read the counter only when the commpage's `USER_TIMEBASE` asks for it, and Darling
   leaves that 0, so VFX calls the mach clock instead. After a host suspend, a process's ApproximateTime runs ahead of
   mach time by the time suspended, as it does on a device that slept.
+- runningboardd's `memorystatus_control error: MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB(...) returned -1 22`. Apple's
+  Simulator logs it too: the simulator runs on the Mac's kernel, and XNU compiles that command (and the other jetsam
+  ones) only with `CONFIG_JETSAM`, which iOS's kernel config has and macOS's (`MASTER.arm64.MacOSX`, `MASTER.x86_64`)
+  doesn't (xnu-12377). Darling's `memorystatus.c` fails it on purpose; an answer of 0 read as a 0 MB limit.
 
 ## Fixed on both architectures
 
@@ -60,13 +64,14 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   12297698399586ms". (darling-xnu `proc_info.c`)
 - The hub no longer shows a stopped phone as starting: the boot it started is reaped, and a zombie is not counted as a
   phone's process. (core `instance.rs`)
+- libdispatch's `kevent delete: "No such file or directory"`, ~75 per boot (geod, cloudd, every Network.framework
+  connection): a source's deferred `EV_DELETE` arrives after its cancel handler closed the descriptor, and libkqueue
+  had already deleted the knote at close. It now keeps knotes added with `EV_VANISHED` until their `EV_DELETE`, as
+  XNU's `knote_fdclose` does (libkqueue `knote_fdclose`).
 
 ## Known gaps
 
-Seen in the log, not yet looked into, and not yet compared with an x86-64 host:
-
-- libdispatch's `kevent delete: "No such file or directory"` for read and socket sources, a few per boot.
-- runningboardd's `memorystatus_control error: MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB(...) returned -1 22`.
+- Safari dies with SIGTRAP at launch.
 
 ## Keeping up with x86Sim
 
