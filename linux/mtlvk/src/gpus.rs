@@ -134,9 +134,21 @@ fn ensure_loader() {
     }
 }
 
-/// Before the Vulkan instance: let the loader also find a lavapipe that is not installed system-wide, when the list
-/// or a CPU device is wanted (a GPU choice does not load it)
+/// Driver options the runtime's floor needs, set as Mesa's driconf takes them from the environment (a value the user
+/// set is kept). Honeykrisp (Asahi's Apple M-series GPUs) reports vertexPipelineStoresAndAtomics only with
+/// hk_enable_vertex_pipeline_stores_atomics; without it the GPU is below the floor and phones draw on lavapipe.
+/// Other drivers ignore the name.
+const DRIVER_OPTIONS: &[(&str, &str)] = &[("hk_enable_vertex_pipeline_stores_atomics", "true")];
+
+/// Before the Vulkan instance: the driver options, and let the loader also find a lavapipe that is not installed
+/// system-wide, when the list or a CPU device is wanted (a GPU choice does not load it)
 pub fn prepare_loader(listing: bool) {
+    for (k, v) in DRIVER_OPTIONS {
+        if std::env::var_os(k).is_none() {
+            // main's first steps, before any other thread starts
+            std::env::set_var(k, v);
+        }
+    }
     if !(listing || want() == "cpu") {
         return;
     }
