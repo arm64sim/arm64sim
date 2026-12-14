@@ -26,6 +26,7 @@ arm64 host runs them natively under Darling's aarch64 build:
 | Mappings darlingserver makes in a task go below Darwin's arm64 limit | darling-xnu `__darling_mmap_place_low` | Linux places them near 2^48; vm_region refused them and CoreAnimation dropped commits (no icons or app content) |
 | No thread-group asserts in the bank code | darlingserver `bank.c` | XNU has thread groups on ARM; darlingserver has none |
 | Guest shims make Linux syscalls with arm64 numbers (`svc #0xffe9`) | `host/{simfb,simshim,openurl,fseventsd}` for iOS, tvOS, watchOS and visionOS; libarm64jit maps them on x86-64 | An arm64 kernel runs the instruction as it is |
+| File watches (`EVFILT_VNODE`) work | darling-xnu `base.c` `__linux_syscall` (variadic, as declared); libkqueue `vnode.c` (each architecture's inotify numbers) | Darwin's arm64 ABI passes variadic arguments on the stack, and libkqueue used x86-64's numbers. Every watch failed with EINVAL, so no process got a memory warning (`x86sim memwarn`, jetsam) |
 | A Darwin `svc #0x80` from the shared cache (IOKit's `iokit_user_client_trap`) is answered as XNU would | mldr `trap_darwin_svc` (a seccomp filter on the cache's range); darling-xnu `sigexc.c` `emulate_darwin_svc` | An arm64 kernel would run it as Linux syscall x8. libarm64jit does the same on x86-64 |
 | `DYLD_SHARED_CACHE_DIR` in the device's environment | core `mksimdevice.rs` | CoreSimulator sets it; libarm64jit adds it on x86-64. logd_helper needs it to harvest the cache's strings (`log show`) and mldr to reserve the cache's range |
 | `host/simhost/simhost` is universal (x86_64 + arm64) | `build/mac-build-simhost.sh` | It runs on the host under Darling |
@@ -62,14 +63,16 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 ## Known gaps
 
-- logd's vnode watch fails at every boot (`BUG in libdispatch client: kevent add: "Invalid argument"` for a
-  `[vnode]` source, in `x86sim log show --process logd`). Not yet looked into, and not yet compared with an x86-64 host.
+Seen in the log, not yet looked into, and not yet compared with an x86-64 host:
+
+- libdispatch's `kevent delete: "No such file or directory"` for read and socket sources, a few per boot.
+- runningboardd's `memorystatus_control error: MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB(...) returned -1 22`.
 
 ## Keeping up with x86Sim
 
 The fork keeps x86Sim's layout, names, commands and settings (`x86sim`, `X86SIM_*`) so that x86Sim's changes merge
 with few conflicts. Branches follow x86Sim's own fork convention (docs/REPOS.md): `main` mirrors `upstream/main`,
-the fork's work is on `arm64sim`. Each changed submodule (only Darling and its darling-xnu and darlingserver so far)
+the fork's work is on `arm64sim`. Each changed submodule (Darling and its darling-xnu, darlingserver and libkqueue so far)
 has an `arm64sim` branch on top of x86Sim's `x86sim` branch.
 
 To take an update:
