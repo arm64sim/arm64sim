@@ -459,12 +459,12 @@ _Static_assert(__builtin_offsetof(struct ring_hdr, st_submits) == 192, "ring lay
 static uint64_t file_last_ns;
 static dispatch_source_t file_timer;
 
-// x86Sim: a Linux system call (Darling processes are Linux processes): under libarm64jit, "svc #0xfffe" is one, with
-// x8 = the x86_64 syscall number
+// x86Sim: a Linux system call (Darling processes are Linux processes), x8 = the arm64 Linux syscall number:
+// "svc #0xffe9" runs as it is on an arm64 Linux host, and libarm64jit maps the number on an x86_64 one (kLinuxA64Svc)
 static long linux_syscall3(long n, long a, long b, long c) {
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
 	register long x8 __asm__("x8") = n;
-	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+	__asm__ volatile("svc #0xffe9" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
 	return x0;
 }
 
@@ -473,7 +473,7 @@ static long linux_syscall3(long n, long a, long b, long c) {
 // is a /dev/shm file mapped by other processes).
 // Returns how many readers were waiting (FUTEX_WAKE's count): a viewer that streams frames sleeps there between them.
 static long ring_wake(void* addr) {
-	return linux_syscall3(202 /* futex */, (long)addr, 1 /* FUTEX_WAKE */, 0x7fffffffL);
+	return linux_syscall3(98 /* futex */, (long)addr, 1 /* FUTEX_WAKE */, 0x7fffffffL);
 }
 static uint64_t now_ns(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return mach_absolute_time() * tb.numer / tb.denom; }
 static uint64_t wall_ns(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec; }
@@ -485,7 +485,7 @@ static uint64_t wall_ns(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME
 // zeroed pages): idle cost one frame per display. SIMFB_RING_IDLE_MS (default 1500; 0 = never trim).
 #define RING_IDLE_MS_DEFAULT 1500
 static long ring_madvise_remove(void* addr, size_t len) {
-	return linux_syscall3(28 /* madvise */, (long)addr, (long)len, 9 /* MADV_REMOVE */);
+	return linux_syscall3(233 /* madvise */, (long)addr, (long)len, 9 /* MADV_REMOVE */);
 }
 static uint64_t ring_idle_ns;
 static dispatch_source_t ring_trim_timer;

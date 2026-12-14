@@ -39,12 +39,12 @@ static int g_connfd = -1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long g_nconn;
 
-// a Linux system call (Darling processes are Linux processes): under libarm64jit "svc #0xfffe" is one, x8 = the
-// x86_64 system call number (as in simfb / openurl)
+// a Linux system call (Darling processes are Linux processes), x8 = the arm64 Linux system call number (as in simfb /
+// openurl: "svc #0xffe9" runs as it is on an arm64 Linux host, libarm64jit maps the number on an x86_64 one)
 static long linux_syscall5(long n, long a, long b, long c, long d, long e) {
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e;
 	register long x8 __asm__("x8") = n;
-	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
+	__asm__ volatile("svc #0xffe9" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
 	return x0;
 }
 
@@ -117,7 +117,7 @@ static void conn_done(int fd, struct conn* c, const char* how) {
 	unsigned char ti[232];
 	memset(ti, 0, sizeof ti);
 	unsigned int len = sizeof ti;
-	long r = linux_syscall5(55 /* getsockopt */, fd, 6 /* IPPROTO_TCP */, 11 /* TCP_INFO */, (long) ti, (long) &len);
+	long r = linux_syscall5(209 /* getsockopt */, fd, 6 /* IPPROTO_TCP */, 11 /* TCP_INFO */, (long) ti, (long) &len);
 	uint64_t out = 0, in = 0, sent = 0;
 	if (r == 0) {
 		memcpy(&out, ti + 120, 8);

@@ -343,12 +343,12 @@ static NSDictionary* dispatchRequest(NSDictionary* q) {
 	return r;
 }
 
-// x86Sim: a Linux system call (Darling processes are Linux processes): under libarm64jit, "svc #0xfffe" is one, with
-// x8 = the x86_64 syscall number (as in simfb)
+// x86Sim: a Linux system call (Darling processes are Linux processes), x8 = the arm64 Linux syscall number (as in
+// simfb: "svc #0xffe9" runs as it is on an arm64 Linux host, libarm64jit maps the number on an x86_64 one)
 static long linux_syscall3(long n, long a, long b, long c) {
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
 	register long x8 __asm__("x8") = n;
-	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+	__asm__ volatile("svc #0xffe9" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
 	return x0;
 }
 
@@ -437,7 +437,7 @@ static void* watchThread(void* arg) {
 	long ifd = (long)arg;
 	char buf[4096];
 	for (;;) {
-		long r = linux_syscall3(0 /* read */, ifd, (long)buf, sizeof(buf));
+		long r = linux_syscall3(63 /* read */, ifd, (long)buf, sizeof(buf));
 		if (r == -4 /* EINTR */)
 			continue;
 		if (r <= 0)
@@ -469,11 +469,11 @@ int main(void) {
 		// delivers on the main queue); a 5 s poll stays as a fallback, 0.3 s if the watch can't be set up.
 
 		int dirfd = open([home stringByAppendingString:@"/tmp"].UTF8String, O_RDONLY);
-		long ifd = dirfd >= 0 ? linux_syscall3(294 /* inotify_init1 */, 02000000 /* IN_CLOEXEC; blocking: watchThread reads it */, 0, 0) : -1;
+		long ifd = dirfd >= 0 ? linux_syscall3(26 /* inotify_init1 */, 02000000 /* IN_CLOEXEC; blocking: watchThread reads it */, 0, 0) : -1;
 		if (ifd >= 0) {
 			char fdpath[64];
 			snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", dirfd);
-			if (linux_syscall3(254 /* inotify_add_watch */, ifd, (long)fdpath, 0x80 | 0x8 /* IN_MOVED_TO|IN_CLOSE_WRITE */) < 0)
+			if (linux_syscall3(27 /* inotify_add_watch */, ifd, (long)fdpath, 0x80 | 0x8 /* IN_MOVED_TO|IN_CLOSE_WRITE */) < 0)
 				ifd = -1;
 		}
 		if (ifd >= 0) {

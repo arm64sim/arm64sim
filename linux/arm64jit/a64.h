@@ -208,6 +208,10 @@ constexpr u32 kAstcSvc = 0xfff0;
 constexpr u32 kLzfseSvcA = 0xffef, kLzfseSvcB = 0xffee;
 // "svc #0xffed".."#0xffea": compression_stream_init / _reinit / _process / _destroy (lzfse.cpp)
 constexpr u32 kLzfseSvcInit = 0xffed, kLzfseSvcReinit = 0xffec, kLzfseSvcProc = 0xffeb, kLzfseSvcDestroy = 0xffea;
+// "svc #0xffe9": a Linux syscall as for kLinuxSvc, with x8 = the arm64 Linux system call number. An arm64 Linux kernel
+// runs the instruction as it is (it ignores the immediate), so a shim that uses it needs no translator; here
+// jit.cpp's linux_a64_nr gives the x86_64 number of each syscall the shims make (-ENOSYS for the others).
+constexpr u32 kLinuxA64Svc = 0xffe9;
 void lzfse_prepare(const std::string &cache_path);
 std::optional<u32> lzfse_read_code(u64 a);
 void astc_prepare(const std::string &cache_path);

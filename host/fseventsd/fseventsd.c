@@ -104,20 +104,20 @@ static int debug;
 #define LOG(...) do { fprintf(logf_, "fseventsd: " __VA_ARGS__); fputc('\n', logf_); fflush(logf_); } while (0)
 #define DBG(...) do { if (debug) LOG(__VA_ARGS__); } while (0)
 
-// x86Sim: a Linux system call (Darling processes are Linux processes): under libarm64jit, "svc #0xfffe" is one, with
-// x8 = the x86_64 system call number (as in host/openurl)
+// x86Sim: a Linux system call (Darling processes are Linux processes), x8 = the arm64 Linux system call number (as in
+// host/simfb: "svc #0xffe9" runs as it is on an arm64 Linux host, libarm64jit maps the number on an x86_64 one)
 static long linux_syscall3(long n, long a, long b, long c)
 {
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
 	register long x8 __asm__("x8") = n;
-	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+	__asm__ volatile("svc #0xffe9" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
 	return x0;
 }
-#define L_READ 0
-#define L_IOCTL 16
-#define L_INOTIFY_ADD_WATCH 254
-#define L_INOTIFY_RM_WATCH 255
-#define L_INOTIFY_INIT1 294
+#define L_READ 63
+#define L_IOCTL 29
+#define L_INOTIFY_ADD_WATCH 27
+#define L_INOTIFY_RM_WATCH 28
+#define L_INOTIFY_INIT1 26
 #define L_FIONREAD 0x541b
 #define IN_MODIFY 0x2
 #define IN_ATTRIB 0x4

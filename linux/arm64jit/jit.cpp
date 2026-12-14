@@ -21,6 +21,7 @@
 #include <malloc.h>
 #include <sched.h>
 #include <cstdarg>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -1168,6 +1169,22 @@ void memlog_shared_stats(bool with_save) {
     jitcache_save_if_shared();
 }
 
+// kLinuxA64Svc: the x86_64 number of an arm64 Linux system call our shims make (host/simfb, simshim, openurl,
+// fseventsd), -1 for any other. Add the syscall here when a shim needs another one.
+static long linux_a64_nr(u64 nr) {
+    switch (nr) {
+    case 26: return SYS_inotify_init1;
+    case 27: return SYS_inotify_add_watch;
+    case 28: return SYS_inotify_rm_watch;
+    case 29: return SYS_ioctl;
+    case 63: return SYS_read;
+    case 98: return SYS_futex;
+    case 209: return SYS_getsockopt;
+    case 233: return SYS_madvise;
+    default: return -1;
+    }
+}
+
 void GuestThread::CallSVC(uint32_t swi) {
     const u64 pc0 = *st.pc;  // svc+4 (Perf 1e: direct)
     // Perf 17: every special svc is >= kMaxThunks (0xff00); a thunk call skips their ~15 compares
@@ -1292,6 +1309,11 @@ void GuestThread::CallSVC(uint32_t swi) {
     }
     if (swi == kLinuxSvc) {  // our in-simulator code's escape to a Linux syscall (x8 = x86_64 number, x0-x5 args)
         set_x(0, (u64)syscall((long)x(8), x(0), x(1), x(2), x(3), x(4), x(5)));
+    } else if (swi == kLinuxA64Svc) {  // the same with x8 = the arm64 number, the result as the kernel's (-errno)
+        const long nr = linux_a64_nr(x(8));
+        long r = nr < 0 ? -ENOSYS : syscall(nr, x(0), x(1), x(2), x(3), x(4), x(5));
+        if (nr >= 0 && r == -1) r = -errno;
+        set_x(0, (u64)r);
     } else {
     thunk_call:
         svc_count++;
