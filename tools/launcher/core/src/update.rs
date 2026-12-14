@@ -10,6 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const REPO: &str = "x86sim/x86sim";
+/// The start of a release AppImage's name: `<ASSET_PREFIX><version><asset_suffix()>` (build/release/appimage.sh NAME)
+pub const ASSET_PREFIX: &str = "x86sim-";
+
+/// The end of a release AppImage's name for this machine: "-x86_64.AppImage", "-aarch64.AppImage"
+pub fn asset_suffix() -> String {
+    format!("-{}.AppImage", std::env::consts::ARCH)
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Release {
@@ -17,7 +24,7 @@ pub struct Release {
     pub tag: String,
     pub url: String,
     pub prerelease: bool,
-    /// the x86_64 AppImage asset
+    /// the AppImage asset for this machine (asset_suffix)
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
@@ -80,6 +87,7 @@ pub fn latest(channel: &str) -> Result<Option<Release>> {
     let stable_only = effective_channel(channel) == "stable";
     let v = curl_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=20"))?;
     let mut best: Option<(Release, (u32, u32, u32, u32))> = None;
+    let suffix = asset_suffix();
     for r in v.as_array().into_iter().flatten() {
         if r["draft"].as_bool().unwrap_or(false) || (stable_only && r["prerelease"].as_bool().unwrap_or(false)) {
             continue;
@@ -87,7 +95,7 @@ pub fn latest(channel: &str) -> Result<Option<Release>> {
         let tag = r["tag_name"].as_str().unwrap_or("").to_string();
         let Some(k) = version_key(&tag) else { continue };
         let assets = r["assets"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let Some(a) = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with("-x86_64.AppImage"))) else { continue };
+        let Some(a) = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(&suffix))) else { continue };
         let sums = assets.iter().find(|a| a["name"] == "SHA256SUMS").and_then(|a| a["browser_download_url"].as_str()).map(String::from);
         let rel = Release {
             tag,
@@ -166,7 +174,7 @@ pub fn install(rel: &Release, target: &Path, done: Arc<AtomicU64>) -> Result<Pat
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
     // the file keeps its name when it is version-less ("x86sim.AppImage"); a versioned name follows the release
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let dest = if version_key(name.trim_start_matches("x86sim-").trim_end_matches("-x86_64.AppImage")).is_some() { dir.join(&rel.asset_name) } else { target.to_path_buf() };
+    let dest = if version_key(name.trim_start_matches(ASSET_PREFIX).trim_end_matches(asset_suffix().as_str())).is_some() { dir.join(&rel.asset_name) } else { target.to_path_buf() };
     std::fs::rename(&part, &dest).with_context(|| format!("replacing {}", dest.display()))?;
     // the stable name (<data>/x86sim.AppImage, which the app menu's entry runs) follows the new file (desktop.rs)
     crate::desktop::follow(&dest);
