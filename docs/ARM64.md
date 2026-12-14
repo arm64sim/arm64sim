@@ -72,6 +72,9 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   connection): a source's deferred `EV_DELETE` arrives after its cancel handler closed the descriptor, and libkqueue
   had already deleted the knote at close. It now keeps knotes added with `EV_VANISHED` until their `EV_DELETE`, as
   XNU's `knote_fdclose` does (libkqueue `knote_fdclose`).
+- iosurfaced's "BUG in libdispatch client: mach_recv, monitored resource vanished before the source cancel handler
+  was invoked", once a boot: freeing a surface destroyed its Mach port while the port's no-senders source was still
+  being cancelled. The receive right now goes in the source's cancel handler. (`host/iosurfaced`)
 
 ## Known gaps
 
