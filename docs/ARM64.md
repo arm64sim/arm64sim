@@ -75,6 +75,15 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 - iosurfaced's "BUG in libdispatch client: mach_recv, monitored resource vanished before the source cancel handler
   was invoked", once a boot: freeing a surface destroyed its Mach port while the port's no-senders source was still
   being cancelled. The receive right now goes in the source's cancel handler. (`host/iosurfaced`)
+- libdispatch's `kevent delete: "No such file or directory"` for timers and Mach port replies, about one every two
+  boots (runningboardd, assistantd, axassetsd, siriinferenced), and the SIGSEGVs that came with them in
+  `_dispatch_kevent_mach_msg_recv` and `_dispatch_mach_reply_unregister`, about one boot in three (assistant_cdmd,
+  siriinferenced, assistantd). Darling's workqueue emulation takes events out of libkqueue before a thread gets them,
+  so libkqueue had already forgotten knotes XNU still has: a one-shot timer whose event waits for a thread or on a
+  busy workloop, and a Mach reply whose delete is deferred until its last event. A delete now gets XNU's answer for
+  them (it succeeds and drops the event, or EINPROGRESS until the thread handled it). That last event's message, in
+  the receive buffer of a knote libkqueue freed, is copied for the thread and freed as it returns its batch.
+  (darling-xnu `kevent_qos.c`, `workq_kernreturn.c`; libkqueue `kevent.c`)
 
 ## Known gaps
 
