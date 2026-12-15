@@ -208,6 +208,12 @@ fn darwin_sig(s: i32) -> u8 {
 const BRK: [u8; 4] = 0xd420_0000u32.to_le_bytes();
 const SIGSTOP_DARWIN: u8 = 0x11;
 const TRAP_BRKPT: i32 = 1;
+/// Darling's own signals (sigexc.h, from LINUX_SIGRTMIN = glibc's SIGRTMIN, 34): thread_suspend
+/// (SIGNAL_SIGEXC_SUSPEND), darlingserver's calls into a thread (SIGNAL_S2C) and task_restartable_ranges_synchronize
+/// (SIGNAL_RESTARTABLE_SYNC). darlingserver waits for the thread's handler, so a thread the stub keeps stopped still
+/// runs it (park): else ending, suspending or reinstalling the app waits forever. libarm64jit's stub, inside the
+/// process, never stands between them
+const DARLING_SIGS: [i32; 3] = [34, 35, 36];
 
 #[derive(Clone, PartialEq, Debug)]
 enum Reason {
@@ -238,6 +244,17 @@ enum Internal {
     SimEntry,
     /// a step that went into one of Darling's signal handlers: where the handler returns (thread, the step's pc)
     AfterHandler(i32, u64),
+    /// where a stopped thread comes back from one of Darling's signal handlers (Thr::park)
+    Park,
+}
+
+/// A thread the stub keeps stopped, running one of Darling's signal handlers meanwhile
+#[derive(Debug)]
+struct Park {
+    /// where it comes back: its pc, and the svc before it when the system call it stopped in restarts
+    at: Vec<u64>,
+    /// its registers as lldb is shown them meanwhile
+    regs: Option<[u8; REG_BYTES]>,
 }
 
 #[derive(Debug)]
@@ -251,11 +268,13 @@ struct Thr {
     stepping: bool,
     /// stepping past one of the stub's breakpoints (the address, put back after the step)
     past: Option<u64>,
+    /// running one of Darling's signal handlers while stopped as far as lldb knows
+    park: Option<Park>,
 }
 
 impl Thr {
     fn new(ns: i32) -> Thr {
-        Thr { ns, stopped: false, reason: Reason::None, reported: false, pending: 0, stepping: false, past: None }
+        Thr { ns, stopped: false, reason: Reason::None, reported: false, pending: 0, stepping: false, past: None, park: None }
     }
 }
 
@@ -376,6 +395,11 @@ impl Stub {
         if !self.attached {
             return;
         }
+        // threads in Darling's handlers: stopped where they are, as the others, to be detached
+        let parks: Vec<Park> = self.thr.values_mut().filter_map(|t| t.park.take()).collect();
+        for p in parks {
+            self.drop_park(&p.at);
+        }
         self.stop_all();
         for (a, o) in std::mem::take(&mut self.bps) {
             if !self.internal.contains_key(&a) {
@@ -414,7 +438,9 @@ impl Stub {
 
     fn on_status(&mut self, tid: i32, st: i32) {
         if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-            self.thr.remove(&tid);
+            if let Some(p) = self.thr.remove(&tid).and_then(|t| t.park) {
+                self.drop_park(&p.at);
+            }
             if tid == self.pid {
                 self.exited = Some(if libc::WIFEXITED(st) { format!("W{:02x}", libc::WEXITSTATUS(st) & 0xff) } else { format!("X{:02x}", darwin_sig(libc::WTERMSIG(st))) });
             }
@@ -427,20 +453,20 @@ impl Stub {
         let ev = st >> 16;
         // a new thread's first stop can come before its creator's clone event
         self.thr.entry(tid).or_insert_with(|| Thr::new(crate::simctl::nspid(tid as u32).map_or(tid, |n| n as i32)));
+        if self.thr[&tid].park.is_some() {
+            return self.on_parked(tid, sig, ev);
+        }
         self.thr.get_mut(&tid).unwrap().stopped = true;
         match ev {
             libc::PTRACE_EVENT_CLONE => {
-                let mut new: libc::c_ulong = 0;
-                if pt(libc::PTRACE_GETEVENTMSG, tid, 0, &mut new as *mut _ as usize) == 0 && !self.thr.contains_key(&(new as i32)) {
-                    let n = new as i32;
-                    let ns = crate::simctl::nspid(n as u32).map_or(n, |x| x as i32);
-                    self.thr.insert(n, Thr::new(ns));
-                }
+                self.on_clone(tid);
                 self.settle(tid);
             }
             // PTRACE_EVENT_STOP: an interrupt, a new thread's first stop, or a group-stop
             libc::PTRACE_EVENT_STOP => self.settle(tid),
             0 if sig == libc::SIGTRAP => self.on_trap(tid),
+            // one of Darling's signals while the process is (being) stopped: its handler runs now
+            0 if DARLING_SIGS.contains(&sig) && !(self.running && !self.stop_wanted) => self.park(tid, sig),
             0 => {
                 let why = self.classify(tid, sig);
                 let th = self.thr.get_mut(&tid).unwrap();
@@ -455,6 +481,141 @@ impl Stub {
                 }
             }
             _ => self.settle(tid),
+        }
+    }
+
+    fn on_clone(&mut self, tid: i32) {
+        let mut new: libc::c_ulong = 0;
+        if pt(libc::PTRACE_GETEVENTMSG, tid, 0, &mut new as *mut _ as usize) == 0 && !self.thr.contains_key(&(new as i32)) {
+            let n = new as i32;
+            let ns = crate::simctl::nspid(n as u32).map_or(n, |x| x as i32);
+            self.thr.insert(n, Thr::new(ns));
+        }
+    }
+
+    // ---- Darling's signals for stopped threads ----------------------------------------------------------------------
+
+    /// Lets a thread the stub keeps stopped run one of Darling's signal handlers (`sig`; 0: one waiting in the kernel,
+    /// which it takes as soon as it runs). It stops again where it comes back (unpark): its pc, or the svc before it
+    /// when the system call it stopped in restarts. Meanwhile lldb is shown it as it was
+    fn park(&mut self, tid: i32, sig: i32) {
+        let Some(g) = gpr(tid) else { return };
+        // stepping past one of the stub's breakpoints (not yet): it goes back, and the step starts again from there
+        if let Some(a) = self.thr.get_mut(&tid).unwrap().past.take() {
+            if self.internal.contains_key(&a) || self.bps.contains_key(&a) {
+                self.t.write(a, &BRK);
+            }
+        }
+        let regs = block(tid);
+        let mut at = vec![g.pc];
+        if syscallno(tid) != -1 && self.t.u32(g.pc.wrapping_sub(4)).is_some_and(|w| w & 0xffe0_001f == 0xd400_0001) {
+            at.push(g.pc - 4);
+        }
+        for &a in &at {
+            if !self.internal.contains_key(&a) {
+                self.add_internal(a, Internal::Park);
+            }
+        }
+        let th = self.thr.get_mut(&tid).unwrap();
+        th.park = Some(Park { at, regs });
+        th.stopped = false;
+        pt(libc::PTRACE_CONT, tid, 0, sig as usize);
+    }
+
+    /// A parked thread's stops: everything on its way through Darling's handler runs on, as the process would have it
+    fn on_parked(&mut self, tid: i32, sig: i32, ev: i32) {
+        match ev {
+            libc::PTRACE_EVENT_CLONE => self.on_clone(tid),
+            0 if sig == libc::SIGTRAP => {
+                let pc = gpr(tid).map_or(0, |g| g.pc);
+                if let Some(a) = self.thr.get_mut(&tid).unwrap().past.take() {
+                    if self.internal.contains_key(&a) || self.bps.contains_key(&a) {
+                        self.t.write(a, &BRK);
+                    }
+                } else if self.thr[&tid].park.as_ref().is_some_and(|p| p.at.contains(&pc)) {
+                    return self.unpark(tid);
+                } else if self.internal.contains_key(&pc) || self.bps.contains_key(&pc) {
+                    // lldb's breakpoints are not for Darling's handler
+                    return self.step_past(tid, pc);
+                } else {
+                    pt(libc::PTRACE_CONT, tid, 0, sig as usize);
+                    return;
+                }
+            }
+            0 => {
+                pt(libc::PTRACE_CONT, tid, 0, sig as usize);
+                return;
+            }
+            _ => {}
+        }
+        pt(libc::PTRACE_CONT, tid, 0, 0);
+    }
+
+    /// Back from Darling's handler: stopped as before (its reason and signal stand). If lldb has stepped it meanwhile
+    /// (resume), the step starts here
+    fn unpark(&mut self, tid: i32) {
+        let Some(p) = self.thr.get_mut(&tid).unwrap().park.take() else { return };
+        self.drop_park(&p.at);
+        let go = self.running && !self.stop_wanted;
+        let th = self.thr.get_mut(&tid).unwrap();
+        if go && th.stepping {
+            th.stopped = false;
+            pt(libc::PTRACE_SINGLESTEP, tid, 0, 0);
+        } else {
+            th.stopped = true;
+        }
+    }
+
+    /// A parked thread lldb lets run: it goes on from Darling's handler
+    fn release(&mut self, tid: i32) {
+        let th = self.thr.get_mut(&tid).unwrap();
+        let Some(p) = th.park.take() else { return };
+        th.reason = Reason::None;
+        th.reported = false;
+        th.stepping = false;
+        let sig = std::mem::take(&mut th.pending);
+        self.drop_park(&p.at);
+        // the signal it stopped with, which can no longer go with a resume (a fault comes again from its instruction)
+        if sig != 0 && !matches!(sig, libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE | libc::SIGTRAP | libc::SIGSYS) {
+            unsafe { libc::syscall(libc::SYS_tgkill, self.pid, tid, sig) };
+        }
+    }
+
+    /// The park breakpoints at `at` that no other parked thread comes back to
+    fn drop_park(&mut self, at: &[u64]) {
+        for &a in at {
+            let used = self.thr.values().any(|t| t.park.as_ref().is_some_and(|p| p.at.contains(&a)));
+            if !used && matches!(self.internal.get(&a), Some((Internal::Park, _))) {
+                self.remove_internal(a);
+            }
+        }
+    }
+
+    /// Darling's signals for a thread that is stopped wait in the kernel until it runs: lets it take them (park). Called
+    /// while the process is held or lldb has it stopped
+    fn darling_pending(&mut self) {
+        let mask: u64 = DARLING_SIGS.iter().map(|s| 1u64 << (s - 1)).sum();
+        let tids: Vec<i32> = self.thr.iter().filter(|(_, t)| t.stopped && t.park.is_none() && t.past.is_none()).map(|(&k, _)| k).collect();
+        for tid in tids {
+            let pnd = crate::boot::proc::Proc(tid as u32).status("SigPnd").and_then(|v| u64::from_str_radix(&v, 16).ok()).unwrap_or(0);
+            if pnd & mask != 0 {
+                self.park(tid, 0);
+            }
+        }
+    }
+
+    /// What lldb is shown of a thread's registers: while it runs Darling's handler, as it was
+    fn regs(&self, tid: i32) -> Option<[u8; REG_BYTES]> {
+        match self.thr.get(&tid).and_then(|t| t.park.as_ref()) {
+            Some(p) => p.regs,
+            None => block(tid),
+        }
+    }
+
+    fn pc_of(&self, tid: i32) -> u64 {
+        match self.thr.get(&tid).and_then(|t| t.park.as_ref()) {
+            Some(p) => p.regs.map_or(0, |b| u64::from_le_bytes(b[256..264].try_into().unwrap())),
+            None => gpr(tid).map_or(0, |g| g.pc),
         }
     }
 
@@ -492,6 +653,9 @@ impl Stub {
             th.reason = Reason::Breakpoint;
         } else if th.stepping {
             th.reason = Reason::Trace;
+        } else if si.si_code == TRAP_BRKPT && self.t.u32(pc).is_some_and(|w| w & 0xffe0_001f != 0xd420_0000) {
+            // one of the stub's breakpoints, taken out while its trap was on the way (release): run the instruction
+            return self.settle(tid);
         } else if si.si_code == TRAP_BRKPT {
             // the program's own brk (__builtin_trap, Swift's runtime checks): EXC_BREAKPOINT, then SIGTRAP as on a Mac
             let insn = self.t.u32(pc).unwrap_or(0) as u64;
@@ -628,13 +792,14 @@ impl Stub {
 
     fn stop_all(&mut self) {
         self.stop_wanted = true;
+        // a parked thread is stopped as far as lldb knows (it stops by itself where it comes back)
         for (&tid, th) in &self.thr {
-            if !th.stopped {
+            if !th.stopped && th.park.is_none() {
                 pt(libc::PTRACE_INTERRUPT, tid, 0, 0);
             }
         }
         let end = Instant::now() + Duration::from_secs(3);
-        while self.thr.values().any(|t| !t.stopped || t.past.is_some()) && self.exited.is_none() && Instant::now() < end {
+        while self.thr.values().any(|t| t.park.is_none() && (!t.stopped || t.past.is_some())) && self.exited.is_none() && Instant::now() < end {
             self.events(100);
             // a step past a breakpoint that ended: keep it stopped now
             for th in self.thr.values_mut() {
@@ -654,6 +819,20 @@ impl Stub {
         for tid in tids {
             let ns = self.thr[&tid].ns;
             let act = acts.get(&ns).copied().unwrap_or(dflt);
+            if self.thr[&tid].park.is_some() {
+                match act {
+                    Act::Hold => {}
+                    // from where it comes back (unpark)
+                    Act::Step => {
+                        let th = self.thr.get_mut(&tid).unwrap();
+                        th.stepping = true;
+                        th.reason = Reason::None;
+                        th.reported = false;
+                    }
+                    _ => self.release(tid),
+                }
+                continue;
+            }
             if act == Act::Hold || !self.thr[&tid].stopped {
                 continue;
             }
@@ -725,9 +904,9 @@ impl Stub {
         r += "threads:";
         r += &all.iter().map(|(_, t)| format!("{:x}", t.ns)).collect::<Vec<_>>().join(",");
         r += ";thread-pcs:";
-        r += &all.iter().map(|(tid, _)| format!("{:x}", gpr(*tid).map_or(0, |g| g.pc))).collect::<Vec<_>>().join(",");
+        r += &all.iter().map(|(tid, _)| format!("{:x}", self.pc_of(*tid))).collect::<Vec<_>>().join(",");
         r += ";";
-        if let Some(b) = block(tid) {
+        if let Some(b) = self.regs(tid) {
             for n in [29, 30, 31, 32] {
                 r += &format!("{n:02x}:{};", hex(&b[reg_off(n)..reg_off(n) + 8]));
             }
@@ -987,8 +1166,10 @@ impl Stub {
                 Some(k) => (&s[..k], self.by_ns(hexnum(&s[k + 8..]) as i32)),
                 None => (&s[..], Some(self.sel)),
             };
-            let Some(tid) = tid.filter(|t| self.thr.get(t).is_some_and(|x| x.stopped)) else { return reply(io, "E10") };
-            let Some(mut regs) = block(tid) else { return reply(io, "E10") };
+            let Some(tid) = tid.filter(|t| self.thr.get(t).is_some_and(|x| x.stopped || x.park.is_some())) else { return reply(io, "E10") };
+            // a thread in Darling's handler: shown as it was, not changed
+            let parked = self.thr[&tid].park.is_some();
+            let Some(mut regs) = self.regs(tid) else { return reply(io, "E10") };
             let r = if body.starts_with('g') {
                 hex(&regs)
             } else if let Some(n) = body.strip_prefix('p') {
@@ -998,6 +1179,8 @@ impl Stub {
                 } else {
                     "E45".into()
                 }
+            } else if parked && !body.starts_with("QSaveRegisterState") {
+                "E11".into()
             } else if let Some(v) = body.strip_prefix('G') {
                 match unhex(v) {
                     Some(v) if v.len() >= REG_BYTES => {
@@ -1173,6 +1356,14 @@ impl Stub {
         self.stop_all();
         info!("debug: debugger attached to {} ({} threads)", self.nspid, self.thr.len());
         loop {
+            // while lldb has the process stopped: its events, and Darling's signals for its threads
+            while io.buf.is_empty() {
+                if poll2(io.s.as_raw_fd(), self.sigfd.as_raw_fd(), 100).0 {
+                    break;
+                }
+                self.events(0);
+                self.darling_pending();
+            }
             let Some(p) = io.packet()? else { break };
             let p = match p {
                 Pkt::Interrupt => {
@@ -1366,8 +1557,9 @@ pub fn serve(pid: i32, sock: &Path, launch: bool) -> Result<()> {
             }
             let (conn, gone) = poll2(l.as_raw_fd(), pidfd.as_raw_fd(), if st.attached { 200 } else { -1 });
             if st.attached {
-                // held (--launch) until lldb comes: the process's events still come in
+                // held (--launch) until lldb comes: the process's events still come in, and Darling's signals
                 st.events(0);
+                st.darling_pending();
             }
             if gone && !st.attached {
                 return Ok(());

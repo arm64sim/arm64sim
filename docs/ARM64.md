@@ -125,6 +125,7 @@ libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82); "Keeping
 | `x86sim debug`: the gdb stub lldb attaches to (`gdbstub.cpp`), `X86SIM_A64_DEBUG=wait` for `--launch` | Same packets and answers, from outside with ptrace; mldr waits for the tracer at `wait`. No hardware watchpoints (0 slots, as libarm64jit reports) | core `native/gdbstub.rs` (`x86sim ctl gdbstub`), mldr; "Debugging and profiling" |
 | `x86sim profile`: the sampler (`prof.cpp`) | Same raw file, from perf events on each thread | core `native/sampler.rs` (`x86sim ctl sampler`); "Debugging and profiling" |
 | The process's image list starts with its main executable (libarm64jit's copy of `dyld_all_image_infos`) | Same, in Darling's dyld's own list: lldb finds the program, `task_info(TASK_DYLD_INFO)` readers too | Darling dyld `dyld2.cpp` `useSimulatorDyld` (probe `dyldinfo`) |
+| An app held for lldb or stopped at a breakpoint can still be ended, suspended or reinstalled (libarm64jit's stub is inside the process: Darling's signal handlers still run) | Same: the stub lets a stopped thread run Darling's handler and stops it again where it comes back | core `native/gdbstub.rs` (`park`); check `tests/arm64/debughold.sh` |
 
 ### Probes
 
@@ -140,6 +141,10 @@ probe; one found here, or one x86Sim has no probe for, gets a new one. The conve
   off, like `X86SIM_A64_AX_EUID=0`, shows the first; otherwise the build before the fix). When the fix only matters in
   one Darling mode (uid 0: the userns mode), run it there; the probe says when it has nothing to check.
 - Its row in the table above names it, and `tests/arm64/native.sh` runs it with the rest.
+
+A fix in one of x86sim's own host-side pieces for the native path (the debug stub, the sampler) can't be shown by a
+guest program. It gets a check script instead, `tests/arm64/<name>.sh PHONE`, with the same header, `ok`/`BAD` lines
+and exit status, checked both ways in the same way (`debughold.sh`). native.sh runs only the `.sim` probes.
 
 `tests/arm64/native.sh PHONE [PROBE...]` runs every probe on an iOS phone and compares each exit status with the native
 result. Every one passes, except for results that are the hardware's or another platform's (native.sh expects them): `hello` exits 7 on purpose; `icstress` gets
@@ -161,6 +166,11 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
   trapped `svc`, the trap and TSD rewrites) passed on without a stop, the program's faults reported as Mach
   exceptions. `--launch` starts the app with `X86SIM_A64_DEBUG=wait`, and mldr holds it before dyld until the stub is
   attached (30 s at most), as libarm64jit does.
+- **Darling's signals for a stopped thread:** Darling suspends a thread, calls into it from its server and
+  synchronizes restartable ranges with signals 34 to 36, and waits for the thread's handler. A stopped tracee doesn't
+  run it, so the stub lets the thread run that handler, with a breakpoint where it comes back (its pc, and the `svc`
+  before it when the system call it stopped in restarts), and lldb is shown the thread as it was meanwhile. Without
+  this, ending, suspending or reinstalling an app held for lldb or stopped at a breakpoint waited forever.
 - **Profiler:** `x86sim ctl sampler PID RAW PERIOD_US MAX_S` (core `native/sampler.rs`) opens a perf event on each
   thread (user-mode task clock, allowed at the default `perf_event_paranoid` 2) and takes the call chain the kernel
   walks along the frame pointers, plus the link register. It writes prof.cpp's raw format, so profile.rs reads it as
