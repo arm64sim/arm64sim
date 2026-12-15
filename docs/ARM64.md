@@ -84,6 +84,9 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   them (it succeeds and drops the event, or EINPROGRESS until the thread handled it). That last event's message, in
   the receive buffer of a knote libkqueue freed, is copied for the thread and freed as it returns its batch.
   (darling-xnu `kevent_qos.c`, `workq_kernreturn.c`; libkqueue `kevent.c`)
+- System sounds (`AudioServicesPlaySystemSound`: the UI's sounds, the lock sound, apps' short sounds) were silent on
+  iOS, watchOS and visionOS: their server, `systemsoundserver-simd`, was only in tvOS's job list. It is in all four
+  now. (core `boot/jobs.rs`)
 
 ## Known gaps
 

@@ -176,6 +176,15 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // systemsoundserver-simd (tvOS, on demand, pressured exit): AudioToolbox's system sound server, which tvOS's UIKit asks
 // for in every app. Without it each app and test runner printed "[ssc] SSClientIPC.cpp:50 Couldn't connect to system
 // sound server", where Apple's tvOS 27.2 simulator prints nothing (tests/xctest-parity, 2026-11-30).
+// iOS, watchOS and visionOS too (their runtimes have the same job): it plays every system sound
+// (AudioServicesPlaySystemSound: the UI's sounds, the lock sound, apps' short sounds). Without it they were silent, the
+// completion callback coming at once (alarm.caf and the lock button now reach simaudio's tap, 2026-12-15). It starts at
+// the first sound; then ~8 MB anonymous RSS, and ~0.6% of a core idle, as AQME keeps its output stream running.
+// Compressed sounds (IMA4, AAC) stay silent: CA_UISoundClient::DequeueOutput pulls them with
+// AudioConverterFillComplexBufferRealtimeSafe, which won't refill a codec ("AudioConverter realtime-safety
+// violation: calling an unsafe AudioCodec"); not compared with Apple's simulator yet. iOS 27's keyboard clicks don't
+// come here: UIKit plays them through CoreHaptics from /Library/Audio/Tunings/Generic/Haptics/Library/
+// hapticpatternlibrary.plist, which no simulator runtime has.
 // akd (iOS, on demand: AuthKit's com.apple.ak.* Mach services): Sign in with Apple. ASAuthorizationAppleIDProvider's
 // request asks it (com.apple.ak.authorizationservices.xpc); without it the request failed at once with
 // ASAuthorizationError 1000 ("Connection init failed at lookup with error 3"), where Apple's 27.2 simulator shows its
@@ -216,7 +225,7 @@ const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.appl
     com.apple.ScreenTimeAgent com.apple.dmd com.apple.videosubscriptionsd com.apple.managedappdistributiond
     com.apple.shazamd com.apple.backgroundassets.user com.apple.merchantd com.apple.itunescloudd
     com.apple.sensorkitd com.apple.biomed com.apple.WebBookmarks.webbookmarksd com.apple.intelligencecontextd
-    com.apple.akd com.apple.appstored com.apple.eligibilityd com.apple.ShortcutsUI";
+    com.apple.akd com.apple.appstored com.apple.eligibilityd com.apple.ShortcutsUI com.apple.audio.systemsoundserver-simd";
 // eligibilityd (iOS since xctest-parity, as visionOS below): runs at boot until it has written
 // /var/db/eligibilityd/eligibility.plist (KeepAlive PathState), then exits, as in Apple's simulators. Without the file
 // every app's (and hosted test's) os_eligibility read logged "[library] load_eligibility_plist: Failed to open
@@ -350,7 +359,7 @@ const WATCH_UI: &str = "com.apple.installcoordinationd com.apple.backboardd com.
     com.apple.amsaccountsd com.apple.watchgesturesd com.apple.devicecheckd com.apple.contactsd com.apple.calaccessd
     com.apple.remindd com.apple.mediaremoted com.apple.gamed com.apple.linkd
     com.apple.telephonyutilities.callservicesd com.apple.corespotlightd com.apple.itunescloudd com.apple.shazamd
-    com.apple.akd com.apple.intelligencecontextd";
+    com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd";
 const WATCH_UI_SLIM: &str = "com.apple.backboardd com.apple.Carousel com.apple.TextInput.kbd com.apple.FileCoordination
     com.apple.nanoregistryd com.apple.nanotimekitd";
 // Platforms 2: visionOS. SurfBoard is its SpringBoard; vhmdd (the simulator's virtual head-mounted display,
@@ -397,7 +406,8 @@ const XR_UI: &str = "com.apple.togetherd com.apple.installcoordinationd com.appl
     com.apple.mediaanalysisd com.apple.mediaanalysisd.service com.apple.siriactionsd com.apple.managedassetsd
     com.apple.eligibilityd com.apple.telephonyutilities.callservicesd com.apple.videosubscriptionsd
     com.apple.shazamd com.apple.WebBookmarks.webbookmarksd com.apple.medialibraryd com.apple.backgroundassets.user
-    com.apple.itunescloudd com.apple.biomed com.apple.akd com.apple.intelligencecontextd com.apple.ShortcutsUI";
+    com.apple.itunescloudd com.apple.biomed com.apple.akd com.apple.intelligencecontextd com.apple.ShortcutsUI
+    com.apple.audio.systemsoundserver-simd";
 const XR_UI_SLIM: &str = "com.apple.backboardd com.apple.SurfBoard com.apple.vhmdd com.apple.wakeboardd com.apple.RealityEnvironment
     com.apple.TextInput.kbd com.apple.FileCoordination";
 // No fpsim2host on tvOS / watchOS: their FileProvider has no FPSimulatorSupportInterface (no Files app), so it exited 1
