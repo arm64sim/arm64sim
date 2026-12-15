@@ -131,7 +131,9 @@ mod tests {
     #[test]
     fn pin_matches_swift_version() {
         assert_eq!(pin().version, crate::dev::SWIFT_VERSION.trim());
-        assert!(pin().url().contains(&format!("swift-{}-x86sim", pin().version)), "{}", pin().url());
+        // arm64sim: x86Sim's release on x86_64, the fork's (github.com/arm64sim/swift) on aarch64 (pins.toml arch_names)
+        let build = if cfg!(target_arch = "x86_64") { "x86sim" } else { "arm64sim" };
+        assert!(pin().url().contains(&format!("swift-{}-{build}", pin().version)), "{}", pin().url());
     }
 
     #[test]
