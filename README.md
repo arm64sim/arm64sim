@@ -93,13 +93,21 @@ no x86Sim. The rest are in [credits](#license-and-credits).
 
 ## Quick start
 
-1. Download `arm64sim-*-aarch64.AppImage` from Arm64Sim's [releases](https://github.com/arm64sim/arm64sim/releases)
-   (on x86-64, `x86sim-*-x86_64.AppImage` from [x86Sim's](https://github.com/x86sim/x86sim/releases/latest)).
-2. Make it executable and run it:
+1. Download `arm64sim-<version>-aarch64.AppImage` and `SHA256SUMS` from Arm64Sim's
+   [releases](https://github.com/arm64sim/arm64sim/releases) (on x86-64, `x86sim-*-x86_64.AppImage` from
+   [x86Sim's](https://github.com/x86sim/x86sim/releases/latest)). A build of the latest commit is the
+   `appimage-aarch64` artifact of a [CI run](https://github.com/arm64sim/arm64sim/actions/workflows/ci.yml): a zip
+   of the same files, to unzip into `~/Downloads`.
+2. Check it, keep it as `~/Applications/arm64sim.AppImage` and run it:
    ```sh
-   chmod +x arm64sim-*-aarch64.AppImage
-   ./arm64sim-*-aarch64.AppImage
+   cd ~/Downloads && sha256sum -c --ignore-missing SHA256SUMS
+   mkdir -p ~/Applications
+   mv arm64sim-*-aarch64.AppImage ~/Applications/arm64sim.AppImage
+   chmod +x ~/Applications/arm64sim.AppImage
+   ~/Applications/arm64sim.AppImage
    ```
+   Any folder and name work. A name without a version stays the same when Arm64Sim updates itself (a versioned
+   one takes the new release's name). It opens the hub in an app window.
 3. Follow the **Setup** page. It checks your computer, downloads iOS 27.2 from Apple (about 8 GB), gets it ready
    and creates your first iPhone.
 4. Optional: Setup's **Apple's simulator parts** step takes Apple's SimulatorHID and CoreSimulatorBridge from Xcode:
@@ -107,6 +115,15 @@ no x86Sim. The rest are in [credits](#license-and-credits).
    `Contents/Resources/Packages/XcodeSystemResources.pkg` (about 150 MB) copied from a Mac. Input and simctl's app
    commands (`x86sim install`, `launch`, `openurl`, ...) work without them, on x86Sim's own code; with them, phones use
    Apple's own at their next boot. From a terminal: `x86sim ctl xip applesim <file>`.
+5. Optional, after the first run:
+   - The app menu: Setup's **In the app menu** step, or `~/Applications/arm64sim.AppImage install-desktop`.
+   - The command line: link the name the AppImage keeps pointed at itself (it follows moves and updates), as
+     `arm64sim` and, for x86Sim's scripts and docs, `x86sim` (the same program):
+     ```sh
+     ln -s ~/.local/share/x86sim/x86sim.AppImage ~/.local/bin/arm64sim
+     ln -s ~/.local/share/x86sim/x86sim.AppImage ~/.local/bin/x86sim
+     arm64sim version
+     ```
 
 That's it. On most distributions nothing is installed outside your home directory and no root is needed. Where
 unprivileged user namespaces are blocked (Ubuntu's default, for example), Setup asks for your password once.

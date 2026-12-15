@@ -206,7 +206,7 @@ replacement for x86Sim on arm64 hosts. Only what tells the two apart carries Arm
 | Arm64Sim's | Where |
 |---|---|
 | The command `arm64sim`: the same program as `x86sim` (a link to it), which stays | `cli/arm64sim`; the AppImage's payload (`build/release/appimage.sh`) and AppRun (`arm64sim <command>`) |
-| The AppImage `arm64sim-<version>-aarch64.AppImage`, and the updater's releases | `build/release/appimage.sh` (`NAME`, `UPDATE_INFO`); core `update.rs` (`REPO`, `ASSET_PREFIX`) |
+| The AppImage `arm64sim-<version>-aarch64.AppImage`, and the updater's releases. README installs it as `~/Applications/arm64sim.AppImage`: a version-less name, which an update keeps (x86Sim's rule for `x86sim.AppImage`) | `build/release/appimage.sh` (`NAME`, `UPDATE_INFO`); core `update.rs` (`REPO`, `ASSET_PREFIX`, `versioned`) |
 | The name shown: hub titles and header, the app menu entry, `--version`, help's first line, release titles | web `main.rs` `NAME`; `build/release/x86sim.desktop`; core `bin/x86sim.rs`, `bin/x86sim_parts/{aot,update}.rs`, `help.txt`; `release.yml` |
 | Its own icon (TRADEMARKS.md: no x86Sim logo) | `build/release/x86sim.png` and `tools/launcher/web/assets/icon.png` (same file names as x86Sim's), source `build/release/arm64sim-icon.svg` |
 

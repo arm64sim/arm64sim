@@ -174,7 +174,7 @@ pub fn install(rel: &Release, target: &Path, done: Arc<AtomicU64>) -> Result<Pat
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
     // the file keeps its name when it is version-less ("x86sim.AppImage"); a versioned name follows the release
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let dest = if version_key(name.trim_start_matches(ASSET_PREFIX).trim_end_matches(asset_suffix().as_str())).is_some() { dir.join(&rel.asset_name) } else { target.to_path_buf() };
+    let dest = if versioned(name) { dir.join(&rel.asset_name) } else { target.to_path_buf() };
     std::fs::rename(&part, &dest).with_context(|| format!("replacing {}", dest.display()))?;
     // the stable name (<data>/x86sim.AppImage, which the app menu's entry runs) follows the new file (desktop.rs)
     crate::desktop::follow(&dest);
@@ -198,6 +198,12 @@ pub fn install(rel: &Release, target: &Path, done: Arc<AtomicU64>) -> Result<Pat
         }
     }
     Ok(dest)
+}
+
+/// An AppImage file name with a release version in it ("arm64sim-0.15.0-aarch64.AppImage"), which an update replaces
+/// with the new release's name; a version-less one ("arm64sim.AppImage", README's) is kept
+fn versioned(name: &str) -> bool {
+    version_key(name.trim_start_matches(ASSET_PREFIX).trim_end_matches(asset_suffix().as_str())).is_some()
 }
 
 /// A SHA256SUMS text names `file`
@@ -353,6 +359,9 @@ mod tests {
         assert!(version_key("v0.2.0-pre1") > version_key("0.1.0"));
         assert_eq!(version_key("0.1.0-pre2-3-gabc1234"), version_key("v0.1.0-pre2"));
         assert_eq!(version_key("0.1.0 (checkout)"), None);
+        // arm64sim: README's install name is kept through updates; a release's name follows the next release
+        assert!(!versioned("arm64sim.AppImage") && !versioned("x86sim.AppImage"));
+        assert!(versioned(&format!("arm64sim-0.15.0{}", asset_suffix())));
         assert_eq!(version_key("0.12.9-24-ga0a94e08 (checkout)"), None);
         assert_eq!(version_key("0.12.9-24-ga0a94e08-dirty (checkout)"), None);
     }
