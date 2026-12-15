@@ -91,6 +91,11 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   iOS, watchOS and visionOS: their server, `systemsoundserver-simd`, was only in tvOS's job list. It is in all four
   now. (core `boot/jobs.rs`) x86Sim has since made the iOS part of this fix itself (e96bd9dce); watchOS and visionOS
   are the fork's.
+- Xcode.xip's signature check failed on Fedora and RHEL ("Apple's signature over the .xip doesn't match: pkeyutl:
+  Can't set parameter "digest:sha1""): their crypto policy refuses SHA-1 signature digests, and Xcode releases are
+  signed with one. The check now recovers what the signature signs (`pkeyutl -verifyrecover`, which takes no digest)
+  and compares it whole with the expected DigestInfo, RFC 8017's own way to verify it; a wrong digest or a damaged
+  signature still fails. (core `account.rs` `verify_xip`)
 
 ## arm64jit parity
 
