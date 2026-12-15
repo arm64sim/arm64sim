@@ -51,5 +51,14 @@ for k in sim mac; do
   xcrun -sdk $sdk swiftc -target $tgt -O "$S/objcswift.swift" "$O/objcpart.$k.o" -lobjc -o "$O/objcswift.$k"
 done
 xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -O -o "$O/sleepprobe.sim" "$S/sleepprobe.swift"
+# arm64sim: the native path's fixes (docs/ARM64.md "Probes"; tests/arm64/native.sh runs them all on a phone)
+# a guest's Linux calls with svc #0xffe9 / #0xfffe: answers, registers, the caller's signal mask
+$SIM -Wall -o "$O/linuxsvc.sim" "$S/linuxsvc.c"
+# the dyld cache's range (0x180000000-0x2C0000000) is kept for the cache
+$SIM -Wall -o "$O/cacherange.sim" "$S/cacherange.c"
+# GitHub issue #297: an app's copy gives up CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH and CAP_FOWNER
+$SIM -Wall -o "$O/daccaps.sim" "$S/daccaps.c"
+# libAccessibility's preference reads don't wait on backboardd's AX server (geteuid 501 for its calls)
+$SIM -Wall -o "$O/axprefs.sim" "$S/axprefs.c"
 rm -f "$O"/*.o
 ls -l "$O"

@@ -47,6 +47,8 @@ MacBook Pro M1 Pro, Fedora Asahi (kernel 7.3, 16 KB pages), Mesa 26.2.8 (Honeykr
 - `mtlvk selftest` and `selftest-compute` pass on the GPU, and every GPU buffer is shared by udmabuf (none copied).
 - `x86sim log show` decodes the shared cache's messages; launchd's job run times are right.
 - Safari opens a page (example.com). `x86sim memwarn` reaches SpringBoard and the daemons that watch for it.
+- Darling's modes: rootless (a dev build, `DARLING_ROOTLESS=1`) and userns (the AppImage's default: uid 0 in a user
+  namespace, every capability in it). `tests/arm64/native.sh` passes in both.
 
 ## Checked and not a gap
 
@@ -101,22 +103,37 @@ libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82); "Keeping
 |---|---|---|
 | Translation, AOT image, JIT cache, `translator.conf`, its knobs | Not needed: the code runs natively | core `aot::TRANSLATED` |
 | TSD reads (`mrs TPIDRRO_EL0`) | Rewritten at their first fault | darling-xnu `sigexc.c`, mldr `tsd_rewrite.h` |
-| Guest `svc #0x80` (`h_xnu_syscall`, x86sim#264), with `h_sigmask` and the time traps | Same answers | mldr seccomp filter + trampoline page; darling-xnu `emulate_darwin_svc` |
-| Shims' `svc #0xffe9` Linux calls (`kLinuxA64Svc`) | Made by the SIGSYS handler | darling-xnu `emulate_darwin_svc` |
-| `geteuid()` 501 for libAccessibility's own calls and in fileproviderd (`h_geteuid`) | Same: libAccessibility's `__TEXT` from the cache's image list, the caller from the frame chain | darling-xnu `geteuid.c` (Settings' list: 7.7 s before these changes, 4.9 s after) |
-| An app gives up CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER (`drop_dac_caps`, x86sim#297) | Same, before the app's first instruction; `X86SIM_A64_DAC_CAPS=1` keeps them | mldr `drop_dac_caps` |
-| `shared_region_check_np` answers the simulator cache's base (`h_shared_region_check`, x86Sim 40304c82) | Same: the lowest mapping of the cache file, checked for `dyld_v1` | darling-xnu `shared_region_check_np.c` |
-| iOS 26 runtimes (x86Sim 7e220274): the cache's range from 0x180000000 kept free | Same (tvOS's, watchOS's and visionOS's caches are there too): mldr reserves 0x180000000 to 0x2C0000000. The rest is translator-only: its stub dylibs' `minos`, its `objc_msgSend` cache, its dyld_sim and `_collecting_in_critical` patches. An iOS 26 runtime itself isn't tried natively yet | mldr `SIM_SHARED_REGION_BASE` |
+| Guest `svc #0x80` (`h_xnu_syscall`, x86sim#264), with `h_sigmask` and the time traps | Same answers | mldr seccomp filter + trampoline page; darling-xnu `emulate_darwin_svc` (probe `rawsvc`) |
+| Shims' `svc #0xffe9` Linux calls (`kLinuxA64Svc`) | Made by the SIGSYS handler, with the caller's signal mask (a blocking read can be interrupted) | darling-xnu `emulate_darwin_svc` (probe `linuxsvc`) |
+| `geteuid()` 501 for libAccessibility's own calls and in fileproviderd (`h_geteuid`) | Same: libAccessibility's `__TEXT` from the cache's image list, the caller from the frame chain; `X86SIM_A64_AX_EUID` overrides the 501 (0: Darling's answer) | darling-xnu `geteuid.c` (probe `axprefs`: 12 reads in 0.03 s; 11.3 s with the phone booted with `X86SIM_A64_AX_EUID=0`) |
+| An app gives up CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER (`drop_dac_caps`, x86sim#297) | Same, before the app's first instruction; `X86SIM_A64_DAC_CAPS=1` keeps them | mldr `drop_dac_caps` (probe `daccaps`, userns mode) |
+| `shared_region_check_np` answers the simulator cache's base (`h_shared_region_check`, x86Sim 40304c82) | Same: the lowest mapping of the cache file, checked for `dyld_v1` | darling-xnu `shared_region_check_np.c` (probes `rawsvc`, `cacherange`) |
+| iOS 26 runtimes (x86Sim 7e220274): the cache's range from 0x180000000 kept free | Same (tvOS's, watchOS's and visionOS's caches are there too): mldr reserves 0x180000000 to 0x2C0000000. The rest is translator-only: its stub dylibs' `minos`, its `objc_msgSend` cache, its dyld_sim and `_collecting_in_critical` patches. An iOS 26 runtime itself isn't tried natively yet | mldr `SIM_SHARED_REGION_BASE` (probe `cacherange`) |
 | `MADV_FREE` / `MADV_FREE_REUSABLE` drop the pages | Same: Linux `MADV_FREE`, then `MADV_DONTNEED` on the whole pages inside | darling-xnu `madvise.c` |
-| The `open_dprotected_np` family and `guarded_open_np`: EFAULT for a path it can't read (`h_path_efault`); `openat_dprotected_np` exists (`h_openat_dprotected`) | Same | darling-xnu `openat.c`, `stub.c`, `guarded_open_np.c`, `open_dprotected_np.c` |
-| `thread_get_state` of a running thread; the unified `ARM_THREAD_STATE` flavour | Same: the thread is held, waited for and read, then released; the unified flavour has its header | darlingserver `thread.c`, `misc.c` |
-| A crash record, with dyld's and `abort_with_payload`'s reason | Same file and lines | darling-xnu `sigexc.c` (`sigexc_crashlog`, `sigexc_crashlog_abort`), `abort_with_payload.c` |
+| The `open_dprotected_np` family and `guarded_open_np`: EFAULT for a path it can't read (`h_path_efault`); `openat_dprotected_np` exists (`h_openat_dprotected`) | Same | darling-xnu `openat.c`, `stub.c`, `guarded_open_np.c`, `open_dprotected_np.c` (probe `dprotfault`) |
+| `thread_get_state` of a running thread; the unified `ARM_THREAD_STATE` flavour | Same: the thread is held, waited for and read, then released; the unified flavour has its header | darlingserver `thread.c`, `misc.c` (probes `getstaterun`, `gcsuspend`, `sigctxgc`) |
+| A crash record, with dyld's and `abort_with_payload`'s reason | Same file and lines | darling-xnu `sigexc.c` (`sigexc_crashlog`, `sigexc_crashlog_abort`), `abort_with_payload.c` (probe `crashsig`) |
 | A converted signal's `si_signo` (Darwin's number) | Same | darling-xnu `sigaction.c` |
 | Apps' `DYLD_*` (`X86SIM_A64_GENV_`), `DYLD_SHARED_CACHE_DIR` | Same | mldr `apply_guest_env`; core `mksimdevice.rs` |
 | `x86sim debug` (the gdb stub lldb attaches to) and `x86sim profile` (the sampler) | Not yet: both commands say so at once (core `aot::translator_only`) | Known gaps |
 
-The probes in `tests/arm64` check these (`x86sim --phone NAME spawn tests/arm64/<probe>.sim`). Natively every one
-passes, except for results that are the hardware's or another platform's: `hello` exits 7 on purpose; `icstress` gets
+### Probes
+
+**Every fix to the native path comes with a probe**, as every libarm64jit fix does in x86Sim: a small simulator program
+in `tests/arm64` that shows the issue and fails without the fix. A fix ported from x86Sim usually brings x86Sim's own
+probe; one found here, or one x86Sim has no probe for, gets a new one. The convention is x86Sim's:
+
+- `tests/arm64/<name>.c` (or `.m`, `.swift`), its header saying what it checks, the issue, and the run command. One line
+  per check, `ok` or `BAD`; the exit status is the number of BAD lines.
+- A line in `build/mac-build-arm64-tests.sh` (the fork's probes in a block of their own at its end); built on Linux and
+  committed with the `.sim` it builds.
+- Checked both ways before it is committed: it fails without the fix, passes with it (a switch that turns the fix
+  off, like `X86SIM_A64_AX_EUID=0`, shows the first; otherwise the build before the fix). When the fix only matters in
+  one Darling mode (uid 0: the userns mode), run it there; the probe says when it has nothing to check.
+- Its row in the table above names it, and `tests/arm64/native.sh` runs it with the rest.
+
+`tests/arm64/native.sh PHONE [PROBE...]` runs every probe on an iOS phone and compares each exit status with the native
+result. Every one passes, except for results that are the hardware's or another platform's (native.sh expects them): `hello` exits 7 on purpose; `icstress` gets
 SIGILL for `ic iallu`, which EL0 may not run (a device does the same); its `-tvos`, `-watchos` and `-xros` builds need
 that platform's phone; `memshare`'s 4 KB `MAP_FIXED` fails on 16 KB pages, as on a Mac; `stackovf` dies of SIGBUS at
 the guard page; `threadstack`'s sizes are 12 KB above what it asks, Apple's `PTHREAD_T_OFFSET` (libpthread keeps the
@@ -206,7 +223,8 @@ To take an update:
    take either side's binary by hand), for each platform it has binaries for (`X86SIM_PLATFORM=tvos|watchos|xros`; their
    SDKs come from `build/sdk/sim-sdk.py --runtime runtimes/<dir>`); `host/simhost/simhost` with
    `build/mac-build-simhost.sh`.
-6. Check on the arm64 host: boot a phone, open an app, `mtlvk selftest`.
+6. Check on the arm64 host: boot a phone, `tests/arm64/native.sh PHONE` (x86Sim's new probes run with the rest), open
+   an app, `mtlvk selftest`. A native fix made in step 3 comes with its probe ("Probes").
 
 Keep each fork change small, gated on the architecture, and in the layer that owns the job. Most of the changes above
 work on both architectures and can be offered to x86Sim, Darling or darlingserver; each one taken upstream is one
