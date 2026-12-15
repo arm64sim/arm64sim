@@ -98,6 +98,9 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   signature still fails. (core `account.rs` `verify_xip`)
 - The build scripts' Swift (`build/linux-swiftc.sh`'s `sdks/swift-<V>`, the shims script's `llvm-nm` fallback) follows
   `tools/dev/swift-version`, the Swift `x86sim dev setup swift` installs (6.4.3), instead of a 6.4.2 of their own.
+- The Linux build finds `dsymutil` where Debian and Ubuntu's `llvm-<N>` packages put it, as `dsymutil-<N>`
+  (`build/linux-bin/dsymutil`: clang's version, else the newest). `tests/lldb/build-app.sh` stopped at "dsymutil:
+  not found" without their `llvm` package.
 
 ## arm64jit parity
 
