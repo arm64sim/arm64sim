@@ -122,8 +122,13 @@ commit = "1947334ef7400d05eba37982ac21c50cda5e1688"
 repo = "https://github.com/x86sim/swift"
 version = "6.4.3"
 commit = "0094724b8e9d4b7cefe1a9e613c486a18ea65b69"
-url = "https://github.com/x86sim/swift/releases/download/swift-{version}-x86sim1/swift-frontend-{version}-{arch}-linux.tar.xz"
+# arm64sim: x86Sim publishes the x86_64 build; the aarch64 one is Arm64Sim's fork's (github.com/arm64sim/swift, branch
+# arm64sim: x86Sim's commits above and its workflow made to build for aarch64 too, f40d53098c), release
+# swift-<version>-arm64sim<n>. A new version here needs a new run there (docs/ARM64.md, "Keeping up with x86Sim")
+url = "https://github.com/{arch_repo}/releases/download/swift-{version}-{arch_build}/swift-frontend-{version}-{arch}-linux.tar.xz"
+arch_names = { repo = { x86_64 = "x86sim/swift", aarch64 = "arm64sim/swift" }, build = { x86_64 = "x86sim1", aarch64 = "arm64sim1" } }
 sha256.x86_64 = "978e7ee872acedea82c373d62f1764b15d9d2c9fae9e36cb095588f4fb2af01d"
+sha256.aarch64 = "3b0671904ec5f42c8f2d9840b9e525115ffdfd9fca9f7b9593fefe0f81ae6ecd"
 
 # Ubuntu 24.04's libxml2 and the ICU it links, for the Swift toolchain's lldb (core swiftlldb.rs): swift.org's Ubuntu
 # 24.04 build links libxml2.so.2, which distributions with libxml2 2.14+ no longer have (libxml2.so.16). Ubuntu 26.04

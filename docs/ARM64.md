@@ -272,6 +272,11 @@ To take an update:
    `build/mac-build-simhost.sh`.
 6. Check on the arm64 host: boot a phone, `tests/arm64/native.sh PHONE` (x86Sim's new probes run with the rest), open
    an app, `mtlvk selftest`. A native fix made in step 3 comes with its probe ("Probes").
+7. Swift compiler: if x86Sim moved `tools/dev/pins.toml`'s `[swift_frontend]` (a new `version` or `commit`), merge
+   x86Sim's `x86sim` branch of github.com/x86sim/swift into the fork's `arm64sim` branch (github.com/arm64sim/swift),
+   run its "x86Sim swift-frontend" workflow with `arch: aarch64` and the next `build`, and pin the release's
+   `sha256.aarch64` (and `arch_names.build.aarch64` when it changed). Until then `x86sim dev setup swift-frontend`
+   reports "none for aarch64" and keeps the toolchain's own compiler.
 
 Keep each fork change small, gated on the architecture, and in the layer that owns the job. Most of the changes above
 work on both architectures and can be offered to x86Sim, Darling or darlingserver; each one taken upstream is one

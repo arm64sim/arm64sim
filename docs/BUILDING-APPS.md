@@ -30,8 +30,10 @@ Xcode's Swift compiler and swift.org's of the same release differ in places wher
 that builds in Xcode should build here too, so x86Sim's dev toolchain runs swift.org's compiler with fixes for those.
 Only `swift-frontend` changes. The fixes are commits on branch `x86sim` of
 [x86sim/swift](https://github.com/x86sim/swift) (a fork of swiftlang/swift, on the release's tag), whose workflow builds
-`swift-frontend` for Linux x86_64 and publishes it as a release; `tools/dev/pins.toml` `[swift_frontend]` pins that
-download by version and SHA-256 (the version is `tools/dev/swift-version`'s). `x86sim dev setup` (also `setup swift`,
+`swift-frontend` for Linux x86_64 and publishes it as a release; Arm64Sim's fork
+[arm64sim/swift](https://github.com/arm64sim/swift) (branch `arm64sim`: the same commits, its workflow building for
+aarch64 too) publishes the Linux aarch64 one. `tools/dev/pins.toml` `[swift_frontend]` pins each download by version
+and SHA-256 (the version is `tools/dev/swift-version`'s). `x86sim dev setup` (also `setup swift`,
 `repair` and the step `swift-frontend`) downloads it into `~/.local/share/x86sim-dev/swift-frontend`, a view of the
 toolchain on PATH (its `usr/lib`, `usr/share` and the rest are the toolchain's), when that toolchain is the same
 release; x86Sim's builds then hand the Swift driver that frontend (`SWIFT_DRIVER_SWIFT_FRONTEND_EXEC`; one set by the
