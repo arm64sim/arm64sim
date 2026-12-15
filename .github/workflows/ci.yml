@@ -42,19 +42,27 @@ jobs:
       fresh: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh }}
   web:
     # the hub's page (Rust → WebAssembly): its committed build (tools/launcher/core/src/share/dist) is what its source builds
+    # Arm64Sim: on arm64, where the fork's dist is built (build/web.sh): cargo hashes rustc's host into the page's
+    # symbol names, so the same source built on x86-64 differs (docs/ARM64.md)
     if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain of the page (tools/launcher/web/rust-toolchain.toml)
-        run: cd tools/launcher/web && rustup show active-toolchain
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH=$HOME/.cargo/bin:$PATH
+          fi
+          cd tools/launcher/web && rustup show active-toolchain
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cache/x86sim/web-tools
             ~/.cargo/registry
             tools/launcher/web/target
-          key: web-${{ runner.os }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
+          key: web-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
       - run: build/web.sh --check
   core-tests:
     # Arm64Sim: the core crate's unit tests (cargo test -p x86sim-core) on both machines

@@ -125,7 +125,10 @@ is on GitHub before the one that pins it.
 - **CI** (`ci.yml`) builds every component for x86_64 (`ubuntu-24.04`) and aarch64 (`ubuntu-24.04-arm`, GitHub's
   arm64 runner) and runs, on both, the core crate's tests (`core-tests`) and the hub's browser tests (`hub-tests`:
   `tests/hub-web` run.mjs, a11y.mjs, frames.mjs; Playwright's Chromium on arm64, which Chrome does not build for),
-  neither of which x86Sim's CI runs. Only aarch64 packs an AppImage. `build/release/deps-ubuntu.sh` leaves the arm64
+  neither of which x86Sim's CI runs. Only aarch64 packs an AppImage. The `web` job checks the hub's committed dist on
+  arm64: the fork builds it there (`build/web.sh`), and cargo hashes rustc's host triple into the page's symbol names,
+  so an x86-64 build of the same source differs. Rebuild it after taking x86Sim's changes (its dist is built on x86-64
+  and carries x86Sim's name). `build/release/deps-ubuntu.sh` leaves the arm64
   runner's apt mirrors alone (arm64 is on ports.ubuntu.com). `build/release/ci.sh` picks each machine's components (no arm64jit or arm64host on aarch64) and
   keys their caches by machine; `build.yml` takes the machine as `arch`.
 - **Releases** (`release.yml`, on a `v*` tag) are the aarch64 AppImage only. x86-64 is x86Sim's own: on x86-64, use
