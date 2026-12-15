@@ -27,6 +27,17 @@ const PBS: &[(&str, &str, &str, &str)] = &[
     ("3.13", "20261026", "3.13.18", "df15fe60d3ff55bf9dcf25824b5572756bb8816ff93865a273d3301d7066a8b7"),
     ("3.14", "20261026", "3.14.10", "4d3c16c59ed0802a3d1d34d8bce504b15ceeaff39d62dadecc6a9fa803412aed"),
 ];
+/// arm64sim: the aarch64 builds of PBS's releases: (full version, sha256), from each release's SHA256SUMS (which lists
+/// PBS's x86_64 sums too). Keyed by full version, so a release PBS moves to has none until it is added here (a test
+/// checks every PBS entry has one: an upstream sync that bumps PBS fails it)
+const PBS_AARCH64: &[(&str, &str)] = &[
+    ("3.9.24", "4a5faa90b3f76b235f2706be501605fc8f57e4f1e2c6c596e6fb328639e0d65a"),
+    ("3.10.19", "6ea9ff46ae3e0eb551558754c78a41cb90968b1950e1a2c716e339e6264bcc96"),
+    ("3.11.18", "ecf28575cd67fa7a53c7bf2355bae5cff2c496efeb51780d50a8b54441cdce74"),
+    ("3.12.16", "bb4b6392670c5d3f93876996fcaa19858a4a413a0c7720144c18b0d6f1f0db2d"),
+    ("3.13.18", "578d9da1983463ffb0c8c98ab0da2f18177f44069328eb0af847860c1eb05c3e"),
+    ("3.14.10", "90f48337bc3dd4ae6eda81e001e4c981236d403b6b5a07778bbdf94ee423dc00"),
+];
 /// Sonames the toolchain's lldb may need that a host can lack: (soname, the pinned package's file name prefix, the
 /// libraries taken from it, by soname)
 const COMPAT: &[(&str, &str, &[&str])] =
@@ -190,8 +201,12 @@ fn install_python(ver: &str, say: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let Some(&(_, tag, full, sha)) = PBS.iter().find(|p| p.0 == ver) else {
         bail!("lldb needs libpython{ver} and x86sim has no private build of it pinned (install Python {ver}'s shared library, or X86SIM_LLDB=/path/to/lldb)");
     };
-    ensure!(std::env::consts::ARCH == "x86_64", "no private Python for {} hosts (install libpython{ver})", std::env::consts::ARCH);
-    let url = format!("https://github.com/astral-sh/python-build-standalone/releases/download/{tag}/cpython-{full}%2B{tag}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz");
+    let (arch, sha) = match std::env::consts::ARCH {
+        "x86_64" => ("x86_64", sha),
+        "aarch64" => ("aarch64", PBS_AARCH64.iter().find(|p| p.0 == full).map(|p| p.1).with_context(|| format!("no private Python {full} for aarch64 hosts (install libpython{ver})"))?),
+        a => bail!("no private Python for {a} hosts (install libpython{ver})"),
+    };
+    let url = format!("https://github.com/astral-sh/python-build-standalone/releases/download/{tag}/cpython-{full}%2B{tag}-{arch}-unknown-linux-gnu-install_only_stripped.tar.gz");
     std::fs::create_dir_all(base())?;
     let tmp = base().join(format!(".python-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -528,6 +543,14 @@ pub fn status() -> (&'static str, String, &'static str) {
 
 #[cfg(test)]
 mod tests {
+    /// arm64sim: every private Python x86Sim pins has its aarch64 build pinned too (PBS_AARCH64)
+    #[test]
+    fn every_private_python_has_an_aarch64_build() {
+        for (ver, _, full, _) in super::PBS {
+            assert!(super::PBS_AARCH64.iter().any(|p| p.0 == *full), "Python {ver} ({full}) has no aarch64 sha256 in PBS_AARCH64");
+        }
+    }
+
     #[test]
     fn needed_of_an_elf() {
         // this test binary: an ELF64 that links libc

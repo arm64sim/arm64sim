@@ -166,9 +166,11 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
   walks along the frame pointers, plus the link register. It writes prof.cpp's raw format, so profile.rs reads it as
   is. Darling's own libraries (`/usr/lib/system/libsystem_kernel.dylib`, ...) are symbolicated from Darling's tree, and
   the Linux code below every thread (mldr, Darling's Linux side) is `[Darling: Linux side]`.
-- **Which lldb:** lldb runs on the host. x86Sim's private Swift lldb setup (`swiftlldb.rs`: its own Python and
-  Ubuntu's libxml2 and ICU) is pinned for x86-64 only, so on an arm64 host it is a distribution's `lldb`, swift.org's
-  toolchain where its libraries are present, or `X86SIM_LLDB=/path/to/lldb`.
+- **Which lldb:** the Swift toolchain's, as on x86-64 (`x86sim dev setup lldb`, or the first `x86sim debug`). Its
+  private Python (python-build-standalone) is pinned for aarch64 too (`swiftlldb.rs` `PBS_AARCH64`, with a test that
+  every x86-64 pin has one). Ubuntu's libxml2 and ICU, which only swift.org's Ubuntu 24.04 build lacks on newer
+  distributions, are still x86-64 only (`[lldb_libs]`); there `X86SIM_LLDB=/path/to/lldb` or a distribution's
+  `lldb` does.
 - **Slower attach:** lldb on Linux can't open the shared cache file, so it reads every library's symbols from the
   process; x86sim raises lldb's memory cache line to 16 KB natively (Calendar: 74 s to 36 s), but a big app still
   takes half a minute.
