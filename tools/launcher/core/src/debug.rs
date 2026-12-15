@@ -44,7 +44,9 @@ struct Gone;
 
 /// The process's stub socket: a running process is asked to start it (request file + SIGUSR1, again every 2 s). With
 /// `exe`, first waits until the process runs it: a process found by bundle id can still be the launch helper.
-fn ensure_stub(dir: &Path, udid: &str, gpid: i32, exe: Option<&Path>) -> Result<Result<PathBuf, Gone>> {
+/// arm64sim: natively there is no libarm64jit to ask (and SIGUSR1 would reach the app): the stub is a process of
+/// x86sim's own (native::gdbstub), started once; `launch`: the process waits for it before dyld (--launch).
+fn ensure_stub(dir: &Path, udid: &str, gpid: i32, exe: Option<&Path>, launch: bool) -> Result<Result<PathBuf, Gone>> {
     let pre = format!("x86sim-dbg-{udid}-");
     // sockets of processes that were killed (an exit removes its own)
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -75,9 +77,21 @@ fn ensure_stub(dir: &Path, udid: &str, gpid: i32, exe: Option<&Path>) -> Result<
     }
     // never probed with connect(): the stub takes every connection as a debugger and stops the process
     let mut asked: Option<Instant> = None;
+    let native_log = dir.join(format!("{pre}{gpid}.log"));
     while Instant::now() < end {
         if sock.exists() {
             return Ok(Ok(sock));
+        }
+        if !crate::aot::TRANSLATED {
+            if asked.is_none() {
+                asked = Some(Instant::now());
+                let mut c = std::process::Command::new(std::env::current_exe()?);
+                c.args(["ctl", "gdbstub", &hp.to_string()]).arg(&sock).args(launch.then_some("--launch"));
+                c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::fs::File::create(&native_log)?);
+                crate::boot::proc::spawn_detached(&mut c, true, false)?;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
         }
         if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             asked = Some(Instant::now());
@@ -89,6 +103,9 @@ fn ensure_stub(dir: &Path, udid: &str, gpid: i32, exe: Option<&Path>) -> Result<
             }
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if !crate::aot::TRANSLATED {
+        return Err(anyhow!("the debug stub for process {gpid} did not start ({})", native_log.display()));
     }
     Err(anyhow!("process {gpid} did not start its debug stub (an older translator: use --launch)"))
 }
@@ -227,14 +244,13 @@ pub struct Attach {
 
 /// Finds (or launches) the process, gets its stub up and makes lldb's setup commands
 pub fn prepare(dev: &Dev, r: &Request, ll: &Lldb) -> Result<Attach> {
-    crate::aot::translator_only("debugging")?;
     let u = udid(dev)?;
     let dir = debug_dir(dev);
     let (mut gpid, mut exe) = resolve(dev, &u, r.target, r.launch, r.wait)?;
     // --wait: the first process found can be one that never becomes the app (a replaced launch): look again
     let mut sock = None;
-    for _ in 0..20 {
-        match ensure_stub(&dir, &u, gpid, exe.as_deref().filter(|_| r.wait))? {
+    for i in 0..20 {
+        match ensure_stub(&dir, &u, gpid, exe.as_deref().filter(|_| r.wait), r.launch && i == 0)? {
             Ok(s) => {
                 sock = Some(s);
                 break;
@@ -247,6 +263,12 @@ pub fn prepare(dev: &Dev, r: &Request, ll: &Lldb) -> Result<Attach> {
     let syms = find_symbols(exe.as_deref(), r.symbols);
     let plat = exe.as_deref().map_or("ios", macho_platform);
     let mut setup = vec!["settings set target.load-script-from-symbol-file false".to_string(), "platform select remote-ios".into()];
+    if !crate::aot::TRANSLATED {
+        // arm64sim: lldb on Linux cannot use the runtime's shared cache file, so it reads every library's symbols from
+        // the process (hundreds of MB), by default 512 bytes per request to the native stub; 16 KB lines halve the
+        // time to attach to an app (Calendar: 74 s to 36 s)
+        setup.insert(0, "settings set target.process.memory-cache-line-size 16384".into());
+    }
     if ll.swift.as_ref().is_some_and(|s| s.resource_dir.is_some()) {
         // po / expression compile against the SDK the app was built with: another copy would define every shim twice.
         // Global (-g): lldb-dap selects a target of its own first, and new targets copy the global value

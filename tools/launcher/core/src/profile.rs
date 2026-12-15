@@ -90,7 +90,6 @@ pub fn linux_pid(gpid: i32, udid: &str) -> Option<i32> {
 
 /// APP (bundle id) or PID of a phone's process.
 pub fn resolve(inst: &Instance, app: &str) -> Result<Target> {
-    crate::aot::translator_only("profiling")?;
     let udid = udid_of(&inst.dir).ok_or_else(|| anyhow!("{} has no sim.env (never booted?)", inst.name))?;
     let gpid: i32 = if let Ok(p) = app.parse() {
         p
@@ -122,6 +121,22 @@ fn request(t: &Target, body: &str) -> Result<()> {
     Ok(())
 }
 
+/// arm64sim: natively there is no libarm64jit in the process to ask (and SIGUSR1 would reach the app): the sampler is
+/// a process of x86sim's own (native::sampler) that writes the same raw file; its pid is kept next to it.
+fn sampler_pidfile(raw: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sampler", raw.display()))
+}
+
+fn start_native(t: &Target, raw: &Path, period_us: u32, max_s: u32) -> Result<PathBuf> {
+    let log = PathBuf::from(format!("{}.log", raw.display()));
+    let mut c = Command::new(std::env::current_exe()?);
+    c.args(["ctl", "sampler", &t.hpid.to_string()]).arg(raw).args([period_us.to_string(), max_s.to_string(), t.udid.clone()]);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(&log)?);
+    let pid = crate::boot::proc::spawn_detached(&mut c, true, false)?;
+    std::fs::write(sampler_pidfile(raw), pid.to_string())?;
+    Ok(log)
+}
+
 /// A running profile: the raw file the process writes.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -141,13 +156,22 @@ pub fn start(t: &Target, period_us: u32, max_s: u32) -> Result<Session> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let raw = dir.join(format!("raw-{}-{}-{stamp}.txt", &t.udid[..t.udid.len().min(8)], t.gpid));
     let part = raw.with_extension("txt.part");
-    request(t, &format!("start {period_us} {max_s} {}\n", raw.display()))?;
+    let native_log = if crate::aot::TRANSLATED {
+        request(t, &format!("start {period_us} {max_s} {}\n", raw.display()))?;
+        None
+    } else {
+        Some(start_native(t, &raw, period_us, max_s)?)
+    };
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         if part.exists() || raw.exists() {
             return Ok(Session { target: t.clone(), raw, started: Instant::now() });
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(log) = native_log {
+        let why = std::fs::read_to_string(&log).unwrap_or_default();
+        bail!("the profiler for process {} did not start: {}", t.gpid, why.lines().last().unwrap_or("no reason given").trim());
     }
     let _ = std::fs::remove_file(request_path(t));
     bail!("process {} did not start the profiler (a translator without x86sim profile)", t.gpid)
@@ -156,6 +180,28 @@ pub fn start(t: &Target, period_us: u32, max_s: u32) -> Result<Session> {
 /// Stops it and waits for the complete raw file (a process that exited meanwhile leaves "<raw>.part": used as is).
 pub fn stop(s: &Session) -> Result<PathBuf> {
     let part = s.raw.with_extension("txt.part");
+    if !crate::aot::TRANSLATED {
+        // the sampler finishes the file (thread names, images, the end line) and renames it
+        // `x86sim ctl sampler PID RAW ...` (ctl tools run as x86sim-ctl), not another process that has the pid since
+        let ours = |p: u32| {
+            crate::boot::proc::is(p, "x86sim-ctl") && crate::boot::proc::Proc(p).argv().get(1..5).is_some_and(|a| a[0] == "ctl" && a[1] == "sampler" && a[3] == s.raw.to_string_lossy())
+        };
+        if let Some(p) = crate::boot::proc::pidfile(&sampler_pidfile(&s.raw)).filter(|&p| ours(p)) {
+            crate::boot::proc::kill(p, libc::SIGTERM);
+            let end = Instant::now() + Duration::from_secs(60);
+            while crate::boot::proc::Proc(p).alive() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = std::fs::remove_file(sampler_pidfile(&s.raw));
+        return if s.raw.exists() {
+            Ok(s.raw.clone())
+        } else if part.exists() {
+            Ok(part)
+        } else {
+            bail!("no profile from process {} ({})", s.target.gpid, s.raw.display())
+        };
+    }
     let alive = request(&s.target, "stop\n").is_ok();
     let end = Instant::now() + Duration::from_secs(if alive { 60 } else { 1 });
     while Instant::now() < end {
@@ -356,7 +402,13 @@ impl Symbolizer {
             let lin = darwin_to_linux(path);
             let name = lin.rsplit('/').next().unwrap_or(&lin).to_string();
             // a cache image: its install name is the path below the runtime root
-            let install = lin.find("/RuntimeRoot/").map(|i| &lin[i + "/RuntimeRoot".len()..]).unwrap_or(&lin);
+            let install = match lin.find("/RuntimeRoot/") {
+                Some(i) => &lin[i + "/RuntimeRoot".len()..],
+                // arm64sim: natively the runtime's images always come with their RuntimeRoot path; a bare one is
+                // Darling's own (/usr/lib/system/libsystem_kernel.dylib), not the cache's image of that name
+                None if !crate::aot::TRANSLATED => "",
+                None => &lin,
+            };
             if let (Some(c), Some(&i)) = (&cache, by_path.get(install)) {
                 let im = &c.images[i];
                 let Some(h) = c.header(im) else { continue };
@@ -368,8 +420,12 @@ impl Symbolizer {
                 files.push((*mh, lin, name));
             }
         }
+        // arm64sim: natively Darling's own libraries (libsystem_kernel, libsystem_pthread, ...: /usr/lib/system/...) run
+        // as Mach-O beside the runtime's; their files are in Darling's root (as dev/macos.rs finds it)
+        let darling_root = (!crate::aot::TRANSLATED).then(crate::setup::darling_bin).and_then(|d| d.parent()?.parent().map(|d| d.join("libexec/darling")));
         for (mh, lin, name) in files {
-            let Ok(bytes) = std::fs::read(&lin) else { continue };
+            let in_darling = |e| darling_root.as_ref().map_or(Err(e), |r| std::fs::read(r.join(lin.trim_start_matches('/'))));
+            let Ok(bytes) = std::fs::read(&lin).or_else(in_darling) else { continue };
             let Some(fi) = FileImage::parse(&bytes) else { continue };
             let h = &fi.header;
             let slide = mh.wrapping_sub(h.text_vmaddr());
@@ -394,6 +450,10 @@ impl Symbolizer {
                 }
                 return (format!("{}+{:#x}", im.name, a - im.lo), im.name.clone());
             }
+        }
+        // arm64sim: natively the Linux programs and libraries there are Darling's (mldr starts every thread)
+        if a >= 0x7f00_0000_0000 && !crate::aot::TRANSLATED {
+            return ("[Darling: Linux side]".into(), "darling".into());
         }
         // the translator's stub dylibs (libsystem's guest side, thread start) sit high, outside the image list
         if a >= 0x7f00_0000_0000 {
@@ -693,7 +753,7 @@ pub fn gecko(p: &Profile) -> Value {
         "meta": {"version": 24, "startTime": now - p.duration_ns as f64 / 1e6, "shutdownTime": null, "interval": p.period_ns as f64 / 1e6,
                  "stackwalk": 1, "processType": 0, "product": format!("x86Sim {} (pid {})", p.process, p.pid), "debug": false,
                  "gcpoison": false, "asyncstack": false, "presymbolicated": true, "categories": cats, "markerSchema": [],
-                 "platform": "x86Sim (arm64 translated to x86-64)", "oscpu": "", "abi": "", "misc": "", "toolkit": "", "appBuildID": "", "sourceURL": "",
+                 "platform": if crate::aot::TRANSLATED { "x86Sim (arm64 translated to x86-64)" } else { "x86Sim (arm64)" }, "oscpu": "", "abi": "", "misc": "", "toolkit": "", "appBuildID": "", "sourceURL": "",
                  "physicalCPUs": 0, "logicalCPUs": 0, "pausedRanges": []},
         "libs": [], "threads": threads, "processes": [], "pausedRanges": [],
     })
@@ -743,7 +803,9 @@ pub fn text(p: &Profile, top: usize) -> String {
     if p.lost > 0 {
         o += &format!("  ({} samples lost)\n", p.lost);
     }
-    o += "  times are of the translated x86-64 code (relative costs differ from a device)\n";
+    if crate::aot::TRANSLATED {
+        o += "  times are of the translated x86-64 code (relative costs differ from a device)\n";
+    }
     let mut by_kind: HashMap<Kind, u64> = HashMap::new();
     for &&(_, s) in &all {
         if let Some(&leaf) = p.stacks[s].last() {

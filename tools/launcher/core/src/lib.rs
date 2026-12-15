@@ -90,6 +90,9 @@ pub mod macho;
 /// Screenshots that point at elements: marks (outlines with refs), one element cropped
 pub mod marks;
 pub mod mksimdevice;
+// arm64sim: debug stub and profiler for natively run simulator code (an arm64 host has no libarm64jit)
+#[cfg(target_arch = "aarch64")]
+pub mod native;
 /// CoreMotion's sensors for apps (host/simmotion): constant samples and recordings apps read
 pub mod motion;
 /// Background work for apps (host/simbg): BGTaskScheduler tasks on demand, content-available pushes

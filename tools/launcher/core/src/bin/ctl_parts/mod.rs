@@ -7,6 +7,7 @@ pub mod bluetooth;
 pub mod boot;
 pub mod camera;
 pub mod debug;
+pub mod native;
 pub mod device;
 pub mod devctl;
 pub mod fb2png;
@@ -47,6 +48,8 @@ pub fn main(mut a: Vec<String>) -> std::process::ExitCode {
     let r = match tool.as_str() {
         "boot" => boot::main(a),
         "debug" => debug::main(a),
+        "gdbstub" => native::gdbstub(a),
+        "sampler" => native::sampler(a),
         "simctl" => simctl::main(a),
         "simdevice" => simdevice::main(a),
         "devctl" => devctl::main(a),

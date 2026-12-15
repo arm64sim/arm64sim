@@ -120,7 +120,9 @@ libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82); "Keeping
 | A crash record, with dyld's and `abort_with_payload`'s reason | Same file and lines | darling-xnu `sigexc.c` (`sigexc_crashlog`, `sigexc_crashlog_abort`), `abort_with_payload.c` (probe `crashsig`) |
 | A converted signal's `si_signo` (Darwin's number) | Same | darling-xnu `sigaction.c` |
 | Apps' `DYLD_*` (`X86SIM_A64_GENV_`), `DYLD_SHARED_CACHE_DIR` | Same | mldr `apply_guest_env`; core `mksimdevice.rs` |
-| `x86sim debug` (the gdb stub lldb attaches to) and `x86sim profile` (the sampler) | Not yet: both commands say so at once (core `aot::translator_only`) | Known gaps |
+| `x86sim debug`: the gdb stub lldb attaches to (`gdbstub.cpp`), `X86SIM_A64_DEBUG=wait` for `--launch` | Same packets and answers, from outside with ptrace; mldr waits for the tracer at `wait`. No hardware watchpoints (0 slots, as libarm64jit reports) | core `native/gdbstub.rs` (`x86sim ctl gdbstub`), mldr; "Debugging and profiling" |
+| `x86sim profile`: the sampler (`prof.cpp`) | Same raw file, from perf events on each thread | core `native/sampler.rs` (`x86sim ctl sampler`); "Debugging and profiling" |
+| The process's image list starts with its main executable (libarm64jit's copy of `dyld_all_image_infos`) | Same, in Darling's dyld's own list: lldb finds the program, `task_info(TASK_DYLD_INFO)` readers too | Darling dyld `dyld2.cpp` `useSimulatorDyld` (probe `dyldinfo`) |
 
 ### Probes
 
@@ -145,11 +147,34 @@ the guard page; `threadstack`'s sizes are 12 KB above what it asks, Apple's `PTH
 `pthread_t` there), as on a device; `crashsig`'s `align` case returns because this CPU doesn't fault unaligned
 accesses. `shimrebind` takes libsimshim's guest path (`/Volumes/SystemRoot/<repo>/host/simshim/arm64/compat/libsimshim.dylib`).
 
+## Debugging and profiling
+
+x86Sim builds its debugger stub and sampler into libarm64jit. Natively there is no translator, so `x86sim debug` and
+`x86sim profile` run x86sim's own, from outside the process; everything above them (debug.rs, profile.rs, the MCP
+tools, the hub's Profile button) is x86Sim's, unchanged.
+
+- **Debugger:** `x86sim ctl gdbstub PID SOCKET` (core `native/gdbstub.rs`), started by debug.rs on the socket
+  libarm64jit's stub uses. It speaks the same gdb-remote dialect with ptrace: every thread seized, breakpoints written
+  as `brk #0` and removed on detach, single steps with `PTRACE_SINGLESTEP`, Darling's own signals (SIGSYS for a
+  trapped `svc`, the trap and TSD rewrites) passed on without a stop, the program's faults reported as Mach
+  exceptions. `--launch` starts the app with `X86SIM_A64_DEBUG=wait`, and mldr holds it before dyld until the stub is
+  attached (30 s at most), as libarm64jit does.
+- **Profiler:** `x86sim ctl sampler PID RAW PERIOD_US MAX_S` (core `native/sampler.rs`) opens a perf event on each
+  thread (user-mode task clock, allowed at the default `perf_event_paranoid` 2) and takes the call chain the kernel
+  walks along the frame pointers, plus the link register. It writes prof.cpp's raw format, so profile.rs reads it as
+  is. Darling's own libraries (`/usr/lib/system/libsystem_kernel.dylib`, ...) are symbolicated from Darling's tree, and
+  the Linux code below every thread (mldr, Darling's Linux side) is `[Darling: Linux side]`.
+- **Which lldb:** lldb runs on the host. x86Sim's private Swift lldb setup (`swiftlldb.rs`: its own Python and
+  Ubuntu's libxml2 and ICU) is pinned for x86-64 only, so on an arm64 host it is a distribution's `lldb`, swift.org's
+  toolchain where its libraries are present, or `X86SIM_LLDB=/path/to/lldb`.
+- **Slower attach:** lldb on Linux can't open the shared cache file, so it reads every library's symbols from the
+  process; x86sim raises lldb's memory cache line to 16 KB natively (Calendar: 74 s to 36 s), but a big app still
+  takes half a minute.
+- **A thread in a system call:** its pc is Darling's syscall page at 0xffff0000, inside the program's `__PAGEZERO`
+  for lldb, so frame 0 shows no instruction there; the frames below it are complete.
+
 ## Known gaps
 
-- `x86sim debug` and `x86sim profile`: x86Sim builds them into libarm64jit (its gdb stub and sampler), which an arm64
-  host doesn't run. Both fail at once with that reason. Native versions need a ptrace-based gdb-remote stub and a
-  sampler writing the same raw format.
 - A Darwin `svc #0x80` with a bad pointer, to a call Darling converts in user space (`stat`'s structure, signal
   sets, ...): XNU answers EFAULT, the program gets SIGSEGV (libarm64jit checks the pointers first, `xnu_bad_pointer`).
   Calls through libsystem_kernel's functions are not affected: there a bad pointer faults on a device too.

@@ -60,5 +60,7 @@ $SIM -Wall -o "$O/cacherange.sim" "$S/cacherange.c"
 $SIM -Wall -o "$O/daccaps.sim" "$S/daccaps.c"
 # libAccessibility's preference reads don't wait on backboardd's AX server (geteuid 501 for its calls)
 $SIM -Wall -o "$O/axprefs.sim" "$S/axprefs.c"
+# a process's own dyld_all_image_infos starts with its main executable (lldb, task_info readers)
+$SIM -Wall -o "$O/dyldinfo.sim" "$S/dyldinfo.c"
 rm -f "$O"/*.o
 ls -l "$O"

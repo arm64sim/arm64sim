@@ -58,6 +58,8 @@ stub (`linux/arm64jit/gdbstub.cpp`) that speaks debugserver's dialect on `/run/u
 It is off until asked for: `X86SIM_A64_DEBUG=1` (or `wait`) in the launch environment, or at run time a request file
 and `SIGUSR1`. The stub reports an `os_version` per platform, so lldb keeps the right loader on tvOS, watchOS and
 visionOS. Breakpoints are substituted in the translator's code fetch, never written to the app's memory.
+On an arm64 host (Arm64Sim) the app runs natively and the stub is x86sim's own, with ptrace: docs/ARM64.md,
+"Debugging and profiling".
 
 Limits:
 
@@ -93,6 +95,8 @@ between the app's (guest) code, native library functions and the translator, the
 speedscope JSON under `$X86SIM_SCRATCH/profiles`, open it at https://www.speedscope.app). The MCP tools `profile_start`
 / `profile_stop` do the same around anything you do meanwhile (`profile_stop` answers the summary and the file), and
 the browser viewer's **Profile 5 s** button (control links) downloads a profile of the app in front.
+
+On an arm64 host (Arm64Sim) the sampler is x86sim's own: docs/ARM64.md, "Debugging and profiling".
 
 How: the sampler is in the translator (`linux/arm64jit/prof.cpp`), off until asked for and started at run time through
 the debugger's request channel (a request file and `SIGUSR1`); nothing runs while no profile is taken. It counts each

@@ -59,8 +59,6 @@ fn run(a: Args) -> Result<i32> {
         return ask(json!({"cmd": "__stop__"}), 10.0).map(|_| 0);
     }
     let target = a.target.ok_or_else(|| fail(2, "x86sim debug: BUNDLEID or PID needed (--help)"))?;
-    // before lldb is looked for: setting it up wouldn't help on a host without the translator's stub
-    x86sim_core::aot::translator_only("debugging")?;
     let ll = Lldb::choose()?;
     let at = debug::prepare(&dev, &Request { target: &target, launch: a.launch, wait: a.wait, symbols: a.symbols.as_deref() }, &ll)?;
     if a.start {
