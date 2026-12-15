@@ -127,6 +127,9 @@ jobs:
             if [ -x "$b" ]; then echo "X86SIM_BROWSER=$b" >> "$GITHUB_ENV"; "$b" --version; exit 0; fi
           done
           npx -y playwright@1.52.0 install --with-deps chromium
+          # Ubuntu 24.04 lets a program make user namespaces (Chromium's sandbox) only with an AppArmor profile;
+          # Google Chrome's package brings one, Playwright's Chromium none: it exits at start without this
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           b=$(find ~/.cache/ms-playwright -path '*/chrome-linux/chrome' -type f | head -1)
           [ -n "$b" ] && "$b" --version && echo "X86SIM_BROWSER=$b" >> "$GITHUB_ENV"
       - name: Behaviour (run.mjs)
