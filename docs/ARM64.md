@@ -239,7 +239,10 @@ is on GitHub before the one that pins it.
   keys their caches by machine; `build.yml` takes the machine as `arch`.
 - **Releases** (`release.yml`, on a `v*` tag) are the aarch64 AppImage only. x86-64 is x86Sim's own: on x86-64, use
   x86Sim's releases. The x86_64 build stays in CI so that the fork's shared changes keep working there and can go back
-  to x86Sim.
+  to x86Sim. Versions follow x86Sim's (`v0.16.0`: x86Sim's 0.16.0 with the fork's changes); a fork release between
+  two of x86Sim's adds a revision, `v0.16.0.1`, which the updater (core `update.rs` `version_key`) puts after 0.16.0
+  and before 0.16.1's pre-releases. 0.16.0 and older skip four-part tags, so they don't offer 0.16.0.1: install it
+  by hand once.
 - **The GitHub Action** (`ci/x86sim-ci.sh`) installs Arm64Sim's release on an arm64 runner and x86Sim's on an x86-64
   one.
 - `build/release/appimage.sh` packs for the machine it runs on, with pinned aarch64 builds of ipsw, 7-Zip and

@@ -37,9 +37,13 @@ pub fn running_appimage() -> Option<PathBuf> {
     std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file())
 }
 
-/// "0.1.0-pre4" / "v0.1.0" -> sortable: (major, minor, patch, pre) with a final release after all its pre-releases.
+/// A release's place in order: (major, minor, patch, fork revision, pre-release); `pre` is u32::MAX for a full release.
+pub type VersionKey = (u32, u32, u32, u32, u32);
+
+/// "0.1.0-pre4" / "v0.1.0" -> sortable, with a final release after all its pre-releases. The fork's own releases
+/// between two of x86Sim's add a fourth part, its revision: "0.16.0.1" comes after 0.16.0 and before 0.16.1-pre1.
 /// git-describe suffixes ("-3-gabc1234") count as that version.
-pub fn version_key(v: &str) -> Option<(u32, u32, u32, u32)> {
+pub fn version_key(v: &str) -> Option<VersionKey> {
     // a checkout's ("0.12.9-24-ga0a94e08 (checkout)"): not a release, never compared
     if v.contains("(checkout)") {
         return None;
@@ -47,16 +51,17 @@ pub fn version_key(v: &str) -> Option<(u32, u32, u32, u32)> {
     let v = v.trim().trim_start_matches('v');
     let (core, rest) = v.split_once('-').map(|(a, b)| (a, Some(b))).unwrap_or((v, None));
     let n: Vec<u32> = core.split('.').map(|x| x.parse::<u32>().ok()).collect::<Option<_>>()?;
-    let (a, b, c) = match n[..] {
-        [a, b] => (a, b, 0),
-        [a, b, c] => (a, b, c),
+    let (a, b, c, r) = match n[..] {
+        [a, b] => (a, b, 0, 0),
+        [a, b, c] => (a, b, c, 0),
+        [a, b, c, r] => (a, b, c, r),
         _ => return None,
     };
     let pre = match rest {
         Some(r) if r.starts_with("pre") => r[3..].split(|ch: char| !ch.is_ascii_digit()).next()?.parse().ok()?,
         _ => u32::MAX,
     };
-    Some((a, b, c, pre))
+    Some((a, b, c, r, pre))
 }
 
 fn curl_json(url: &str) -> Result<serde_json::Value> {
@@ -77,7 +82,7 @@ pub fn effective_channel(ch: &str) -> &'static str {
     match ch {
         "stable" => "stable",
         "pre" => "pre",
-        _ if version_key(&crate::setup::version()).is_some_and(|k| k.3 != u32::MAX) => "pre",
+        _ if version_key(&crate::setup::version()).is_some_and(|k| k.4 != u32::MAX) => "pre",
         _ => "stable",
     }
 }
@@ -86,7 +91,7 @@ pub fn effective_channel(ch: &str) -> &'static str {
 pub fn latest(channel: &str) -> Result<Option<Release>> {
     let stable_only = effective_channel(channel) == "stable";
     let v = curl_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=20"))?;
-    let mut best: Option<(Release, (u32, u32, u32, u32))> = None;
+    let mut best: Option<(Release, VersionKey)> = None;
     let suffix = asset_suffix();
     for r in v.as_array().into_iter().flatten() {
         if r["draft"].as_bool().unwrap_or(false) || (stable_only && r["prerelease"].as_bool().unwrap_or(false)) {
@@ -364,5 +369,16 @@ mod tests {
         assert!(versioned(&format!("arm64sim-0.15.0{}", asset_suffix())));
         assert_eq!(version_key("0.12.9-24-ga0a94e08 (checkout)"), None);
         assert_eq!(version_key("0.12.9-24-ga0a94e08-dirty (checkout)"), None);
+        // the fork's revisions: after x86Sim's release, before its next one (and its pre-releases)
+        assert!(version_key("v0.16.0.1") > version_key("0.16.0"));
+        assert!(version_key("0.16.0.2") > version_key("v0.16.0.1"));
+        assert!(version_key("0.16.0.1-pre1") > version_key("0.16.0"));
+        assert!(version_key("0.16.0.1") > version_key("0.16.0.1-pre1"));
+        assert!(version_key("0.16.1-pre1") > version_key("0.16.0.1"));
+        assert!(version_key("0.17.0") > version_key("0.16.0.9"));
+        assert_eq!(version_key("0.16.0.1-3-gabc1234"), version_key("v0.16.0.1"));
+        assert_eq!(version_key("0.16.0"), version_key("0.16.0.0"));
+        assert_eq!(version_key("0.16.0.1.2"), None);
+        assert!(versioned(&format!("arm64sim-0.16.0.1{}", asset_suffix())));
     }
 }
