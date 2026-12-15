@@ -6,7 +6,7 @@ cfg = $(shell X86SIM_ROOT='$(ROOT)' sh -c '. cli/lib/config.sh; echo "$$$(1)"')
 PREFIX := $(call cfg,X86SIM_PREFIX)
 DBUILD := $(call cfg,X86SIM_DARLING_BUILD)
 
-.PHONY: all help submodules mtlvk lavapipe darling darling-configure darling-install sdks mac mac-diag clean
+.PHONY: all help submodules mtlvk lavapipe dsc-builder darling darling-configure darling-install sdks mac mac-diag clean
 
 all: mtlvk darling
 
@@ -15,11 +15,13 @@ help:
 	@echo "make mtlvk              linux/mtlvk (Rust, Vulkan): Metal stand-in, Linux side"
 	@echo "make lavapipe           linux/mtlvk/target/lavapipe: Mesa's CPU Vulkan driver for a device's GPU setting \"cpu\""
 	@echo "                        (build/lavapipe.sh; needs an LLVM with static libraries, or use your distribution's lavapipe)"
+	@echo "make dsc-builder        linux/dsc-builder/target/x86sim-dsc-builder: builds dyld_sim_shared_cache_arm64 on Linux"
+	@echo "                        for iOS 26.x runtimes (build/dsc-builder.sh)"
 	@echo "make darling            configure (once) and build Darling in $(DBUILD)"
 	@echo "make darling-install    build + install Darling into $(PREFIX) (sudo: bin/darling is setuid root;"
 	@echo "                        SUDO_PASS from the environment or a sudo prompt)"
 	@echo "make sdks               sdks/MacOSX.sdk from Apple's public CDN + a substitute sdks/iPhoneSimulator.sdk built from"
-	@echo "                        the runtime in runtimes/ (no Mac, no Apple ID; build/sdk/, docs/DEVELOPMENT.md)"
+	@echo "                        the runtime in runtimes/ (no Mac, no Apple ID; x86sim dev setup sdks, docs/DEVELOPMENT.md)"
 	@echo "make mac                build the simulator-side Mach-O binaries (host/*/arm64, simhost) on Linux with sdks/"
 	@echo "make mac-diag           build the optional arm64 diagnostic shims (host/simshim/diag/arm64)"
 
@@ -33,6 +35,9 @@ mtlvk:
 
 lavapipe:
 	build/lavapipe.sh
+
+dsc-builder:
+	build/dsc-builder.sh
 
 darling-configure:
 	@test -f "$(DBUILD)/build.ninja" || cmake -S external/darling -B "$(DBUILD)" -G Ninja \
@@ -50,8 +55,7 @@ darling-install: darling-configure
 	tools/debug/dinstall.sh
 
 sdks:
-	build/sdk/macos-sdk.py
-	build/sdk/sim-sdk.py
+	cli/x86sim dev setup sdks
 
 mac:
 	build/mac-build-simhost.sh

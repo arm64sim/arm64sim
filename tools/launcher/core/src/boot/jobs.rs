@@ -14,9 +14,9 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // A64_JOBS=slim drops usernotificationsd (~400-450 MB RSS under the JIT); home + one app does not need it. It keeps
 // sleepd (~20-45 MB RSS measured 2026-11-25): without it SpringBoard retried its lookup without pause, ~0.6 core of
 // SpringBoard + ~0.35 of darlingserver at rest on the home screen (with it: 0.02 + 0.01). A64_SLIM=1 (default)
-// parks Spotlight / WidgetRenderer before dyld (X86SIM_A64_SLIM_PARK). Without cloudd+diagnosticd
-// in the job set, securityd busy-retries those Mach lookups (~1.9 cores idle). Those two stay
-// runnable (not parked): a parked MachServices daemon accepts the lookup then hangs clients forever.
+// parks Spotlight / the widget renderers but WidgetRenderer_Activities before dyld (X86SIM_A64_SLIM_PARK).
+// Without cloudd+diagnosticd in the job set, securityd busy-retries those Mach lookups (~1.9 cores idle). Those two
+// stay runnable (not parked): a parked MachServices daemon accepts the lookup then hangs clients forever.
 // nsurlsessiond: without it cloudd busy-retries getActiveSessionIdentifiers (~70% of a core + huge log).
 // logd + logd_helper (on demand): the log store (data/var/db/diagnostics, uuidtext); diagnosticd: the live stream. Every
 // process logs into its firehose buffer as on Apple's simulator (X86SIM_OS_LOG=off: only installed apps) and reads it
@@ -176,15 +176,16 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // systemsoundserver-simd (tvOS, on demand, pressured exit): AudioToolbox's system sound server, which tvOS's UIKit asks
 // for in every app. Without it each app and test runner printed "[ssc] SSClientIPC.cpp:50 Couldn't connect to system
 // sound server", where Apple's tvOS 27.2 simulator prints nothing (tests/xctest-parity, 2026-11-30).
-// iOS, watchOS and visionOS too (their runtimes have the same job): it plays every system sound
-// (AudioServicesPlaySystemSound: the UI's sounds, the lock sound, apps' short sounds). Without it they were silent, the
-// completion callback coming at once (alarm.caf and the lock button now reach simaudio's tap, 2026-12-15). It starts at
-// the first sound; then ~8 MB anonymous RSS, and ~0.6% of a core idle, as AQME keeps its output stream running.
-// Compressed sounds (IMA4, AAC) stay silent: CA_UISoundClient::DequeueOutput pulls them with
-// AudioConverterFillComplexBufferRealtimeSafe, which won't refill a codec ("AudioConverter realtime-safety
-// violation: calling an unsafe AudioCodec"); not compared with Apple's simulator yet. iOS 27's keyboard clicks don't
-// come here: UIKit plays them through CoreHaptics from /Library/Audio/Tunings/Generic/Haptics/Library/
-// hapticpatternlibrary.plist, which no simulator runtime has.
+// iOS too (the runtime's own job: on demand, pressured exit; it does not start at boot): every system sound plays there,
+// from com.apple.audio.SystemSoundServer-Sim: AudioServicesPlaySystemSound / PlayAlertSound, SpringBoard's notification
+// sounds (ToneLibrary's TLAlertSystemSoundController for a push's or a local notification's "default") and its lock sound.
+// Without the job each call returned with nothing played: a push showed its banner in silence, AudioServicesPlaySystemSound
+// (1007)'s completion came back after ~15 ms, and `x86sim audio record` saw no stream. ~14 MB PSS once a sound has played.
+// watchOS and visionOS too (their runtimes have the same job; arm64sim, 2026-12-15). Compressed sounds (IMA4, AAC) stay
+// silent: CA_UISoundClient::DequeueOutput pulls them with AudioConverterFillComplexBufferRealtimeSafe, which won't
+// refill a codec ("AudioConverter realtime-safety violation: calling an unsafe AudioCodec"); not compared with Apple's
+// simulator yet. iOS 27's keyboard clicks don't come here: UIKit plays them through CoreHaptics from
+// /Library/Audio/Tunings/Generic/Haptics/Library/hapticpatternlibrary.plist, which no simulator runtime has.
 // akd (iOS, on demand: AuthKit's com.apple.ak.* Mach services): Sign in with Apple. ASAuthorizationAppleIDProvider's
 // request asks it (com.apple.ak.authorizationservices.xpc); without it the request failed at once with
 // ASAuthorizationError 1000 ("Connection init failed at lookup with error 3"), where Apple's 27.2 simulator shows its
@@ -204,6 +205,9 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // shortcut starts (WFUIPresenterLaunchAngelConnection), and without the job the endpoint was nil: the runner aborted
 // ("This process cannot connect to the view service endpoint.") and an App Shortcut tapped in Shortcuts or Spotlight never
 // ran its intent's perform() ("There was a problem running the shortcut", or nothing at all).
+// ClockAngel (iOS; angel, on demand, as in Apple's simulator): the alarm and timer alert UI, which liveactivitiesd names
+// as an alarm's content source. Without it an AlarmKit alarm reached "alerting" and its notification was delivered, but
+// no alert appeared.
 const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.apple.backboardd com.apple.SpringBoard
     com.apple.sleepd com.apple.TextInput.kbd com.apple.FileCoordination com.apple.usernotificationsd
     com.apple.InputUI com.apple.assistantd com.apple.assetsd com.apple.geod com.apple.navd com.apple.Maps.mapssyncd
@@ -225,7 +229,8 @@ const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.appl
     com.apple.ScreenTimeAgent com.apple.dmd com.apple.videosubscriptionsd com.apple.managedappdistributiond
     com.apple.shazamd com.apple.backgroundassets.user com.apple.merchantd com.apple.itunescloudd
     com.apple.sensorkitd com.apple.biomed com.apple.WebBookmarks.webbookmarksd com.apple.intelligencecontextd
-    com.apple.akd com.apple.appstored com.apple.eligibilityd com.apple.ShortcutsUI com.apple.audio.systemsoundserver-simd";
+    com.apple.akd com.apple.appstored com.apple.eligibilityd com.apple.ShortcutsUI com.apple.ClockAngel
+    com.apple.audio.systemsoundserver-simd";
 // eligibilityd (iOS since xctest-parity, as visionOS below): runs at boot until it has written
 // /var/db/eligibilityd/eligibility.plist (KeepAlive PathState), then exits, as in Apple's simulators. Without the file
 // every app's (and hosted test's) os_eligibility read logged "[library] load_eligibility_plist: Failed to open
@@ -276,6 +281,15 @@ fn ours(platform: &str, hostdir: &str, fm: bool, hid: bool) -> Vec<String> {
         v.push(format!("com.x86sim.nisimhost={}|mach:com.apple.CoreSimulator.NearbyInteraction", h("nisimhost")));
     }
     v.push(format!("com.x86sim.fseventsd={}|mach:com.apple.FSEvents", h("fseventsd")));
+    // Bluetooth LE (iOS; on demand: a CBManager's first lookup): host/bluetoothsim answers bluetoothd's
+    // com.apple.server.bluetooth.le.att.xpc with the virtual peripherals of `x86sim bluetooth`. MobileGestalt says the
+    // phone has Bluetooth, so CoreBluetooth connects there; with no such service the connection was invalid at once and
+    // every CBManager .unsupported, as in Apple's simulators. The device feature "bluetooth" (off by default; `x86sim
+    // bluetooth add` turns it on) drops the job when off: rapportd, sharingd and locationd connect at boot, so it would
+    // otherwise run on every phone.
+    if platform == "ios" {
+        v.push(format!("com.x86sim.bluetoothsim={}|mach:com.apple.server.bluetooth.le.att.xpc", h("bluetoothsim")));
+    }
     // Input: backboardd's SimulatorHID (Apple's from the user's Xcode.xip, else x86Sim's own drop-in, host/simhid;
     // mksimdevice points backboardd at it) registers at IndigoHIDRegistrationPort, which host/indigohid holds (started by
     // that registration) as a Mac's SimulatorKit does; it turns <data>/simhid.sock's lines into Apple's Indigo messages
@@ -530,11 +544,17 @@ mod tests {
         assert!(!j.iter().any(|x| x.starts_with("com.x86sim.openurl") || x == "com.apple.backboardd"));
         let ios = list("ios", "arm64", "full", true, false);
         assert!(ios.contains(&"com.apple.chronod".into()) && ios.contains(&"com.apple.dasd".into()));
+        assert!(ios.contains(&"com.x86sim.bluetoothsim=host/bluetoothsim/arm64/bluetoothsim|mach:com.apple.server.bluetooth.le.att.xpc".into()));
+        assert!(!j.iter().any(|x| x.starts_with("com.x86sim.bluetoothsim")));
         // #233: BackgroundShortcutRunner's progress UI (com.apple.shortcuts.view-service), else a shortcut never runs
         for p in ["ios", "xros"] {
             assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.ShortcutsUI".into()), "{p}");
         }
         assert!(!list("tvos", "arm64-tvos", "std", false, false).contains(&"com.apple.ShortcutsUI".into()));
+        // system sounds, notification sounds: AudioToolbox's system sound server, on iOS as on tvOS
+        for p in ["ios", "tvos"] {
+            assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.audio.systemsoundserver-simd".into()), "{p}");
+        }
     }
 
     /// #308: what the lean feature set leaves out of a boot, and what it keeps on purpose
