@@ -1,4 +1,10 @@
 #pragma once
+// arm64sim: Apple's compilers define __arm64__ on arm64, Linux's only __aarch64__. dyld chooses its host architecture
+// with __arm64__ / __x86_64__ (Architecture::current, GradedArchitectures, update_dyld_sim_shared_cache's default
+// -arch), and has no branch for anything else.
+#if defined(__aarch64__) && !defined(__arm64__)
+#define __arm64__ 1
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
