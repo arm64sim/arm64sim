@@ -76,7 +76,9 @@ rm -rf "$T"
 mkdir -p "$T"
 strip --strip-unneeded -o "$T/libvulkan_lvp.so" "$DL/inst/lib/libvulkan_lvp.so"
 # the libraries it needs that a computer without graphics may lack: libdrm, and the Vulkan loader for mtlvk itself
-syslib() { ldconfig -p 2>/dev/null | awk -v n="$1" '$1 == n && /x86-64/ { print $NF; exit }'; }
+# (ldconfig -p tags each library with its machine: x86-64, AArch64)
+case $(uname -m) in aarch64) LDTAG=AArch64 ;; *) LDTAG=x86-64 ;; esac
+syslib() { ldconfig -p 2>/dev/null | awk -v n="$1" -v t="$LDTAG" '$1 == n && index($0, "," t ")") { print $NF; exit }'; }
 for l in libdrm.so.2 libvulkan.so.1; do
 	p=$(syslib $l)
 	[ -n "$p" ] && [ -f "$p" ] || { echo "lavapipe: $l is not on this machine (libdrm2, libvulkan1 / vulkan-icd-loader)" >&2; exit 1; }
