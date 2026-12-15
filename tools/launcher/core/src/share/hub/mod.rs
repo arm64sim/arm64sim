@@ -326,7 +326,7 @@ fn route(srv: &Arc<Server>, req: &mut Req, g: &Grant, seg: &[&str]) -> Answer {
             ok(json!({
                 "schema": 1,
                 "running": on.len(), "memory_mb": instance::total_mb(&on), "n": n, "messages": msgs,
-                "aot": {"building": p["building"], "progress": p["progress"]},
+                "aot": {"building": p["building"], "progress": p["progress"], "native": !crate::aot::TRANSLATED},
                 "update": hub.update_view(),
                 "setup_needed": crate::setup::needed(),
                 "hub": host::load_hub(),

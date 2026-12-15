@@ -61,6 +61,8 @@ pub fn Versions() -> Element {
     let data = use_poll::<Value>(move || Some(format!("/api/hub/runtimes{}", if betas() { "?betas=1" } else { "" })), 1500);
     let mut del = use_signal(|| None::<Value>);
     let mut discard = use_signal(|| None::<Value>);
+    // arm64sim: no pre-translating where the code runs natively
+    let native = crate::hub().native();
     let v = data.get();
     let checking = v.as_ref().is_some_and(|v| v["checking"] == true);
     let check = move |_| { spawn(async move {
@@ -88,7 +90,7 @@ pub fn Versions() -> Element {
                         if let Some(s) = r["scope"].as_str().filter(|s| !s.is_empty()) { parts.push(s.to_string()); }
                         parts.push(format!("Build {}", r["build"].as_str().unwrap_or("")));
                         parts.push(fmt::plural(r["devices"].as_u64().unwrap_or(0) as usize, "device"));
-                        if let Some(t) = r["translated"].as_f64() { parts.push(format!("{:.1} GB translated", t / 1e9)); }
+                        if let Some(t) = r["translated"].as_f64().filter(|_| !native) { parts.push(format!("{:.1} GB translated", t / 1e9)); }
                         let detail = parts.join(" · ");
                         let (b1, b2, b3) = (r["build"].as_str().unwrap_or("").to_string(), r["build"].as_str().unwrap_or("").to_string(), r["title"].as_str().unwrap_or("").to_string());
                         let root = r["root"].as_str().unwrap_or("").to_string();
@@ -98,10 +100,12 @@ pub fn Versions() -> Element {
                             Row { key: "{r[\"dir\"].as_str().unwrap_or(\"\")}", item: true, title: r["title"].as_str().unwrap_or("").to_string(), detail,
                                 trailing: rsx! {
                                     if fetch.is_none() && !present { Badge { tone: "warning", if partial.is_some() { "Stopped" } else { "Files missing" } } }
-                                    if present {
+                                    if present && !native {
                                         Tip { text: "Get this version's apps ready ahead of time",
                                             button { class: "btn outline sm", r#type: "button", "aria-label": "Pre-translate {b3}", onclick: move |_| { let root = root.clone(); spawn(async move { match api::post("/api/hub/aot/select", json!({"root": root})).await { Ok(_) => go(crate::Route::Pretranslate {}), Err(e) => toast_err(e) } }); }, Icon { name: "zap" } "Pre-translate" }
                                         }
+                                    }
+                                    if present {
                                         Tip { text: "Delete this version (asks first)", button { class: "btn outline sm", r#type: "button", "aria-label": "Delete {b3}", "aria-haspopup": "dialog", onclick: move |_| del.set(Some(r1.clone())), Icon { name: "trash" } "Delete" } }
                                     } else if fetch.is_none() {
                                         button { class: "btn sm", r#type: "button", "aria-label": if partial.is_some() { format!("Resume {b3}") } else { format!("Download {b3}") }, onclick: move |_| { let (b, t) = (b1.clone(), b3.clone()); spawn(async move { fetch_build(b, t).await; data.reload(); }); }, Icon { name: "download" } if partial.is_some() { "Resume" } else { "Download" } }
@@ -162,6 +166,7 @@ pub fn Versions() -> Element {
 
 #[component]
 fn DeleteVersion(r: Value, onclose: EventHandler<()>) -> Element {
+    let native = crate::hub().native();
     let build = r["build"].as_str().unwrap_or("").to_string();
     let mut plan = use_signal(|| None::<Value>);
     let mut busy = use_signal(|| false);
@@ -204,8 +209,8 @@ fn DeleteVersion(r: Value, onclose: EventHandler<()>) -> Element {
             footer: rsx! {
                 if busy() { Busy { text: "Deleting…" } }
                 button { class: "btn ghost", r#type: "button", autofocus: true, disabled: busy(), onclick: move |_| onclose.call(()), "Cancel" }
-                Tip { text: "Pre-translated code stays, so a new download starts fast", button { class: "btn danger-outline", r#type: "button", disabled: blocked, onclick: move |_| go2(false), if p.is_some() { "Version only · {fmt::gb(rb)}" } else { "Version only" } } }
-                Tip { text: "Also its pre-translated code and caches; data other versions use stays", button { class: "btn danger", r#type: "button", disabled: blocked, onclick: move |_| g2(true), if p.is_some() { "Everything · {fmt::gb(rb + cb)}" } else { "Everything" } } }
+                Tip { text: if native { "Its caches stay" } else { "Pre-translated code stays, so a new download starts fast" }, button { class: "btn danger-outline", r#type: "button", disabled: blocked, onclick: move |_| go2(false), if p.is_some() { "Version only · {fmt::gb(rb)}" } else { "Version only" } } }
+                Tip { text: if native { "Also its caches; data other versions use stays" } else { "Also its pre-translated code and caches; data other versions use stays" }, button { class: "btn danger", r#type: "button", disabled: blocked, onclick: move |_| g2(true), if p.is_some() { "Everything · {fmt::gb(rb + cb)}" } else { "Everything" } } }
             },
             div { class: "flex flex-col gap-2 pb-2 text-sm",
                 if p.is_none() { Busy { text: "Measuring…" } }

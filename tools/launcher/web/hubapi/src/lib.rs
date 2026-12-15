@@ -213,6 +213,9 @@ pub struct Message {
 pub struct AotBrief {
     pub building: bool,
     pub progress: Option<Value>,
+    /// the host runs the simulator's arm64 code natively (an arm64 host): nothing to pre-translate
+    #[serde(default)]
+    pub native: bool,
 }
 
 /// GET /api/hub/state: the hub's state for the page: running devices, messages, the AOT build, updates, setup

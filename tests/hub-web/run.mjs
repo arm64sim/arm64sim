@@ -161,7 +161,15 @@ for (const [k, code] of [["2", "Digit2"], ["?", "Slash"], ["n", "KeyN"], ["j", "
 await sleep(400);
 ok((await ev("location.hash")) === "" && !(await ev("!!document.querySelector('dialog[open]')")), "keys 2, ?, n, j, Enter: nothing happens (no page change, no dialog)");
 ok(!(await ev("[...document.querySelectorAll('.kbd')].length")), "no key hints in the sidebar or anywhere");
-for (const [word, title] of [["Versions", "No version yet"], ["Pre-translate", "No version yet"], ["Settings", "Apple Account"], ["Setup", "This computer"], ["Develop", "Develop"], ["Devices", "logtest"]]) {
+// arm64sim: an arm64 host runs the simulator's code natively, and its hub offers no pre-translating (hub state
+// aot.native; X86SIM_BIN is built for this machine)
+const NATIVE = process.arch === "arm64";
+if (NATIVE) {
+  ok(!(await ev("[...document.querySelectorAll('aside nav a')].some(a => a.innerText.trim().startsWith('Pre-translate'))")), "sidebar: no Pre-translate on an arm64 host");
+  await ev("location.hash = '#/aot'");
+  ok(await waitFor("document.querySelector('main') && document.querySelector('main').innerText.includes('Not needed on this computer')"), "Pre-translate, opened directly: not needed on an arm64 host");
+}
+for (const [word, title] of [["Versions", "No version yet"], ...(NATIVE ? [] : [["Pre-translate", "No version yet"]]), ["Settings", "Apple Account"], ["Setup", "This computer"], ["Develop", "Develop"], ["Devices", "logtest"]]) {
   await ev(`[...document.querySelectorAll('aside nav a')].find(a => a.innerText.trim().startsWith(${JSON.stringify(word)})).click()`);
   ok(await waitFor(`document.querySelector('main') && document.querySelector('main').innerText.includes(${JSON.stringify(title)})`), `sidebar link: ${word}`);
   await shot(word.toLowerCase().replace(/[^a-z]/g, ""));

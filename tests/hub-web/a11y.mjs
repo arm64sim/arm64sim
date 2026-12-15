@@ -369,12 +369,18 @@ for (const [p, path, title] of [...PAGES, ["phone", "/?nodesync#/phone/device-a6
     await waitFor("!document.querySelector('table[data-device-table]')");
   }
 }
-// the stand-in translator above can't use the images x86sim aot names: the page says so and offers no run
+// the stand-in translator above can't use the images x86sim aot names: the page says so and offers no run.
+// arm64sim: an arm64 host has nothing to pre-translate (hub state aot.native): the page says only that
 await vp(1280, 860);
-await go("/#/aot", "document.body.innerText.includes('Translator outdated')");
-ok(await ev("document.querySelector('#aot-head')?.textContent === 'Translator outdated'"), "aot: an outdated translator is the page's state");
-ok(await ev("[...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Start' && b.disabled) && [...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Redo all' && b.disabled)"), "aot: no run offered while the translator can't use the image");
-ok((await tree()).some((n) => /install\.sh/.test(n.desc + " " + n.name)), "aot: the fix is read to assistive technology (a tooltip, not on screen)");
+if (process.arch === "arm64") {
+  await go("/#/aot", "document.body.innerText.includes('Not needed on this computer')");
+  ok(await ev("document.querySelector('main h1')?.textContent.trim() === 'Pre-translate' && !document.querySelector('#aot-head')"), "aot: not needed on an arm64 host, and no run offered");
+} else {
+  await go("/#/aot", "document.body.innerText.includes('Translator outdated')");
+  ok(await ev("document.querySelector('#aot-head')?.textContent === 'Translator outdated'"), "aot: an outdated translator is the page's state");
+  ok(await ev("[...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Start' && b.disabled) && [...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Redo all' && b.disabled)"), "aot: no run offered while the translator can't use the image");
+  ok((await tree()).some((n) => /install\.sh/.test(n.desc + " " + n.name)), "aot: the fix is read to assistive technology (a tooltip, not on screen)");
+}
 // dialogs and menus (owner, 1280)
 await go("/#/", "document.body.innerText.includes('Add device')");
 await dialogCheck("dialog-add-device", "[...document.querySelectorAll('main button')].find(b => b.textContent.includes('Add device'))");

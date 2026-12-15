@@ -18,7 +18,7 @@ arm64 host runs them natively under Darling's aarch64 build:
 
 | What | Where | Why |
 |---|---|---|
-| No translator: the boot's AOT upkeep, the hub's automatic pre-translate, the install-time app tier and the AOT lines of `x86sim check` are off | core `aot::TRANSLATED` (`cfg!(target_arch = "x86_64")`) | Native code has nothing to translate |
+| No translator: the boot's AOT upkeep, the hub's automatic pre-translate, the install-time app tier and the AOT lines of `x86sim check` are off. A pre-translate run is refused ("nothing to pre-translate"), and the hub offers none: no Pre-translate in the sidebar (the page, opened directly, says it isn't needed), no Setup step for it (the later ones move up), no Pre-translate buttons on Versions or a device's page | core `aot::TRANSLATED` (`cfg!(target_arch = "x86_64")`), `aot::build`, `share/hub/aot.rs`; the hub state's `aot.native` for the page | Native code has nothing to translate. Its builders can't run either: a run failed with "only 0 of N chunks finished" |
 | Darwin TSD reads (`mrs TPIDRRO_EL0`, which reads 0 on Linux) are rewritten when they fault | darling-xnu `sigexc.c` (`rewrite_arm64_tsd_fault`); mldr `tsd_rewrite.h` for the main image and dyld | Code dyld_sim maps is rewritten lazily, at its first fault |
 | `executable_boothash` in apple[] | mldr `stack.c` | iOS 27's libmalloc traps launchd_sim without it |
 | A simulator program's Linux task is named after it | mldr `mldr.c` (`LC_BUILD_VERSION` platform) | The launch check and jetsam find launchd_sim, SpringBoard, ... by name |

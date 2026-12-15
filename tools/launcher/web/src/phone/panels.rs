@@ -1184,11 +1184,12 @@ fn Advanced(phone: Option<Phone>) -> Element {
                     if let Some(x) = up() { Bar { value: Some(x), label: "Installing" } }
                 }
                 Facts { class: "gap-1", for (k, val) in facts { KV { key: "{k}", k: k.clone(), v: val.as_str().map(String::from).unwrap_or(val.to_string()), tip: val.as_str().map(String::from).unwrap_or(val.to_string()), mono: true } } }
-                div { class: "flex flex-wrap gap-1.5",
+                // arm64sim: no pre-translating where the code runs natively
+                if !crate::hub().native() { div { class: "flex flex-wrap gap-1.5",
                     Tip { text: "Open Pre-translate for this device's version and apps",
                         button { class: "btn outline xs", r#type: "button", onclick: move |_| { let (r, d) = (root.clone(), dir.clone()); spawn(async move { match api::post("/api/hub/aot/select", json!({"root": r, "device": d})).await { Ok(_) => go(crate::Route::Pretranslate {}), Err(e) => toast_err(e) } }); }, Icon { name: "zap" } "Pre-translate this version" }
                     }
-                }
+                } }
             }
         }
     }

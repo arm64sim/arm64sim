@@ -265,6 +265,11 @@ impl Aot {
     }
 
     pub fn start_build(&mut self, full: bool) {
+        // arm64sim: a host that runs the code natively has no translator to build for (aot::build says so too)
+        if !aot::TRANSLATED {
+            self.message = "nothing to pre-translate: this host runs the simulator's arm64 code natively".into();
+            return;
+        }
         self.save_cfg();
         // background work: niced, so devices and the desktop stay responsive while it runs
         let mut cmd = Command::new("nice");

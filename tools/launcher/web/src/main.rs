@@ -72,6 +72,10 @@ impl Hub {
     pub fn owner(&self) -> bool {
         self.me.read().owner
     }
+    /// The host runs the simulator's code natively (arm64sim): no pre-translating to offer
+    pub fn native(&self) -> bool {
+        self.hub.read().as_ref().is_some_and(|s| s.aot.native)
+    }
     pub fn reload(&self) {
         let mut k = self.kick;
         *k.write() += 1;
@@ -281,7 +285,8 @@ fn Shell() -> Element {
                         }
                     }
                     nav { "aria-label": "Pages", class: "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 pb-2",
-                        for (target, label, icon) in pages()[..4].iter().cloned() {
+                        // arm64sim: no Pre-translate where the code runs natively
+                        for (target, label, icon) in pages()[..4].iter().cloned().filter(|(t, ..)| !(h.native() && *t == Route::Pretranslate {})) {
                             NavLink { key: "{label}", target, label, icon, onpick: move |_| close_nav(false) }
                         }
                         div { class: "grow" }

@@ -1115,6 +1115,10 @@ fn write_entries(path: &Path, c: &PlanChunk, statics: &[u64]) -> Result<()> {
 /// (a fresh pool): every update adds constants, so a long-lived image eventually fills it, and the launcher's
 /// automatic update then failed for good ("the constant pool is nearly full: run a full rebuild").
 pub fn build(p: &Paths, cfg: &Config, opts: &BuildOpts, on_progress: &mut dyn FnMut(&Progress)) -> Result<Progress> {
+    // arm64sim: no translator to build for (its builders can't run: "only 0 of N chunks finished")
+    if !TRANSLATED {
+        bail!("nothing to pre-translate: this host runs the simulator's arm64 code natively");
+    }
     // an image the installed translator can't look up is no use to any phone: say why instead of building it
     if let Some(why) = key::translator_mismatch() {
         bail!("{why}");

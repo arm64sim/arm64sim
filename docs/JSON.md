@@ -3156,6 +3156,7 @@ GET /api/hub/state: the hub's state for the page: running devices, messages, the
 | field | type | present | meaning |
 |---|---|---|---|
 | `building` | boolean | always |  |
+| `native` | boolean | always | the host runs the simulator's arm64 code natively (an arm64 host): nothing to pre-translate |
 | `progress` | any | always |  |
 
 `HubSettings`

@@ -6,13 +6,19 @@
           "default": false,
           "type": "boolean"
         },
+        "native": {
+          "default": false,
+          "description": "the host runs the simulator's arm64 code natively (an arm64 host): nothing to pre-translate",
+          "type": "boolean"
+        },
         "progress": {
           "default": null
         }
       },
       "required": [
         "building",
-        "progress"
+        "progress",
+        "native"
       ],
       "type": "object"
     },
@@ -181,6 +187,7 @@
       "$ref": "#/$defs/AotBrief",
       "default": {
         "building": false,
+        "native": false,
         "progress": null
       }
     },

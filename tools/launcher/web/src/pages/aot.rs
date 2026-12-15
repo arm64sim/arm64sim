@@ -22,6 +22,10 @@ pub fn Pretranslate() -> Element {
         if let Err(e) = api::post(&format!("/api/hub/aot/{what}"), body).await { toast_err(e) }
         data.reload();
     }); };
+    // arm64sim: an arm64 host runs the simulator's code as it is
+    if crate::hub().native() {
+        return rsx! { Page { PageHeader { title: "Pre-translate" } Section { Empty { text: "Not needed on this computer", action: rsx! { Link { class: "btn outline sm", to: crate::Route::Devices {}, Icon { name: "layout-grid" } "Devices" } } } } } };
+    }
     let Some(v) = data.get() else { return rsx! { Page { PageHeader { title: "Pre-translate" } Busy { text: "Reading…" } } } };
     let versions = v["versions"].as_array().cloned().unwrap_or_default();
     if versions.is_empty() {

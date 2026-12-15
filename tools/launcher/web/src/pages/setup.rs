@@ -53,8 +53,11 @@ pub fn Setup() -> Element {
     let aot = &v["aot"];
     let ready = d["ready"] == true;
     let present = ios["present"].as_str().map(String::from);
+    // arm64sim: nothing to pre-translate where the code runs natively: no step 4, the later ones move up
+    let native = h.native();
+    let n = move |k: u32| if native && k > 4 { k - 1 } else { k };
     // pre-translating is part of setup, not a choice: it starts as soon as iOS and Darling are ready
-    if ready && present.is_some() && aot["built"] != true && aot["building"] != true && aot["message"].as_str().is_none_or(|m| m.is_empty()) && !started() {
+    if !native && ready && present.is_some() && aot["built"] != true && aot["building"] != true && aot["message"].as_str().is_none_or(|m| m.is_empty()) && !started() {
         started.set(true);
         spawn(async move { post("aot", json!({})).await; });
     }
@@ -128,14 +131,15 @@ pub fn Setup() -> Element {
                         } } else { rsx! {} })
                 }
             }
-            Step { n: 4, title: "Pre-translate", done: aot["built"] == true,
+            if !native { Step { n: 4, title: "Pre-translate", done: aot["built"] == true,
                 Row { icon: "zap", title: "Faster starts", detail: aot_detail, tip: if aot["building"] == true { "Devices already work meanwhile, just slower" } else { "" },
                     trailing: (if aot["building"] == true { rsx! { Busy { text: "Translating…" } } }
                         else if aot["built"] != true && aot["message"].as_str().is_some_and(|m| !m.is_empty()) { rsx! { button { class: "btn outline sm", r#type: "button", "aria-label": "Pre-translate again", onclick: move |_| { spawn(async move { post("aot", json!({})).await; }); }, Icon { name: "refresh-cw" } "Try again" } } }
                         else { rsx! {} })
                 }
             }
-            Step { n: 5, title: "Apple's simulator parts (optional)", done: parts_ok,
+            }
+            Step { n: n(5), title: "Apple's simulator parts (optional)", done: parts_ok,
                 Row { icon: "hand", title: "Apple's simulator parts", tip: "Apple's own SimulatorHID and CoreSimulatorBridge, from Xcode. Without them devices use x86Sim's own (touches, keys, buttons, install, launch and the like work)",
                     detail: if parts_ok { format!("Ready · {}", ap["detail"].as_str().unwrap_or("")) } else { "x86Sim's own input · From Xcode · free Apple ID".into() },
                     trailing: (if ap["taking"] == true { rsx! { Busy { text: "Taking…" } } } else if !parts_ok { rsx! {
@@ -151,14 +155,14 @@ pub fn Setup() -> Element {
                         } } else { rsx! {} })
                 }
             }
-            Step { n: 6, title: "Your first device", done: devices > 0,
+            Step { n: n(6), title: "Your first device", done: devices > 0,
                 Row { icon: "smartphone", title: "Device", detail: if devices > 0 { format!("{} made", fmt::plural(devices, "device")) } else { "None yet".into() },
                     trailing: (if devices > 0 { rsx! { button { class: "btn", r#type: "button", onclick: move |_| { spawn(async move { if post("done", json!({})).await { go(crate::Route::Devices {}) } }); }, Icon { name: "layout-grid" } "Go to devices" } } }
                         else { rsx! { Tip { text: if present.is_none() || !ready { "Steps 2 and 3 first" } else { "" }, button { class: "btn", r#type: "button", "aria-haspopup": "dialog", disabled: present.is_none() || !ready, onclick: move |_| dialogs::open("add", None), Icon { name: "plus" } "Add device" } } } })
                 }
             }
             if desktop.is_object() {
-                Step { n: 7, title: "In the app menu (optional)", done: desktop["state"] == "installed",
+                Step { n: n(7), title: "In the app menu (optional)", done: desktop["state"] == "installed",
                     Row { icon: "app-window", title: "App menu", tip: desktop["path"].as_str().unwrap_or("").to_string(),
                         detail: match desktop["state"].as_str() { Some("installed") => "Added", Some("foreign") => "Another entry is there", _ => "Not added" },
                         trailing: (match desktop["state"].as_str() {
