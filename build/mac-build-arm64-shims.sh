@@ -198,7 +198,7 @@ simswt)
 	pl=${X86SIM_XCTEST_PLATFORMS:-$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms}/${pn[${X86SIM_PLATFORM:-ios}]}.platform
 	D=$X/host/simswt/arm64$SUF
 	mkdir -p "$D" && "$X/host/simswt/build.sh" "$pl" "${X86SIM_PLATFORM:-ios}" "$W/libsimswt.dylib"
-	nm=$(command -v llvm-nm || echo "$X/sdks/swift-6.4.2/usr/bin/llvm-nm")
+	nm=$(command -v llvm-nm || echo "$X/sdks/swift-$(cat "$X/tools/dev/swift-version")/usr/bin/llvm-nm")
 	"$nm" -u "$W/libsimswt.dylib" | awk '{print $NF}' | grep '^_\$s7Testing' | LC_ALL=C sort -u > "$D/libsimswt.imports"
 	(cd "$X/host/simswt" && cat $(LC_ALL=C ls -p | grep -v /) | sha256sum | cut -c1-16) > "$D/libsimswt.src"
 	mv "$W/libsimswt.dylib" "$D/libsimswt.dylib" ;;

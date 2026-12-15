@@ -37,7 +37,7 @@ clang -target "$tgt" -isysroot "$sdk" -O1 -Wall -c -o "$w/issues.o" "$here/simsw
 	-Xfrontend -disable-autolink-framework -Xfrontend Testing -Xlinker -F -Xlinker "$fw" \
 	-Xlinker -weak_framework -Xlinker Testing -Xlinker -install_name -Xlinker @rpath/libsimswt.dylib >&2
 # every Testing symbol it imports must be one Testing exports (the SPI declarations match the framework)
-nm=$(command -v llvm-nm || echo "$X/sdks/swift-6.4.2/usr/bin/llvm-nm")
+nm=$(command -v llvm-nm || echo "$X/sdks/swift-$(cat "$X/tools/dev/swift-version")/usr/bin/llvm-nm")
 missing=$(comm -23 <("$nm" -u "$w/libsimswt.dylib" | awk '{print $NF}' | grep '^_\$s7Testing' | sort -u) \
 	<("$nm" --defined-only --extern-only --arch=arm64 "$fw/Testing.framework/Testing" | awk '{print $NF}' | sort -u))
 [ -z "$missing" ] || { echo "simswt: Testing does not export: $missing" >&2; exit 1; }

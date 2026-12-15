@@ -5,20 +5,22 @@
 # Without -sdk the SDK follows -target (*-simulator -> iPhoneSimulator.sdk, *-macos* -> MacOSX.sdk); without -target
 # it is arm64 for that SDK (macOS: arm64-apple-macos<SDK major>.0, like a Mac host build).
 # Needs (all gitignored under sdks/):
-#   sdks/swift-6.4.2/       swift.org swift-6.4.2-RELEASE-ubi10 tarball, extracted (+ compat-lib/libncurses.so.6 shim)
+#   sdks/swift-<V>/         swift.org swift-<V>-RELEASE-ubi10 tarball, extracted (+ compat-lib/libncurses.so.6 shim);
+#                           <V> is tools/dev/swift-version, the Swift `x86sim dev setup swift` installs
 #   sdks/swift-lib/         Darwin resource dir copied from Xcode's XcodeDefault.xctoolchain/usr/lib/swift:
 #                           {iphonesimulator,macosx}/libswiftCompatibility*.a etc., apinotes/,
 #                           clang/lib/darwin/libclang_rt.{iossim,osx}.a; clang/include -> toolchain clang headers
-# Env: SWIFT_TOOLCHAIN (default sdks/swift-6.4.2), SWIFT_RESOURCE_DIR (default sdks/swift-lib),
+# Env: SWIFT_TOOLCHAIN (default sdks/swift-<V>), SWIFT_RESOURCE_DIR (default sdks/swift-lib),
 #      LD64_LLD (default ld64.lld on PATH), X86SIM_SDKS (default <repo>/sdks).
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 SDKS=${X86SIM_SDKS:-$R/sdks}
-TC=${SWIFT_TOOLCHAIN:-$SDKS/swift-6.4.2}
+SV=$(cat "$R/tools/dev/swift-version")
+TC=${SWIFT_TOOLCHAIN:-$SDKS/swift-$SV}
 RES=${SWIFT_RESOURCE_DIR:-$SDKS/swift-lib}
 LLD=${LD64_LLD:-$(command -v ld64.lld || true)}
 die() { echo "linux-swiftc: $*" >&2; exit 2; }
-[ -x "$TC/usr/bin/swiftc" ] || die "no toolchain at $TC (swift-6.4.2-RELEASE-ubi10)"
+[ -x "$TC/usr/bin/swiftc" ] || die "no toolchain at $TC (swift-$SV-RELEASE-ubi10)"
 [ -d "$RES/iphonesimulator" ] && [ -d "$RES/clang/lib/darwin" ] || die "no Darwin resource dir at $RES"
 [ -n "$LLD" ] && [ -x "$LLD" ] || die "ld64.lld not found (install lld)"
 

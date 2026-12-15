@@ -230,8 +230,9 @@ clang + ld64.lld, `build/linux-swiftc.sh`). Two ways to fill `sdks/`:
 - **From Xcode.xip** (a free Apple ID; `x86sim account download-xcode` fetches it, and it is unpacked on Linux, never
   copied from a Mac): Xcode's own `iPhoneSimulator.sdk` and `MacOSX.sdk` in `sdks/`, its watchOS and visionOS SDKs as
   `sdks/WatchSimulator-xcode.sdk` and `sdks/XRSimulator-xcode.sdk` (the test apps and simax build against those: the
-  plain ones are the substitutes), plus for the Swift parts `sdks/swift-6.4.2/` (swift.org's Linux toolchain) and
-  `sdks/swift-lib/` (the Darwin Swift resource dir of Xcode's toolchain); `build/linux-swiftc.sh` lists what it reads.
+  plain ones are the substitutes), plus for the Swift parts `sdks/swift-<version>/` (swift.org's Linux toolchain,
+  the version in `tools/dev/swift-version`) and `sdks/swift-lib/` (the Darwin Swift resource dir of Xcode's
+  toolchain); `build/linux-swiftc.sh` lists what it reads.
 
 tvOS and watchOS builds of the same binaries (`host/<name>/arm64-tvos`, `arm64-watchos`) take
 `X86SIM_PLATFORM=tvos|watchos build/mac-build-arm64-shims.sh ...` and their own SDK in `sdks/`: `AppleTVSimulator.sdk`

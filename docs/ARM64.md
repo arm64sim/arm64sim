@@ -96,6 +96,8 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   signed with one. The check now recovers what the signature signs (`pkeyutl -verifyrecover`, which takes no digest)
   and compares it whole with the expected DigestInfo, RFC 8017's own way to verify it; a wrong digest or a damaged
   signature still fails. (core `account.rs` `verify_xip`)
+- The build scripts' Swift (`build/linux-swiftc.sh`'s `sdks/swift-<V>`, the `llvm-nm` fallbacks) follows
+  `tools/dev/swift-version`, the Swift `x86sim dev setup swift` installs (6.4.3), instead of a 6.4.2 of their own.
 
 ## arm64jit parity
 
