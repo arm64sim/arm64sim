@@ -552,7 +552,7 @@ pub fn location_cmd(dev: &Dev, a: &[String], stdin: &mut dyn Read) -> Result<Opt
 
 /// simctl privacy's services
 pub const PRIVACY_SERVICES: &[&str] =
-    &["all", "location", "location-always", "calendar", "contacts", "contacts-limited", "photos", "photos-add", "media-library", "microphone", "motion", "reminders", "siri", "camera", "homekit", "alarmkit"];
+    &["all", "location", "location-always", "calendar", "contacts", "contacts-limited", "photos", "photos-add", "media-library", "microphone", "motion", "reminders", "siri", "camera", "homekit", "alarmkit", "passes"];
 
 /// `x86sim privacy grant|revoke|reset SERVICE [BUNDLEID]` (as simctl privacy), its arguments checked
 pub fn privacy_cmd(dev: &Dev, a: &[String]) -> Result<()> {
@@ -671,7 +671,8 @@ fn whole_lines(part: &mut Vec<u8>, all: bool, out: &mut dyn FnMut(&str)) {
 pub struct LogQuery {
     /// a process name (`process ==`) or pid (`processID ==`)
     pub process: Option<String>,
-    /// text the messages contain (`eventMessage CONTAINS`: the composed message, case as given)
+    /// text the messages contain (`eventMessage CONTAINS`: the composed message, case as given; with an `==` beside it,
+    /// as the runtime's log reads a predicate without one as search words, #587)
     pub matching: Option<String>,
     /// the lowest message type shown: default, info or debug
     pub level: Option<String>,
@@ -690,7 +691,8 @@ impl LogQuery {
             p.push(if n.bytes().all(|b| b.is_ascii_digit()) { format!("processID == {n}") } else { format!("process == {}", quoted(n)) });
         }
         if let Some(m) = self.matching.as_deref().filter(|m| !m.is_empty()) {
-            p.push(format!("eventMessage CONTAINS {}", quoted(m)));
+            let q = quoted(m);
+            p.push(if p.is_empty() { format!("eventMessage == {q} OR eventMessage CONTAINS {q}") } else { format!("(eventMessage == {q} OR eventMessage CONTAINS {q})") });
         }
         (!p.is_empty()).then(|| p.join(" AND "))
     }
@@ -983,7 +985,7 @@ pub fn runtime_program(root: &str, prog: &str) -> Option<String> {
 }
 
 /// Runs a program in the device (InDevice), its stdout + stderr passed to `out` as they come. Its wait status; None
-/// when it outlived `timeout` (a line on `err`; it is left running, as before).
+/// when it outlived `timeout` (then ended as by Ctrl-C, SIGKILL if it stays, and a line on `err`; #572).
 pub fn run_in_device(dev: &Dev, path: &str, args: &[String], env: &Map<String, Value>, timeout: f64, out: &mut dyn FnMut(&[u8]), err: &mut dyn FnMut(&str)) -> Result<Option<i32>> {
     let mut p = InDevice::start(dev, path, args, env, false)?;
     let end = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
@@ -992,6 +994,7 @@ pub fn run_in_device(dev: &Dev, path: &str, args: &[String], env: &Map<String, V
             return Ok(Some(st));
         }
         if Instant::now() > end {
+            p.interrupt(dev, Duration::from_secs(3), out, err);
             err(&format!("x86sim spawn: still running after {} s (pid {})", timeout as i64, p.pid));
             return Ok(None);
         }
@@ -1410,7 +1413,9 @@ mod tests {
     #[test]
     fn log_query_args() {
         let q = LogQuery { process: Some("mobiletimerd".into()), matching: Some(r#"say "hi" \ there"#.into()), ..Default::default() };
-        assert_eq!(q.predicate().as_deref(), Some(r#"process == "mobiletimerd" AND eventMessage CONTAINS "say \"hi\" \\ there""#));
+        assert_eq!(q.predicate().as_deref(), Some(r#"process == "mobiletimerd" AND (eventMessage == "say \"hi\" \\ there" OR eventMessage CONTAINS "say \"hi\" \\ there")"#));
+        let q = LogQuery { matching: Some("hi".into()), ..Default::default() };
+        assert_eq!(q.predicate().as_deref(), Some(r#"eventMessage == "hi" OR eventMessage CONTAINS "hi""#));
         assert_eq!(q.args(false), ["stream", "--predicate", q.predicate().unwrap().as_str()]);
         // a pid, and nothing asked: no predicate
         assert_eq!(LogQuery { process: Some("412".into()), ..Default::default() }.predicate().as_deref(), Some("processID == 412"));
