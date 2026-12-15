@@ -7,7 +7,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main]
+    branches: [main, arm64sim]
 permissions:
   contents: read
 concurrency:

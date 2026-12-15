@@ -26,8 +26,9 @@ fi
 # GitHub's runners fetch Ubuntu through a mirror list (/etc/apt/apt-mirrors.txt: azure.archive.ubuntu.com, since
 # 2026-11 us-east-2.ec2.archive.ubuntu.com). A dead mirror (2026-11-11) and a slow one (2026-11-24: ~50 kB/s, the
 # Packages step timed out on every run) both stall the build; apt only fails over on errors, not on slowness. So time
-# a ~1.5 MB download from the runner's mirrors and a few others and put the fastest first.
-if [ -f /etc/apt/apt-mirrors.txt ]; then
+# a ~1.5 MB download from the runner's mirrors and a few others and put the fastest first. Only on amd64: arm64's
+# packages are on ports.ubuntu.com, not on these mirrors (Arm64Sim's CI, ubuntu-24.04-arm)
+if [ -f /etc/apt/apt-mirrors.txt ] && [ "$(dpkg --print-architecture)" = amd64 ]; then
 	best= best_speed=0
 	for m in $(cut -f1 /etc/apt/apt-mirrors.txt) http://archive.ubuntu.com/ubuntu/ http://azure.archive.ubuntu.com/ubuntu/ \
 		http://us.archive.ubuntu.com/ubuntu/ http://mirrors.edge.kernel.org/ubuntu/; do

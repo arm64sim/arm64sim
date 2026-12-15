@@ -2,8 +2,10 @@
 # x86Sim release: assemble the AppDir from build/release/build.sh's outputs and the checkout, then pack the AppImage.
 #   OUT        build.sh's output dir (default build/release/out); the AppDir and the AppImage land there
 #   VERSION    release version (default: git describe of the checkout, e.g. v0.1.0-pre1-3-gabc1234)
-#   UPDATE_INFO  AppImage update information (default: GitHub releases of x86sim/x86sim, pre-releases included,
-#              zsync); "none" for no update info
+#   UPDATE_INFO  AppImage update information (default: GitHub releases of arm64sim/arm64sim for this machine,
+#              pre-releases included, zsync); "none" for no update info
+# The AppImage is for the machine it is packed on: x86_64 or aarch64 (its tools, its name; build.sh builds no
+# translator on aarch64, which runs the simulators natively)
 #   ZSTD_LEVEL squashfs zstd level (default 19, as releases; CI's non-release builds pack faster at a lower one)
 # Nothing from Apple goes in: the payload is `git ls-files` of our own dirs (the committed simulator-side binaries are
 # ours, built from host/ sources) plus build outputs; check_no_apple below refuses a tree with Apple runtime/SDK files.
@@ -14,7 +16,9 @@ X=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(cd "${OUT:-$X/build/release/out}" && pwd)
 VERSION=${VERSION:-$(git -C "$X" describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)}
 VERSION=${VERSION#v}
-UPDATE_INFO=${UPDATE_INFO:-gh-releases-zsync|x86sim|x86sim|latest-pre|x86sim-*-x86_64.AppImage.zsync}
+ARCH=$(uname -m)
+[ "$ARCH" = arm64 ] && ARCH=aarch64
+UPDATE_INFO=${UPDATE_INFO:-gh-releases-zsync|arm64sim|arm64sim|latest-pre|arm64sim-*-$ARCH.AppImage.zsync}
 ZSTD_LEVEL=${ZSTD_LEVEL:-19}
 DL=$OUT/downloads
 A=$OUT/AppDir
@@ -24,11 +28,20 @@ DEST=$OUT/destdir/opt/x86sim/darling
 mkdir -p "$DL"
 
 IPSW_VER=3.1.741
-IPSW_SHA=${IPSW_SHA:-992a93c708861c14118ebd69c3493d2f5d0af08f57fb345839630ece3e227b20}
 SZ_VER=2604
-SZ_SHA=${SZ_SHA:-fc0327ba27e89bd086cf426dff17d77de582953cdbbc10a6576540a06853ffcd}
 RCS_VER=0.29.0
-RCS_SHA=${RCS_SHA:-dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002}
+# each tool's build for this machine: its name in the release (IPSW_A, SZ_A, RCS_A) and its sha256
+case $ARCH in
+aarch64)
+	IPSW_A=arm64 IPSW_SHA=${IPSW_SHA:-2810d5b8b1de4f92c8120f3a93627895fdb129fefa5d012fc90b96fe77c4e06e}
+	SZ_A=arm64 SZ_SHA=${SZ_SHA:-5b0ac3aa91c1e3499f011d6af69d7f6b4de3ef2f011d9e2ff44c58ebd04aa388}
+	RCS_A=aarch64 RCS_SHA=${RCS_SHA:-4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f} ;;
+x86_64)
+	IPSW_A=x86_64 IPSW_SHA=${IPSW_SHA:-992a93c708861c14118ebd69c3493d2f5d0af08f57fb345839630ece3e227b20}
+	SZ_A=x64 SZ_SHA=${SZ_SHA:-fc0327ba27e89bd086cf426dff17d77de582953cdbbc10a6576540a06853ffcd}
+	RCS_A=x86_64 RCS_SHA=${RCS_SHA:-dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002} ;;
+*) echo "appimage: no AppImage for $ARCH (x86_64, aarch64)" >&2; exit 1 ;;
+esac
 
 fetch() {  # <url> <file> [sha256]: cached in downloads/, checked when a hash is given, the hash printed otherwise
 	if [ ! -s "$DL/$2" ]; then curl -fsSL --retry 3 --retry-all-errors -o "$DL/$2.part" "$1" && mv "$DL/$2.part" "$DL/$2"; fi
@@ -51,6 +64,8 @@ mkdir -p "$P/linux/mtlvk/target/release" "$P/tools/launcher/target/release"
 cp "$OUT/cargo-mtlvk/release/mtlvk" "$P/linux/mtlvk/target/release/"
 cp "$OUT/cargo-launcher/release/x86sim" "$P/tools/launcher/target/release/"
 strip --strip-debug "$P/linux/mtlvk/target/release/mtlvk" "$P/tools/launcher/target/release/"*
+# arm64sim: the fork's name for the one program (x86sim stays, the same program: README, docs/ARM64.md)
+ln -s x86sim "$P/tools/launcher/target/release/arm64sim"
 # lavapipe for a device's GPU setting "cpu", beside mtlvk (gpus.rs finds it at <mtlvk's dir>/../lavapipe): there on every
 # computer, with or without a GPU or a Vulkan driver
 # (build.sh builds it; CI may restore it from its cache, on a runner without Mesa's build tools)
@@ -71,16 +86,16 @@ cp "$X/build/release/install-helper.sh" "$X/build/release/darling-userns.sh" "$X
 echo "  darling id $DID, $(du -sh "$S/darling" | cut -f1)"
 
 echo "== tools"
-fetch "https://github.com/blacktop/ipsw/releases/download/v$IPSW_VER/ipsw_${IPSW_VER}_linux_x86_64.tar.gz" ipsw.tar.gz "$IPSW_SHA"
-mkdir -p "$OUT/tmp-ipsw" && tar xzf "$DL/ipsw.tar.gz" -C "$OUT/tmp-ipsw" && cp "$(find "$OUT/tmp-ipsw" -name ipsw -type f | head -1)" "$S/bin/ipsw"
+fetch "https://github.com/blacktop/ipsw/releases/download/v$IPSW_VER/ipsw_${IPSW_VER}_linux_$IPSW_A.tar.gz" ipsw-$ARCH.tar.gz "$IPSW_SHA"
+mkdir -p "$OUT/tmp-ipsw" && tar xzf "$DL/ipsw-$ARCH.tar.gz" -C "$OUT/tmp-ipsw" && cp "$(find "$OUT/tmp-ipsw" -name ipsw -type f | head -1)" "$S/bin/ipsw"
 cp "$(find "$OUT/tmp-ipsw" -iname 'LICENSE*' | head -1)" "$S/bin/LICENSE.ipsw" 2>/dev/null || true
 rm -rf "$OUT/tmp-ipsw"
-fetch "https://www.7-zip.org/a/7z$SZ_VER-linux-x64.tar.xz" 7z.tar.xz "$SZ_SHA"
-mkdir -p "$OUT/tmp-7z" && tar xJf "$DL/7z.tar.xz" -C "$OUT/tmp-7z" && cp "$OUT/tmp-7z/7zz" "$S/bin/7zz" && cp "$OUT/tmp-7z/License.txt" "$S/bin/LICENSE.7zip"
+fetch "https://www.7-zip.org/a/7z$SZ_VER-linux-$SZ_A.tar.xz" 7z-$ARCH.tar.xz "$SZ_SHA"
+mkdir -p "$OUT/tmp-7z" && tar xJf "$DL/7z-$ARCH.tar.xz" -C "$OUT/tmp-7z" && cp "$OUT/tmp-7z/7zz" "$S/bin/7zz" && cp "$OUT/tmp-7z/License.txt" "$S/bin/LICENSE.7zip"
 rm -rf "$OUT/tmp-7z"
 # rcodesign: ad-hoc re-signing of device builds converted for the simulator (x86sim install X.ipa, core/src/devapp.rs)
-fetch "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$RCS_VER/apple-codesign-$RCS_VER-x86_64-unknown-linux-musl.tar.gz" rcodesign.tar.gz "$RCS_SHA"
-mkdir -p "$OUT/tmp-rcs" && tar xzf "$DL/rcodesign.tar.gz" -C "$OUT/tmp-rcs" && cp "$OUT/tmp-rcs"/apple-codesign-*/rcodesign "$S/bin/rcodesign" && cp "$OUT/tmp-rcs"/apple-codesign-*/COPYING "$S/bin/LICENSE.rcodesign"
+fetch "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$RCS_VER/apple-codesign-$RCS_VER-$RCS_A-unknown-linux-musl.tar.gz" rcodesign-$ARCH.tar.gz "$RCS_SHA"
+mkdir -p "$OUT/tmp-rcs" && tar xzf "$DL/rcodesign-$ARCH.tar.gz" -C "$OUT/tmp-rcs" && cp "$OUT/tmp-rcs"/apple-codesign-*/rcodesign "$S/bin/rcodesign" && cp "$OUT/tmp-rcs"/apple-codesign-*/COPYING "$S/bin/LICENSE.rcodesign"
 rm -rf "$OUT/tmp-rcs"
 # x86sim runtime fetch runs `7z`
 ln -s 7zz "$S/bin/7z"
@@ -98,12 +113,14 @@ lic() {  # <licenses/ name> <checkout path> <component>
 	else echo "appimage: no $2 (check out the submodule)" >&2; exit 1; fi
 }
 lic darling-LICENSE "$X/external/darling/LICENSE" darling
-lic dynarmic-LICENSE "$X/external/dynarmic/LICENSE.txt" arm64jit
+[ "$ARCH" != x86_64 ] || lic dynarmic-LICENSE "$X/external/dynarmic/LICENSE.txt" arm64jit
 if [ -f "$X/external/metal2vulkan/LICENSE" ]; then
 	for f in "$X"/external/metal2vulkan/LICENSE*; do cp "$f" "$S/licenses/metal2vulkan-$(basename "$f")"; done
 else lic metal2vulkan-LICENSE "$X/external/metal2vulkan/LICENSE" mtlvk; cp "$OUT"/parts/mtlvk/licenses/metal2vulkan-* "$S/licenses/"; fi
-cp "$X/linux/arm64jit/third_party/astcenc/LICENSE.txt" "$S/licenses/astcenc-LICENSE" 2>/dev/null || true
-cp "$X/linux/arm64jit/third_party/lzfse/LICENSE" "$S/licenses/lzfse-LICENSE" 2>/dev/null || true
+if [ "$ARCH" = x86_64 ]; then  # libarm64jit's
+	cp "$X/linux/arm64jit/third_party/astcenc/LICENSE.txt" "$S/licenses/astcenc-LICENSE" 2>/dev/null || true
+	cp "$X/linux/arm64jit/third_party/lzfse/LICENSE" "$S/licenses/lzfse-LICENSE" 2>/dev/null || true
+fi
 cp "$X/LICENSE" "$S/licenses/x86sim-LICENSE"
 cp "$X/tools/dev/LICENSE" "$S/licenses/omarchy-apple-dev-LICENSE"
 cp "$S/webinspector/LICENSE" "$S/licenses/webinspector-LICENSE"
@@ -127,13 +144,13 @@ cp "$X/build/release/x86sim.desktop" "$A/usr/share/applications/"
 ln -s x86sim.png "$A/.DirIcon"
 
 echo "== pack"
-fetch https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage appimagetool.AppImage "${APPIMAGETOOL_SHA:-}"
-chmod +x "$DL/appimagetool.AppImage"
-NAME=x86sim-$VERSION-x86_64.AppImage
+fetch https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage appimagetool-$ARCH.AppImage "${APPIMAGETOOL_SHA:-}"
+chmod +x "$DL/appimagetool-$ARCH.AppImage"
+NAME=arm64sim-$VERSION-$ARCH.AppImage
 rm -f "$OUT/$NAME" "$OUT/$NAME.zsync"
 set -- --comp zstd --mksquashfs-opt -Xcompression-level --mksquashfs-opt "$ZSTD_LEVEL" --no-appstream
 [ "$UPDATE_INFO" = none ] || set -- "$@" -u "$UPDATE_INFO"
-(cd "$OUT" && ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$DL/appimagetool.AppImage" "$@" "$A" "$OUT/$NAME") > "$OUT/appimagetool.log" 2>&1 \
+(cd "$OUT" && ARCH=$ARCH APPIMAGE_EXTRACT_AND_RUN=1 "$DL/appimagetool-$ARCH.AppImage" "$@" "$A" "$OUT/$NAME") > "$OUT/appimagetool.log" 2>&1 \
 	|| { tail -30 "$OUT/appimagetool.log"; exit 1; }
 (cd "$OUT" && sha256sum "$NAME" $( [ -f "$NAME.zsync" ] && echo "$NAME.zsync") > SHA256SUMS)
 echo "$OUT/$NAME ($(du -h "$OUT/$NAME" | cut -f1))"

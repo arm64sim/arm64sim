@@ -3,10 +3,16 @@
 # Each component (Darling + arm64host, arm64jit, mtlvk, launcher, lavapipe) is cached under a key of its own inputs
 # (build/release/ci.sh keys): a run builds only the components whose inputs changed, checks out only their submodules,
 # and frees disk / installs the toolchain only for what it builds. The run's summary lists what was built or cached.
+# `arch` picks the machine: x86_64 (ubuntu-24.04) or aarch64 (ubuntu-24.04-arm, GitHub's arm64 runner), each with its
+# own components (no arm64jit / arm64host on aarch64), caches and AppImage.
 name: build
 on:
   workflow_call:
     inputs:
+      arch:
+        description: the AppImage's machine, x86_64 or aarch64 (it is built on a runner of that machine)
+        type: string
+        default: x86_64
       version:
         description: version string baked into the AppImage (default git describe)
         type: string
@@ -30,7 +36,7 @@ on:
 
 jobs:
   appimage:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 300
     outputs:
       name: ${{ steps.pack.outputs.name }}
@@ -62,7 +68,7 @@ jobs:
           key: ${{ steps.keys.outputs.darling }}
       - name: Cached arm64jit
         id: arm64jit
-        if: ${{ !inputs.fresh }}
+        if: ${{ !inputs.fresh && steps.keys.outputs.arm64jit != '' }}
         uses: actions/cache/restore@v4
         with:
           path: build/release/out/parts/arm64jit
@@ -99,10 +105,11 @@ jobs:
           HIT_launcher: ${{ steps.launcher.outputs.cache-hit }}
           HIT_lavapipe: ${{ steps.lavapipe.outputs.cache-hit }}
           PACK: ${{ inputs.pack }}
+          COMPONENTS: ${{ steps.keys.outputs.components }}
         run: |
           rest= hits= cc= rust= any=
-          { echo "| component | |"; echo "|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
-          for c in darling arm64jit mtlvk launcher lavapipe; do
+          { echo "| component ($(uname -m)) | |"; echo "|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          for c in $COMPONENTS; do
             eval hit=\$HIT_$c
             if [ "$hit" = true ]; then
               hits="$hits $c"; b=false; echo "| $c | cached |" >> "$GITHUB_STEP_SUMMARY"
@@ -138,6 +145,7 @@ jobs:
           [ "$B_ARM64JIT" != true ] || build/submodules.sh --depth 1 --jobs 8 external/dynarmic
           if [ "$B_DARLING" = true ]; then
             # Darling's ICU keeps its data archive (icudt78l.dat.xz) in Git LFS: the checkout must run the LFS filter
+            command -v git-lfs >/dev/null || sudo apt-get install -y -q git-lfs
             git lfs install
             git submodule sync --recursive external/darling
             build/submodules.sh --depth 1 --jobs 8 external/darling   # without the nested ones nothing builds
@@ -153,7 +161,14 @@ jobs:
 
       - name: Rust
         if: steps.plan.outputs.rust == 'true'
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: |
+          # (an image without rustup gets it from rustup.rs)
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH=$HOME/.cargo/bin:$PATH
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
 
       - name: ccache
         id: ccache
@@ -161,8 +176,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}
-          restore-keys: ccache-${{ runner.os }}-
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Cargo cache
         if: steps.plan.outputs.rust == 'true'
@@ -173,14 +188,16 @@ jobs:
             ~/.cargo/git
             build/release/out/cargo-mtlvk
             build/release/out/cargo-launcher
-          key: cargo-${{ runner.os }}-${{ hashFiles('linux/mtlvk/Cargo.lock', 'tools/launcher/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('linux/mtlvk/Cargo.lock', 'tools/launcher/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
 
       # Darling first and cached at once: the other components install into its destdir
-      - name: Build Darling + arm64host
+      - name: Build Darling (+ arm64host on x86_64)
         if: steps.plan.outputs.darling == 'true'
         run: |
-          STEPS="darling arm64host" JOBS=$(nproc) build/release/build.sh
+          S=darling
+          [ "$(uname -m)" != x86_64 ] || S="darling arm64host"
+          STEPS="$S" JOBS=$(nproc) build/release/build.sh
           build/release/ci.sh collect darling
           du -sh build/release/out/destdir
           df -h /
@@ -240,14 +257,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}-${{ github.run_id }}
 
       - name: AppImage downloads (pinned tools, the Web Inspector package)
         if: inputs.pack
         uses: actions/cache@v4
         with:
           path: build/release/out/downloads
-          key: appimage-dl-${{ hashFiles('build/release/appimage.sh', 'build/webinspector.sh') }}
+          key: appimage-dl-${{ runner.arch }}-${{ hashFiles('build/release/appimage.sh', 'build/webinspector.sh') }}
 
       - name: AppImage
         id: pack
@@ -260,15 +277,15 @@ jobs:
           V="${{ inputs.version }}"
           [ -n "$V" ] || V=$(git describe --tags --always)
           VERSION=$V build/release/appimage.sh
-          echo "name=x86sim-${V#v}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
+          echo "name=arm64sim-${V#v}-$(uname -m).AppImage" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         if: inputs.pack
         with:
-          name: x86sim-appimage
+          name: appimage-${{ inputs.arch }}
           path: |
-            build/release/out/x86sim-*.AppImage
-            build/release/out/x86sim-*.AppImage.zsync
+            build/release/out/arm64sim-*.AppImage
+            build/release/out/arm64sim-*.AppImage.zsync
             build/release/out/SHA256SUMS
           retention-days: 14
           compression-level: 0

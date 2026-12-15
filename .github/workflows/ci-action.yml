@@ -5,7 +5,7 @@ on:
   pull_request:
     paths: [action.yml, ci/**, .github/workflows/ci-action.yml]
   push:
-    branches: [main]
+    branches: [main, arm64sim]
     paths: [action.yml, ci/**, .github/workflows/ci-action.yml]
 permissions:
   contents: read

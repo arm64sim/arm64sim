@@ -5,12 +5,16 @@
 #   execs $PREFIX/bin/darlingserver, darlingserver overlays $PREFIX/libexec/darling) and installed with DESTDIR into
 #   $OUT/destdir. The setup wizard's privileged step copies it to /opt/x86sim/darling-<version> (root-owned, bin/darling
 #   setuid) and points the /opt/x86sim/darling symlink at it.
-#   JOBS (default nproc), STEPS (default "darling arm64jit arm64host mtlvk launcher lavapipe")
+#   JOBS (default nproc), STEPS (default "darling arm64jit arm64host mtlvk launcher lavapipe"; on an arm64 host
+#   "darling mtlvk launcher lavapipe": it runs the simulators natively, so no translator and no arm64host)
 set -e
 X=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(mkdir -p "${OUT:-$X/build/release/out}" && cd "${OUT:-$X/build/release/out}" && pwd)
 JOBS=${JOBS:-$(nproc)}
-STEPS=${STEPS:-darling arm64jit arm64host mtlvk launcher lavapipe}
+case $(uname -m) in
+aarch64 | arm64) STEPS=${STEPS:-darling mtlvk launcher lavapipe} ;;
+*) STEPS=${STEPS:-darling arm64jit arm64host mtlvk launcher lavapipe} ;;
+esac
 PREFIX=/opt/x86sim/darling
 DB=$OUT/dbuild
 DEST=$OUT/destdir

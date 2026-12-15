@@ -27,7 +27,11 @@
 # commands that change something instead of running them (a check of the script on a machine without phones).
 set -euo pipefail
 
-REPO=x86sim/x86sim
+# the release AppImage for this machine: Arm64Sim's on arm64 (arm64sim-<version>-aarch64.AppImage), x86Sim's own on
+# x86-64 (Arm64Sim releases no x86-64 AppImage; x86Sim is the same program there)
+ARCH=$(uname -m)
+[ "$ARCH" != arm64 ] || ARCH=aarch64
+if [ "$ARCH" = aarch64 ]; then REPO=arm64sim/arm64sim; else REPO=x86sim/x86sim; fi
 CI_DIR=${X86SIM_CI_DIR:-${RUNNER_TEMP:-$HOME/.cache}/x86sim-ci}
 RUNTIME=${X86SIM_CI_RUNTIME:-24B8117}
 MODEL=${X86SIM_CI_MODEL:-iPhone 17 Pro}
@@ -59,12 +63,12 @@ asset_url() {
 	local auth=()
 	[ -z "${GITHUB_TOKEN:-}" ] || auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
 	curl -fsSL --max-time 60 --retry 3 "${auth[@]}" "$api" |
-		python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith("-x86_64.AppImage")]; print(a[0] if a else "")'
+		python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith(sys.argv[1])]; print(a[0] if a else "")' "-$ARCH.AppImage"
 }
 
 cmd_install() {
 	local want=${1:-latest}
-	[ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || die "x86Sim runs on x86-64 Linux (this is $(uname -s)-$(uname -m))"
+	case "$(uname -s)-$ARCH" in Linux-x86_64 | Linux-aarch64) ;; *) die "Arm64Sim runs on x86-64 and arm64 Linux (this is $(uname -s)-$(uname -m))" ;; esac
 	mkdir -p "$CI_DIR/bin"
 	if [ "$want" = installed ]; then
 		command -v x86sim >/dev/null || die "install installed: no x86sim on PATH"
@@ -76,7 +80,7 @@ cmd_install() {
 		else
 			local url
 			url=$(asset_url "$want") || die "no release $want of $REPO"
-			[ -n "$url" ] || die "release $want has no x86_64 AppImage"
+			[ -n "$url" ] || die "release $want has no $ARCH AppImage"
 			group "download $url"
 			run curl -fsSL --max-time 1800 --retry 3 -o "$img.part" "$url"
 			[ "${X86SIM_CI_DRY:-0}" = 1 ] || mv "$img.part" "$img"

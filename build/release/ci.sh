@@ -1,12 +1,14 @@
 #!/bin/sh
 # CI helpers for .github/workflows/build.yml: one cache per build component, keyed by that component's inputs, so a run
 # rebuilds only the components whose inputs changed (a launcher-only change restores Darling, arm64jit and mtlvk).
-#   ci.sh keys             print <component>=<cache key> lines (build.yml appends them to $GITHUB_OUTPUT)
+#   ci.sh keys             print <component>=<cache key> lines and components=<this machine's components>
+#                          (build.yml appends them to $GITHUB_OUTPUT)
 #   ci.sh collect <comp>   after building <comp>: copy its outputs, and the licenses of its submodules (appimage.sh
 #                          packs them; a run that restores <comp> does not check those submodules out), to parts/<comp>
 #   ci.sh stage <comp>     after restoring parts/<comp>: put its outputs where build.sh puts them
 # Components: darling (Darling + arm64host, which links with Darling's build tree; its output is destdir itself),
-# arm64jit, mtlvk, launcher, lavapipe. A key hashes HEAD's git objects for each input path (a tree, a blob or a submodule commit):
+# arm64jit, mtlvk, launcher, lavapipe. An arm64 host has no arm64jit and no arm64host (build.sh), and its keys differ
+# from an x86-64 host's (the machine is part of each key). A key hashes HEAD's git objects for each input path (a tree, a blob or a submodule commit):
 # it ignores uncommitted changes. When a component starts reading a file outside its inputs, add the path below;
 # bump KV to drop every cached component at once.
 #   OUT (default build/release/out), as build.sh
@@ -17,7 +19,11 @@ L=$OUT/destdir/opt/x86sim/darling/libexec/darling/usr/libexec/darling
 KV=1
 # collect / stage below decide what a cached component holds: this script is an input of every component
 SELF=build/release/ci.sh
-COMPONENTS="darling arm64jit mtlvk launcher lavapipe"
+ARCH=$(uname -m)
+case $ARCH in
+aarch64 | arm64) COMPONENTS="darling mtlvk launcher lavapipe" ;;
+*) COMPONENTS="darling arm64jit mtlvk launcher lavapipe" ;;
+esac
 
 inputs() { case $1 in
 	darling) echo $SELF external/darling host/arm64host tools/debug/set_macho_platform.py build/release/build.sh build/release/deps-ubuntu.sh build/darling-options.sh build/submodules.sh ;;
@@ -39,8 +45,9 @@ keys)
 			ids="$ids$p $id
 "
 		done
-		echo "$c=$c-v$KV-$(printf %s "$ids" | sha256sum | cut -c1-24)"
+		echo "$c=$c-v$KV-$ARCH-$(printf %s "$ids" | sha256sum | cut -c1-24)"
 	done
+	echo "components=$COMPONENTS"
 	;;
 collect)
 	inputs "$2" >/dev/null

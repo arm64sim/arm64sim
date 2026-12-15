@@ -1,6 +1,8 @@
 # x86Sim release: a tag v<version> (full release) or v<version>-pre<N> (pre-release), or a manual run naming one, builds
 # the AppImage and publishes a GitHub release with the AppImage, its .zsync (for AppImageUpdate) and SHA256SUMS. A full
 # release is marked latest; the launcher's stable channel follows those, its pre channel both.
+# Arm64Sim: the release is the aarch64 AppImage only (built on GitHub's arm64 runner). x86-64 is x86Sim's own: its
+# releases are x86Sim's, and Arm64Sim's CI only builds and tests x86_64.
 name: release
 on:
   push:
@@ -14,8 +16,12 @@ permissions:
   contents: write
 jobs:
   build:
+    strategy:
+      matrix:
+        arch: [aarch64]
     uses: ./.github/workflows/build.yml
     with:
+      arch: ${{ matrix.arch }}
       version: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
   publish:
@@ -24,8 +30,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: x86sim-appimage
-          path: dist
+          pattern: appimage-*
+          path: parts
       - name: Check the tag
         run: |
           T="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
@@ -36,21 +42,32 @@ jobs:
             *) echo "not a release tag (v<version> or v<version>-pre<N>): $T"; exit 1 ;;
           esac
           { echo "TAG=$T"; echo "PRE=$PRE"; echo "KIND=$KIND"; } >> "$GITHUB_ENV"
+          # each released machine's AppImage, checked against its own SHA256SUMS, into one release with one SHA256SUMS
+          mkdir -p dist
+          for d in parts/appimage-*; do
+            (cd "$d" && sha256sum -c SHA256SUMS)
+            cat "$d/SHA256SUMS" >> dist/SHA256SUMS
+            mv "$d"/*.AppImage "$d"/*.zsync dist/
+          done
           ls -la dist
           (cd dist && sha256sum -c SHA256SUMS)
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
-          name: x86Sim ${{ env.TAG }}
+          name: Arm64Sim ${{ env.TAG }}
           prerelease: ${{ env.PRE == 'true' }}
           # the repo has immutable releases: assets go up while it is a draft, then it is published (next step)
           draft: true
           generate_release_notes: true
           body: |
-            ${{ env.KIND }}. Download the AppImage, `chmod +x` it and run it: the Setup page checks this computer,
-            prepares the simulator host (no root where user namespaces are available, otherwise one password prompt),
-            downloads iOS 27.2 from Apple (about 8 GB), pre-translates it and makes your first phone.
+            ${{ env.KIND }}. Arm64Sim is a modified version of [x86Sim](https://github.com/x86sim/x86sim) for arm64
+            Linux hosts; the simulator host, hub and tools are x86Sim's work. On an x86-64 computer, use
+            [x86Sim's releases](https://github.com/x86sim/x86sim/releases).
+
+            Download the AppImage, `chmod +x` it and run it: the Setup page checks this computer, prepares the
+            simulator host (no root where user namespaces are available, otherwise one password prompt), downloads
+            iOS 27.2 from Apple (about 8 GB) and makes your first phone.
           files: |
             dist/*.AppImage
             dist/*.zsync

@@ -1,4 +1,4 @@
-//! Self-update for the AppImage: the newest GitHub release of x86sim/x86sim (pre-releases included while there are
+//! Self-update for the AppImage: the newest GitHub release of arm64sim/arm64sim (pre-releases included while there are
 //! only pre-releases), downloaded next to the running AppImage, checked against the release's SHA256SUMS and swapped in
 //! with a rename (the running copy keeps working: its file stays open). The next start runs the new version; AppRun
 //! copies its payload into the data dir once per version, so phones and data carry over.
@@ -9,9 +9,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub const REPO: &str = "x86sim/x86sim";
+pub const REPO: &str = "arm64sim/arm64sim";
 /// The start of a release AppImage's name: `<ASSET_PREFIX><version><asset_suffix()>` (build/release/appimage.sh NAME)
-pub const ASSET_PREFIX: &str = "x86sim-";
+pub const ASSET_PREFIX: &str = "arm64sim-";
 
 /// The end of a release AppImage's name for this machine: "-x86_64.AppImage", "-aarch64.AppImage"
 pub fn asset_suffix() -> String {

@@ -1,11 +1,14 @@
 # x86Sim CI: build on every push to main and every pull request (artifact only, no release). Docs-only changes skip it.
+# Arm64Sim: also on pushes to arm64sim (the fork's branch). Both machines are built and tested (x86_64, aarch64:
+# build.yml, core-tests, hub-tests); only aarch64 packs an AppImage, as only aarch64 is released (x86-64 is x86Sim's
+# own).
 # Every component comes from its cache unless its inputs changed (build.yml). The AppImage is packed for pushes to main
 # and manual runs; a pull request packs one only while it carries the `appimage` label (adding the label starts a run).
 # A manual run (Actions > ci > Run workflow, or `gh workflow run ci --ref <branch>`) can skip packing or rebuild all.
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, arm64sim]
     paths-ignore: ["**.md", "docs/**"]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -27,9 +30,14 @@ concurrency:
 jobs:
   build:
     if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
     uses: ./.github/workflows/build.yml
     with:
-      pack: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.appimage) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'appimage')) }}
+      arch: ${{ matrix.arch }}
+      pack: ${{ matrix.arch == 'aarch64' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.appimage) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'appimage'))) }}
       zstd-level: "9"
       fresh: ${{ github.event_name == 'workflow_dispatch' && inputs.fresh }}
   web:
@@ -48,6 +56,93 @@ jobs:
             tools/launcher/web/target
           key: web-${{ runner.os }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
       - run: build/web.sh --check
+  core-tests:
+    # Arm64Sim: the core crate's unit tests (cargo test -p x86sim-core) on both machines
+    if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH=$HOME/.cargo/bin:$PATH
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            tools/launcher/target
+          key: core-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: core-tests-${{ runner.os }}-${{ runner.arch }}-
+      - name: cargo test -p x86sim-core
+        env:
+          X86SIM_SCRATCH: ${{ runner.temp }}/x86sim
+        run: |
+          mkdir -p "$X86SIM_SCRATCH"
+          cd tools/launcher && cargo test -p x86sim-core
+  hub-tests:
+    # Arm64Sim: the hub in a headless browser (tests/hub-web, docs/TESTING.md): behaviour (run.mjs), accessibility
+    # (a11y.mjs) and device frames (frames.mjs), against the release x86sim with fake devices, on both machines.
+    # x86-64's image has Google Chrome; Chrome has no Linux arm64 build, so arm64 takes Playwright's Chromium
+    if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH=$HOME/.cargo/bin:$PATH
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            tools/launcher/target
+          key: hub-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: hub-tests-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build x86sim (release; the page is the committed dist)
+        run: cd tools/launcher && cargo build --release --locked -p x86sim-core
+      - name: Browser
+        run: |
+          for b in /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium; do
+            if [ -x "$b" ]; then echo "X86SIM_BROWSER=$b" >> "$GITHUB_ENV"; "$b" --version; exit 0; fi
+          done
+          npx -y playwright@1.52.0 install --with-deps chromium
+          b=$(find ~/.cache/ms-playwright -path '*/chrome-linux/chrome' -type f | head -1)
+          [ -n "$b" ] && "$b" --version && echo "X86SIM_BROWSER=$b" >> "$GITHUB_ENV"
+      - name: Behaviour (run.mjs)
+        run: node tests/hub-web/run.mjs
+      - name: Accessibility (a11y.mjs)
+        if: success() || failure()
+        run: node tests/hub-web/a11y.mjs --shots "$RUNNER_TEMP/shots"
+      - name: Device frames (frames.mjs)
+        if: success() || failure()
+        run: node tests/hub-web/frames.mjs
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: hub-shots-${{ runner.arch }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
   arm64jit-tests:
     # libarm64jit's header-only parts with ASan and UBSan (tests/arm64/fastdispatch: the FastDispatch trim on both
     # paths; tests/arm64/liveprofile: the .live profile): clang only, no build, no phone. The scripts write their
