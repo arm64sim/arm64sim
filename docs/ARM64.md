@@ -83,17 +83,19 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   busy workloop, and a Mach reply whose delete is deferred until its last event. A delete now gets XNU's answer for
   them (it succeeds and drops the event, or EINPROGRESS until the thread handled it). That last event's message, in
   the receive buffer of a knote libkqueue freed, is copied for the thread and freed as it returns its batch.
-  (darling-xnu `kevent_qos.c`, `workq_kernreturn.c`; libkqueue `kevent.c`)
+  (darling-xnu `kevent_qos.c`, `workq_kernreturn.c`; libkqueue `kevent.c`) x86Sim has since fixed that buffer its
+  own way (x86sim#375, libkqueue `machport.c`: the buffer outlives its knote in a ring of 64); both are in the fork.
 - System sounds (`AudioServicesPlaySystemSound`: the UI's sounds, the lock sound, apps' short sounds) were silent on
   iOS, watchOS and visionOS: their server, `systemsoundserver-simd`, was only in tvOS's job list. It is in all four
-  now. (core `boot/jobs.rs`)
+  now. (core `boot/jobs.rs`) x86Sim has since made the iOS part of this fix itself (e96bd9dce); watchOS and visionOS
+  are the fork's.
 
 ## arm64jit parity
 
 libarm64jit is more than a translator: it answers some of what the guest sees (system calls, Mach traps, dyld and
 the shared region, signals) and adds features (crash records, a debugger, a profiler). Each of those needs the same on
-the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = 973c9fd36** (the fork's base: the
-whole of libarm64jit at that commit); "Keeping up with x86Sim" step 3 moves it.
+the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = e96bd9dce** (the whole of
+libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82); "Keeping up with x86Sim" step 3 moves it.
 
 | libarm64jit | Native | Where |
 |---|---|---|
@@ -104,6 +106,7 @@ whole of libarm64jit at that commit); "Keeping up with x86Sim" step 3 moves it.
 | `geteuid()` 501 for libAccessibility's own calls and in fileproviderd (`h_geteuid`) | Same: libAccessibility's `__TEXT` from the cache's image list, the caller from the frame chain | darling-xnu `geteuid.c` (Settings' list: 7.7 s before these changes, 4.9 s after) |
 | An app gives up CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER (`drop_dac_caps`, x86sim#297) | Same, before the app's first instruction; `X86SIM_A64_DAC_CAPS=1` keeps them | mldr `drop_dac_caps` |
 | `shared_region_check_np` answers the simulator cache's base (`h_shared_region_check`, x86Sim 40304c82) | Same: the lowest mapping of the cache file, checked for `dyld_v1` | darling-xnu `shared_region_check_np.c` |
+| iOS 26 runtimes (x86Sim 7e220274): the cache's range from 0x180000000 kept free | Same (tvOS's, watchOS's and visionOS's caches are there too): mldr reserves 0x180000000 to 0x2C0000000. The rest is translator-only: its stub dylibs' `minos`, its `objc_msgSend` cache, its dyld_sim and `_collecting_in_critical` patches. An iOS 26 runtime itself isn't tried natively yet | mldr `SIM_SHARED_REGION_BASE` |
 | `MADV_FREE` / `MADV_FREE_REUSABLE` drop the pages | Same: Linux `MADV_FREE`, then `MADV_DONTNEED` on the whole pages inside | darling-xnu `madvise.c` |
 | The `open_dprotected_np` family and `guarded_open_np`: EFAULT for a path it can't read (`h_path_efault`); `openat_dprotected_np` exists (`h_openat_dprotected`) | Same | darling-xnu `openat.c`, `stub.c`, `guarded_open_np.c`, `open_dprotected_np.c` |
 | `thread_get_state` of a running thread; the unified `ARM_THREAD_STATE` flavour | Same: the thread is held, waited for and read, then released; the unified flavour has its header | darlingserver `thread.c`, `misc.c` |
@@ -187,7 +190,9 @@ To take an update:
 
 1. `git fetch upstream && git checkout main && git merge --ff-only upstream/main`, then `git checkout arm64sim &&
    git merge main`.
-2. Submodules: in each changed one, merge x86Sim's `x86sim` branch into `arm64sim`, then commit the new pointers.
+2. Submodules: in each changed one, merge into `arm64sim` the commit x86Sim's tree pins (its `external/darling`, and
+   Darling's own pointers), then commit the new pointers. Not the tip of x86Sim's `x86sim` branch: it may have
+   commits x86Sim hasn't taken yet.
 3. **arm64jit parity (every sync):** go through x86Sim's new commits to libarm64jit since the last review
    (`git log --format='%h %s' <reviewed>..upstream/main -- linux/arm64jit`, `<reviewed>` from "arm64jit parity"
    below) and read each diff. libarm64jit does more than translate: a fix to what the guest sees (a syscall or Mach
