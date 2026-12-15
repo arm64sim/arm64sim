@@ -5,6 +5,7 @@
 use crate::pages;
 use crate::phone;
 use dioxus::document::{Document, Eval, LinkProps, MetaProps};
+use crate::NAME;
 use dioxus::prelude::*;
 use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
@@ -64,7 +65,7 @@ fn owner_page(title: &str, page: Element) -> Element {
         return rsx! { DevicesPage {} };
     }
     rsx! {
-        document::Title { "{title} · x86Sim" }
+        document::Title { "{title} · {NAME}" }
         {page}
     }
 }
@@ -72,7 +73,7 @@ fn owner_page(title: &str, page: Element) -> Element {
 #[component]
 fn DevicesPage() -> Element {
     rsx! {
-        document::Title { "Devices · x86Sim" }
+        document::Title { "Devices · {NAME}" }
         pages::devices::Devices {}
     }
 }
@@ -91,7 +92,7 @@ fn Elsewhere(rest: Vec<String>) -> Element {
 fn OAuth(id: String) -> Element {
     if !crate::hub().owner() {
         return rsx! {
-            document::Title { "Connect an agent · x86Sim" }
+            document::Title { "Connect an agent · {NAME}" }
             main { class: "grid place-items-center p-8 text-center",
                 div { h1 { class: "text-base font-semibold", "Owner sign-in" } pages::oauth::SignIn {} }
             }
@@ -125,7 +126,7 @@ fn Phone(id: String) -> Element {
     rsx! {
         // a one-item list: its key makes another device a new page (dioxus compares keys only in lists)
         for k in [id.clone()] { phone::PhoneView { key: "{k}", id: k.clone() } }
-        document::Title { "{name} · x86Sim" }
+        document::Title { "{name} · {NAME}" }
     }
 }
 

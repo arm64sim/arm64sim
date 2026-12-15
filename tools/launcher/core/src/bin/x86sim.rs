@@ -243,7 +243,7 @@ fn run(c: &str, a: Vec<String>, picked: bool, ring_given: bool) -> Result<Done> 
         // AppRun answers `version` itself; here (a checkout, or `x86sim.AppImage --version`) the same first line
         "version" | "--version" | "-V" => {
             let darling = std::env::var("X86SIM_DARLING_ID").ok().map(|d| format!(" (Darling {}, {} mode)", d.trim(), std::env::var("X86SIM_DARLING_MODE").unwrap_or_else(|_| "system".into()))).unwrap_or_default();
-            println!("x86Sim {}{darling}", x86sim_core::setup::version());
+            println!("Arm64Sim {}{darling}", x86sim_core::setup::version());
             Ok(Done::Code(0))
         }
         "update" => ctl(update::main, a),

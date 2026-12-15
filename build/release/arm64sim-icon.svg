@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Arm64Sim's icon: an arm64 chip on a dark tile -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="#18181b"/>
+  <g fill="#f59e0b">
+    <rect x="94" y="46" width="12" height="26" rx="3"/><rect x="122" y="46" width="12" height="26" rx="3"/><rect x="150" y="46" width="12" height="26" rx="3"/>
+    <rect x="94" y="184" width="12" height="26" rx="3"/><rect x="122" y="184" width="12" height="26" rx="3"/><rect x="150" y="184" width="12" height="26" rx="3"/>
+    <rect x="46" y="94" width="26" height="12" rx="3"/><rect x="46" y="122" width="26" height="12" rx="3"/><rect x="46" y="150" width="26" height="12" rx="3"/>
+    <rect x="184" y="94" width="26" height="12" rx="3"/><rect x="184" y="122" width="26" height="12" rx="3"/><rect x="184" y="150" width="26" height="12" rx="3"/>
+  </g>
+  <rect x="68" y="68" width="120" height="120" rx="18" fill="#27272a" stroke="#f59e0b" stroke-width="10"/>
+  <text x="128" y="148" text-anchor="middle" font-family="Noto Sans" font-weight="bold" font-size="58" fill="#fafafa">64</text>
+</svg>

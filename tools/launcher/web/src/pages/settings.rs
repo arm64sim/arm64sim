@@ -6,6 +6,7 @@ use crate::fmt;
 use crate::hub;
 use crate::poll::use_poll;
 use crate::ui::*;
+use crate::NAME;
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 
@@ -57,7 +58,7 @@ pub fn Settings() -> Element {
                 FormRow { label: "Open a device when it starts", for_id: "set-open", Switch { id: "set-open", checked: hs["open_on_start"] == true, onchange: move |b: bool| save(json!({"open_on_start": b})) } }
             }
             if account { crate::pages::account::AccountSection {} } else {
-                Section { title: "Apple Account", div { class: "px-4 py-3 text-sm text-zinc-600 dark:text-zinc-400", Tip { text: "Apple ID sign-in stays on the machine x86Sim runs on and your tailnet", "This machine's browser or your tailnet only" } } }
+                Section { title: "Apple Account", div { class: "px-4 py-3 text-sm text-zinc-600 dark:text-zinc-400", Tip { text: "Apple ID sign-in stays on the machine {NAME} runs on and your tailnet", "This machine's browser or your tailnet only" } } }
             }
             Section { title: "Updates",
                 FormRow { label: "Check for updates", tip: if supported { "At start and every 6 hours" } else { "AppImage only" }, for_id: "set-upd",
@@ -73,7 +74,7 @@ pub fn Settings() -> Element {
                     span { class: "text-sm text-zinc-600 dark:text-zinc-400", role: "status", "{vline}" }
                     if supported {
                         if phase == "available" { Tip { text: "Replaces this AppImage; devices and data stay", button { class: "btn sm", r#type: "button", onclick: move |_| upd("download"), Icon { name: "download" } "Update to {tag}" } } }
-                        else if phase == "ready" { Tip { text: "Restarts x86Sim; running devices keep running", button { class: "btn sm", r#type: "button", onclick: move |_| upd("restart"), Icon { name: "refresh-cw" } "Restart for {tag}" } } }
+                        else if phase == "ready" { Tip { text: "Restarts {NAME}; running devices keep running", button { class: "btn sm", r#type: "button", onclick: move |_| upd("restart"), Icon { name: "refresh-cw" } "Restart for {tag}" } } }
                         else { Tip { text: "Look for a newer release now", button { class: "btn outline sm", r#type: "button", "aria-label": "Check for updates now", disabled: phase == "checking" || phase == "downloading", onclick: move |_| upd("check"), Icon { name: "refresh-cw" } "Check now" } } }
                     }
                 }

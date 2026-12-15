@@ -18,6 +18,10 @@ mod poll;
 mod route;
 mod ui;
 
+/// The product's name: page titles, the hub's own header, messages about the hub itself. TRADEMARKS.md: a version
+/// that changes what x86Sim does gets a name of its own; this is the one place to set it.
+pub const NAME: &str = "Arm64Sim";
+
 use api::{HubState, Me, Phone, PhoneList};
 use dioxus::prelude::*;
 pub use route::{go, Route};
@@ -93,7 +97,7 @@ fn App() -> Element {
             Some(Err(e)) => {
                 let (t, s) = if e.status == 401 { ("This link needs a valid token", "Expired or revoked".to_string()) } else { ("Can't reach the server", e.message.clone()) };
                 rsx! {
-                    document::Title { "{t} · x86Sim" }
+                    document::Title { "{t} · {NAME}" }
                     main { class: "grid h-full place-items-center p-8 text-center",
                         div {
                             div { role: "alert", h1 { class: "text-base font-semibold", "{t}" } p { class: "mt-1 text-sm text-zinc-600 dark:text-zinc-400", "{s}" } }
@@ -261,12 +265,12 @@ fn Shell() -> Element {
         }
         div { class: "flex h-full",
             if owner {
-                aside { id: "pages", "aria-label": "x86Sim",
+                aside { id: "pages", "aria-label": NAME,
                     class: "fixed inset-y-0 left-0 z-40 flex w-56 shrink-0 flex-col border-r bg-zinc-50 text-zinc-700 motion-safe:transition-[transform,visibility] lg:visible lg:relative lg:translate-x-0 lg:shadow-none dark:bg-zinc-900 dark:text-zinc-300 {drawer}",
                     onkeydown: move |e| if e.key() == Key::Escape && nav() { e.stop_propagation(); close_nav(true) },
                     div { class: "flex h-12 items-center gap-2 px-4",
                         img { src: "icon.png", alt: "", width: "20", height: "20", class: "size-5 rounded" }
-                        span { class: "font-semibold text-zinc-950 dark:text-zinc-50", "x86Sim" }
+                        span { class: "font-semibold text-zinc-950 dark:text-zinc-50", "{NAME}" }
                         div { class: "grow" }
                         if nav() {
                             button { class: "btn ghost icon-sm lg:hidden", r#type: "button", "aria-label": "Close pages",
@@ -308,9 +312,9 @@ fn Shell() -> Element {
                             onclick: move |_| { nav.set(true); spawn(async move { gloo_timers::future::TimeoutFuture::new(0).await; if let Some(m) = close_btn.peek().clone() { let _ = m.set_focus(true).await; } }); },
                             Icon { name: "menu" }
                         }
-                        span { class: "font-semibold", "x86Sim" }
+                        span { class: "font-semibold", "{NAME}" }
                     } else {
-                        span { class: "font-semibold", "x86Sim" }
+                        span { class: "font-semibold", "{NAME}" }
                         div { class: "flex-1" }
                         span { class: "rounded-md border px-2 py-0.5 text-xs text-zinc-600 dark:text-zinc-400", if me.role == "control" { "Watch and drive" } else { "Watch only" } }
                     }
@@ -385,7 +389,7 @@ fn SidebarFoot() -> Element {
             match api::post(&format!("/api/hub/update/{what}"), serde_json::json!({})).await {
                 Ok(_) => {
                     if what == "restart" {
-                        toast("Restarting x86Sim…")
+                        toast(format!("Restarting {NAME}…"))
                     }
                 }
                 Err(e) => toast_err(e),

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=x86Sim
-Comment=Run Apple's iOS simulator on Linux
+Name=Arm64Sim
+Comment=Run Apple's iOS simulator on Linux (arm64 and x86-64), a modified version of x86Sim
 Exec=x86sim
 Icon=x86sim
 Categories=Development;Emulator;

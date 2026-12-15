@@ -5,6 +5,7 @@
 use crate::api;
 use crate::hub;
 use crate::ui::*;
+use crate::NAME;
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 
@@ -86,7 +87,7 @@ pub fn Consent(id: String) -> Element {
         }
     };
     rsx! {
-        document::Title { "Connect an agent · x86Sim" }
+        document::Title { "Connect an agent · {NAME}" }
         Page { {body} }
     }
 }

@@ -31,7 +31,7 @@ impl Report {
     }
 
     fn print(&self) {
-        println!("x86Sim {} ({} channel)", self.current, self.channel);
+        println!("Arm64Sim {} ({} channel)", self.current, self.channel);
         if let Some(available) = self.update_available {
             println!("Latest: {} ({})", self.latest.as_deref().unwrap_or("no release"), if available { "update available" } else { "up to date" });
         }

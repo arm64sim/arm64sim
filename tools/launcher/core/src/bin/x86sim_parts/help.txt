@@ -1,4 +1,4 @@
-usage: x86sim <command> [args]
+usage: arm64sim <command> [args]   (x86sim, x86Sim's name for it, runs the same program)
 
 Devices
   check [--json] [--no-aot]

@@ -6,6 +6,7 @@
 use crate::api;
 use crate::poll::{use_poll, Poll};
 use crate::ui::*;
+use crate::NAME;
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 
@@ -177,7 +178,7 @@ pub fn SignIn(a: Acct, post: EventHandler<(&'static str, Value)>, #[props(defaul
                     FormField { label: "Apple ID", tip: "Any free Apple ID", for_id: "acct-id",
                         input { id: "acct-id", class: "input", r#type: "email", name: "username", spellcheck: "false", required: true, autocomplete: "username", placeholder: "you@example.com", value: "{apple_id}", oninput: move |e| id.set(Some(e.value())) }
                     }
-                    FormField { label: "Password", tip: "Sent only to this machine's x86Sim, which turns it into Apple's SRP proof; never stored or logged", for_id: "acct-pw",
+                    FormField { label: "Password", tip: "Sent only to this machine's {NAME}, which turns it into Apple's SRP proof; never stored or logged", for_id: "acct-pw",
                         input { id: "acct-pw", class: "input", r#type: "password", required: true, name: "password", autocomplete: "current-password", value: "{pw}", oninput: move |e| pw.set(e.value()) }
                     }
                 }

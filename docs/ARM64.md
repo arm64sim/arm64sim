@@ -92,10 +92,54 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 None known.
 
+## Names
+
+Arm64Sim keeps x86Sim's names on purpose, so that it stays easy to update from x86Sim and works as a drop-in
+replacement for x86Sim on arm64 hosts. Only what tells the two apart carries Arm64Sim's name:
+
+| Arm64Sim's | Where |
+|---|---|
+| The command `arm64sim`: the same program as `x86sim` (a link to it), which stays | `cli/arm64sim`; the AppImage's payload (`build/release/appimage.sh`) and AppRun (`arm64sim <command>`) |
+| The AppImage `arm64sim-<version>-aarch64.AppImage`, and the updater's releases | `build/release/appimage.sh` (`NAME`, `UPDATE_INFO`); core `update.rs` (`REPO`, `ASSET_PREFIX`) |
+| The name shown: hub titles and header, the app menu entry, `--version`, help's first line, release titles | web `main.rs` `NAME`; `build/release/x86sim.desktop`; core `bin/x86sim.rs`, `bin/x86sim_parts/{aot,update}.rs`, `help.txt`; `release.yml` |
+| Its own icon (TRADEMARKS.md: no x86Sim logo) | `build/release/x86sim.png` and `tools/launcher/web/assets/icon.png` (same file names as x86Sim's), source `build/release/arm64sim-icon.svg` |
+
+Everything else stays x86Sim's: the binary's file name, `x86sim` subcommands and their output, settings (`X86SIM_*`),
+data and cache folders (`~/.local/share/x86sim`, `~/.cache/x86sim`), `/opt/x86sim`, the desktop entry's file name,
+MCP tool names, the source tree and x86Sim's docs.
+
+## Repositories, CI and releases
+
+| Repository | Fork of | Branch |
+|---|---|---|
+| [arm64sim/arm64sim](https://github.com/arm64sim/arm64sim) | x86sim/x86sim | `arm64sim` (default); `main` follows x86Sim's |
+| [arm64sim/darling](https://github.com/arm64sim/darling) | x86sim/darling | `arm64sim`, on x86Sim's `x86sim` |
+| [arm64sim/darling-xnu](https://github.com/arm64sim/darling-xnu) | x86sim/darling-xnu | `arm64sim`, on x86Sim's `x86sim` |
+| [arm64sim/darlingserver](https://github.com/arm64sim/darlingserver) | x86sim/darlingserver | `arm64sim`, on x86Sim's `x86sim` |
+| [arm64sim/darling-libkqueue](https://github.com/arm64sim/darling-libkqueue) | x86sim/darling-libkqueue | `arm64sim`, on x86Sim's `x86sim` |
+
+metal2vulkan and dynarmic are x86Sim's own (unchanged). `.gitmodules` (here and Darling's) point at the forks; push
+the innermost first (darling-xnu, darlingserver, darling-libkqueue, then darling, then arm64sim) so every pinned commit
+is on GitHub before the one that pins it.
+
+- **CI** (`ci.yml`) builds every component for x86_64 (`ubuntu-24.04`) and aarch64 (`ubuntu-24.04-arm`, GitHub's
+  arm64 runner) and runs, on both, the core crate's tests (`core-tests`) and the hub's browser tests (`hub-tests`:
+  `tests/hub-web` run.mjs, a11y.mjs, frames.mjs; Playwright's Chromium on arm64, which Chrome does not build for),
+  neither of which x86Sim's CI runs. Only aarch64 packs an AppImage. `build/release/deps-ubuntu.sh` leaves the arm64
+  runner's apt mirrors alone (arm64 is on ports.ubuntu.com). `build/release/ci.sh` picks each machine's components (no arm64jit or arm64host on aarch64) and
+  keys their caches by machine; `build.yml` takes the machine as `arch`.
+- **Releases** (`release.yml`, on a `v*` tag) are the aarch64 AppImage only. x86-64 is x86Sim's own: on x86-64, use
+  x86Sim's releases. The x86_64 build stays in CI so that the fork's shared changes keep working there and can go back
+  to x86Sim.
+- **The GitHub Action** (`ci/x86sim-ci.sh`) installs Arm64Sim's release on an arm64 runner and x86Sim's on an x86-64
+  one.
+- `build/release/appimage.sh` packs for the machine it runs on, with pinned aarch64 builds of ipsw, 7-Zip and
+  rcodesign.
+
 ## Keeping up with x86Sim
 
-The fork keeps x86Sim's layout, names, commands and settings (`x86sim`, `X86SIM_*`) so that x86Sim's changes merge
-with few conflicts. Branches follow x86Sim's own fork convention (docs/REPOS.md): `main` mirrors `upstream/main`,
+The fork keeps x86Sim's layout, names, commands and settings (`x86sim`, `X86SIM_*`; see Names) so that x86Sim's
+changes merge with few conflicts. Branches follow x86Sim's own fork convention (docs/REPOS.md): `main` mirrors `upstream/main`,
 the fork's work is on `arm64sim`. Each changed submodule (Darling and its darling-xnu, darlingserver and libkqueue so far)
 has an `arm64sim` branch on top of x86Sim's `x86sim` branch.
 

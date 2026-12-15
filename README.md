@@ -1,5 +1,47 @@
 <div align="center">
 
+<img src="build/release/x86sim.png" alt="" width="96">
+
+# Arm64Sim
+
+### x86Sim's iOS simulators on arm64 Linux. No Mac required.
+
+[![Latest release](https://img.shields.io/github/v/release/arm64sim/arm64sim?include_prereleases&label=download&color=f59e0b)](https://github.com/arm64sim/arm64sim/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+[![Platform: Linux arm64](https://img.shields.io/badge/platform-Linux%20arm64-informational)](docs/ARM64.md)
+
+[**Download**](https://github.com/arm64sim/arm64sim/releases) · [What Arm64Sim changes](docs/ARM64.md) · [x86Sim](https://github.com/x86sim/x86sim)
+
+</div>
+
+> [!NOTE]
+> **Arm64Sim is a modified version of [x86Sim](https://github.com/x86sim/x86sim).** It runs x86Sim on arm64 Linux
+> hosts (Apple silicon under Asahi Linux first). It is not made, endorsed or supported by
+> the x86Sim project. Everything the simulators do here is x86Sim's work: the simulator host, the hub, devices and
+> their frames, input, Metal on Vulkan, the CLI, MCP, the app tooling. Arm64Sim adds running it natively on arm64,
+> without translation; [docs/ARM64.md](docs/ARM64.md) lists every change. The rest of this README is x86Sim's own,
+> and the screenshots and numbers in it are x86Sim's.
+
+## Arm64Sim
+
+- **Download** `arm64sim-<version>-aarch64.AppImage` from the [releases](https://github.com/arm64sim/arm64sim/releases),
+  then follow the Quick start below. Arm64Sim releases nothing for x86-64: on an x86-64 computer, use
+  [x86Sim](https://github.com/x86sim/x86sim) itself. Arm64Sim's CI still builds and tests x86-64, so its changes keep
+  working there and can go back to x86Sim.
+- **On arm64** the simulators' arm64 code runs natively under Darling's arm64 build: no translator, no pre-translation
+  step. Tested on a MacBook Pro (M1 Pro) with Fedora Asahi Linux (16 KB pages) and Mesa's Honeykrisp Vulkan driver;
+  [docs/ARM64.md](docs/ARM64.md) has what was tested and how it differs from an x86-64 host.
+- **Names.** The command is `arm64sim`. Everything else keeps x86Sim's names on purpose: `x86sim` is the same program
+  under x86Sim's name, and the settings (`X86SIM_*`), data folders (`~/.local/share/x86sim`), source tree and x86Sim's
+  documentation are unchanged. This keeps Arm64Sim easy to update from x86Sim, and makes it a drop-in replacement for
+  x86Sim on arm64 hosts: what x86Sim's documentation, scripts, CI steps and MCP setups say works as written, with
+  `x86sim` or `arm64sim`.
+- **Issues** with Arm64Sim go to [its tracker](https://github.com/arm64sim/arm64sim/issues), not x86Sim's.
+
+---
+
+<div align="center">
+
 # x86Sim
 
 ### Apple's iOS Simulator on Linux. No Mac required.
@@ -51,11 +93,12 @@ no x86Sim. The rest are in [credits](#license-and-credits).
 
 ## Quick start
 
-1. Download `x86sim-*-x86_64.AppImage` from the [latest release](https://github.com/x86sim/x86sim/releases/latest).
+1. Download `arm64sim-*-aarch64.AppImage` from Arm64Sim's [releases](https://github.com/arm64sim/arm64sim/releases)
+   (on x86-64, `x86sim-*-x86_64.AppImage` from [x86Sim's](https://github.com/x86sim/x86sim/releases/latest)).
 2. Make it executable and run it:
    ```sh
-   chmod +x x86sim-*-x86_64.AppImage
-   ./x86sim-*-x86_64.AppImage
+   chmod +x arm64sim-*-aarch64.AppImage
+   ./arm64sim-*-aarch64.AppImage
    ```
 3. Follow the **Setup** page. It checks your computer, downloads iOS 27.2 from Apple (about 8 GB), gets it ready
    and creates your first iPhone.

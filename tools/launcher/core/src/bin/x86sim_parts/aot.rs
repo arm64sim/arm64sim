@@ -357,7 +357,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
                     if json {
                         x86sim_core::json::print(&setup::Checks { version: setup::version(), data: aot::repo_root(), checks: c, needed: setup::needed(), ..Default::default() })?;
                     } else {
-                        println!("x86Sim {} · data {}", setup::version(), aot::repo_root().display());
+                        println!("Arm64Sim {} · data {}", setup::version(), aot::repo_root().display());
                         for k in &c {
                             println!("{:5} {:20} {}{}", format!("{:?}", k.level).to_lowercase(), k.name, k.detail, if k.fix.is_empty() { String::new() } else { format!("\n{:27}{}", "", k.fix) });
                         }
