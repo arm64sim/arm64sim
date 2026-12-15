@@ -105,6 +105,15 @@ pub fn set_bin(exe: PathBuf) {
 /// the checks are off.
 pub const TRANSLATED: bool = cfg!(target_arch = "x86_64");
 
+/// The answer of a feature only the translator has (its gdb stub: `x86sim debug`; its sampler: `x86sim profile`) on a
+/// host without one, given before anything waits on it (docs/ARM64.md, Known gaps)
+pub fn translator_only(what: &str) -> Result<()> {
+    if !TRANSLATED {
+        bail!("{what} is not available on arm64 hosts yet: x86Sim builds it into its translator (libarm64jit), and an arm64 host runs the simulator's code natively, without one");
+    }
+    Ok(())
+}
+
 /// The x86sim program: the running one ([`set_bin`]), beside the running one (a build in place), else the repo's build
 pub fn bin() -> PathBuf {
     if let Some(b) = SELF_BIN.get() {

@@ -25,9 +25,9 @@ arm64 host runs them natively under Darling's aarch64 build:
 | Host pages (16 KB) instead of 4 KB | darling-xnu mincore, madvise, vm_protect, OOL frees, `hw.pagesize`; darlingserver `memory.c`; mtlvk `conn.rs` `page()`; metalhostd and simshim code patches | Asahi's kernel uses 16 KB pages. `getpagesize()` said 4096 while `vm_page_size` said 16384, and an mprotect from a 4 KB boundary fails: on tvOS metalhostd's Metal patch failed and no frame was drawn |
 | Mappings darlingserver makes in a task go below Darwin's arm64 limit | darling-xnu `__darling_mmap_place_low` | Linux places them near 2^48; vm_region refused them and CoreAnimation dropped commits (no icons or app content) |
 | No thread-group asserts in the bank code | darlingserver `bank.c` | XNU has thread groups on ARM; darlingserver has none |
-| Guest shims make Linux syscalls with arm64 numbers (`svc #0xffe9`) | `host/{simfb,simshim,openurl,fseventsd}` for iOS, tvOS, watchOS and visionOS; libarm64jit maps them on x86-64 | An arm64 kernel runs the instruction as it is |
+| Guest shims make Linux syscalls with arm64 numbers (`svc #0xffe9`) | `host/{simfb,simshim,openurl,fseventsd}` for iOS, tvOS, watchOS and visionOS; libarm64jit maps them on x86-64. Natively they are in the trapped range (next rows), and `emulate_darwin_svc` makes the call for them (any `svc` but `#0x80` is a Linux call) | An arm64 kernel runs the instruction as it is. They are rare (simfb: one futex wake a frame), so the trap costs nothing measurable |
 | File watches (`EVFILT_VNODE`) work | darling-xnu `base.c` `__linux_syscall` (variadic, as declared); libkqueue `vnode.c` (each architecture's inotify numbers) | Darwin's arm64 ABI passes variadic arguments on the stack, and libkqueue used x86-64's numbers. Every watch failed with EINVAL, so no process got a memory warning (`x86sim memwarn`, jetsam) |
-| A Darwin `svc #0x80` from the shared cache (IOKit's `iokit_user_client_trap`) is answered as XNU would | mldr `trap_darwin_svc` (a seccomp filter on the cache's range); darling-xnu `sigexc.c` `emulate_darwin_svc` | An arm64 kernel would run it as Linux syscall x8. libarm64jit does the same on x86-64 |
+| A Darwin `svc #0x80` anywhere in a simulator program (the shared cache's IOKit `iokit_user_client_trap`, an app's own, x86sim#264) is answered as XNU would: BSD calls with the carry flag, `pipe`'s two descriptors, Mach traps, the fast time traps (-3, -4), `sigprocmask` / `__pthread_sigmask` on the caller's mask | mldr `trap_darwin_svc` (a seccomp filter on [0x100000000, 0x1000000000): the executable, the cache, Darling's Mach-O libraries) and `map_svc_trampoline`; darling-xnu `sigexc.c` `emulate_darwin_svc` | An arm64 kernel would run it as Linux syscall x8. libarm64jit does the same on x86-64 (`h_xnu_syscall`). A filter outlives `execve`, so Darling's own Linux calls (`linux-syscall.S`, the signal restorer, the cancelable window) run from a page mldr maps at a fixed address, 0xFFFF0000 (`svc_trampoline.h`), outside the range |
 | `DYLD_SHARED_CACHE_DIR` in the device's environment | core `mksimdevice.rs` | CoreSimulator sets it; libarm64jit adds it on x86-64. logd_helper needs it to harvest the cache's strings (`log show`) and mldr to reserve the cache's range |
 | An app's own `DYLD_*` (`X86SIM_A64_GENV_<NAME>`) reaches it as `NAME` | mldr `apply_guest_env` | libarm64jit does it on x86-64. launchd_sim forces the device's `DYLD_INSERT_LIBRARIES` on every job; without this, `x86sim launch --env`, simctl launch's environment and `x86sim test`'s injection never arrived |
 | `mach_vm_map`'s alignment mask is honoured on the MIG path | darlingserver `memory.c` (`x86sim_vm_map_external`) | libarm64jit aligns the mapping first on x86-64. JavaScriptCore's structure heap (512 MB, 512 MB-aligned) asserted: Safari and every WKWebView died with SIGTRAP at their first web view |
@@ -88,9 +88,46 @@ These changes also fix x86-64 hosts and are candidates for upstream:
   iOS, watchOS and visionOS: their server, `systemsoundserver-simd`, was only in tvOS's job list. It is in all four
   now. (core `boot/jobs.rs`)
 
+## arm64jit parity
+
+libarm64jit is more than a translator: it answers some of what the guest sees (system calls, Mach traps, dyld and
+the shared region, signals) and adds features (crash records, a debugger, a profiler). Each of those needs the same on
+the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = 973c9fd36** (the fork's base: the
+whole of libarm64jit at that commit); "Keeping up with x86Sim" step 3 moves it.
+
+| libarm64jit | Native | Where |
+|---|---|---|
+| Translation, AOT image, JIT cache, `translator.conf`, its knobs | Not needed: the code runs natively | core `aot::TRANSLATED` |
+| TSD reads (`mrs TPIDRRO_EL0`) | Rewritten at their first fault | darling-xnu `sigexc.c`, mldr `tsd_rewrite.h` |
+| Guest `svc #0x80` (`h_xnu_syscall`, x86sim#264), with `h_sigmask` and the time traps | Same answers | mldr seccomp filter + trampoline page; darling-xnu `emulate_darwin_svc` |
+| Shims' `svc #0xffe9` Linux calls (`kLinuxA64Svc`) | Made by the SIGSYS handler | darling-xnu `emulate_darwin_svc` |
+| `geteuid()` 501 for libAccessibility's own calls and in fileproviderd (`h_geteuid`) | Same: libAccessibility's `__TEXT` from the cache's image list, the caller from the frame chain | darling-xnu `geteuid.c` (Settings' list: 7.7 s before these changes, 4.9 s after) |
+| An app gives up CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER (`drop_dac_caps`, x86sim#297) | Same, before the app's first instruction; `X86SIM_A64_DAC_CAPS=1` keeps them | mldr `drop_dac_caps` |
+| `shared_region_check_np` answers the simulator cache's base (`h_shared_region_check`, x86Sim 40304c82) | Same: the lowest mapping of the cache file, checked for `dyld_v1` | darling-xnu `shared_region_check_np.c` |
+| `MADV_FREE` / `MADV_FREE_REUSABLE` drop the pages | Same: Linux `MADV_FREE`, then `MADV_DONTNEED` on the whole pages inside | darling-xnu `madvise.c` |
+| The `open_dprotected_np` family and `guarded_open_np`: EFAULT for a path it can't read (`h_path_efault`); `openat_dprotected_np` exists (`h_openat_dprotected`) | Same | darling-xnu `openat.c`, `stub.c`, `guarded_open_np.c`, `open_dprotected_np.c` |
+| `thread_get_state` of a running thread; the unified `ARM_THREAD_STATE` flavour | Same: the thread is held, waited for and read, then released; the unified flavour has its header | darlingserver `thread.c`, `misc.c` |
+| A crash record, with dyld's and `abort_with_payload`'s reason | Same file and lines | darling-xnu `sigexc.c` (`sigexc_crashlog`, `sigexc_crashlog_abort`), `abort_with_payload.c` |
+| A converted signal's `si_signo` (Darwin's number) | Same | darling-xnu `sigaction.c` |
+| Apps' `DYLD_*` (`X86SIM_A64_GENV_`), `DYLD_SHARED_CACHE_DIR` | Same | mldr `apply_guest_env`; core `mksimdevice.rs` |
+| `x86sim debug` (the gdb stub lldb attaches to) and `x86sim profile` (the sampler) | Not yet: both commands say so at once (core `aot::translator_only`) | Known gaps |
+
+The probes in `tests/arm64` check these (`x86sim --phone NAME spawn tests/arm64/<probe>.sim`). Natively every one
+passes, except for results that are the hardware's or another platform's: `hello` exits 7 on purpose; `icstress` gets
+SIGILL for `ic iallu`, which EL0 may not run (a device does the same); its `-tvos`, `-watchos` and `-xros` builds need
+that platform's phone; `memshare`'s 4 KB `MAP_FIXED` fails on 16 KB pages, as on a Mac; `stackovf` dies of SIGBUS at
+the guard page; `threadstack`'s sizes are 12 KB above what it asks, Apple's `PTHREAD_T_OFFSET` (libpthread keeps the
+`pthread_t` there), as on a device; `crashsig`'s `align` case returns because this CPU doesn't fault unaligned
+accesses. `shimrebind` takes libsimshim's guest path (`/Volumes/SystemRoot/<repo>/host/simshim/arm64/compat/libsimshim.dylib`).
+
 ## Known gaps
 
-None known.
+- `x86sim debug` and `x86sim profile`: x86Sim builds them into libarm64jit (its gdb stub and sampler), which an arm64
+  host doesn't run. Both fail at once with that reason. Native versions need a ptrace-based gdb-remote stub and a
+  sampler writing the same raw format.
+- A Darwin `svc #0x80` with a bad pointer, to a call Darling converts in user space (`stat`'s structure, signal
+  sets, ...): XNU answers EFAULT, the program gets SIGSEGV (libarm64jit checks the pointers first, `xnu_bad_pointer`).
+  Calls through libsystem_kernel's functions are not affected: there a bad pointer faults on a device too.
 
 ## Names
 
@@ -151,11 +188,20 @@ To take an update:
 1. `git fetch upstream && git checkout main && git merge --ff-only upstream/main`, then `git checkout arm64sim &&
    git merge main`.
 2. Submodules: in each changed one, merge x86Sim's `x86sim` branch into `arm64sim`, then commit the new pointers.
-3. Guest binaries: if x86Sim changed a shim's source, rebuild it with `build/mac-build-arm64-shims.sh <name>` (never
+3. **arm64jit parity (every sync):** go through x86Sim's new commits to libarm64jit since the last review
+   (`git log --format='%h %s' <reviewed>..upstream/main -- linux/arm64jit`, `<reviewed>` from "arm64jit parity"
+   below) and read each diff. libarm64jit does more than translate: a fix to what the guest sees (a syscall or Mach
+   trap answer, dyld or the shared region, signals, TSD, a function it replaces) or a feature (crash records,
+   debugger, profiler) needs the same on the native path, in the layer that owns it (darling-xnu, mldr,
+   darlingserver, core). Port it, or record why native doesn't need it; then move `<reviewed>` and add the commits to
+   the table there.
+4. The hub's page: `build/web.sh`, commit `tools/launcher/core/src/share/dist` (the fork's name and machine; CI's
+   `web` job checks it on arm64).
+5. Guest binaries: if x86Sim changed a shim's source, rebuild it with `build/mac-build-arm64-shims.sh <name>` (never
    take either side's binary by hand), for each platform it has binaries for (`X86SIM_PLATFORM=tvos|watchos|xros`; their
    SDKs come from `build/sdk/sim-sdk.py --runtime runtimes/<dir>`); `host/simhost/simhost` with
    `build/mac-build-simhost.sh`.
-4. Check on the arm64 host: boot a phone, open an app, `mtlvk selftest`.
+6. Check on the arm64 host: boot a phone, open an app, `mtlvk selftest`.
 
 Keep each fork change small, gated on the architecture, and in the layer that owns the job. Most of the changes above
 work on both architectures and can be offered to x86Sim, Darling or darlingserver; each one taken upstream is one

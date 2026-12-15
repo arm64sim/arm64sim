@@ -227,6 +227,7 @@ pub struct Attach {
 
 /// Finds (or launches) the process, gets its stub up and makes lldb's setup commands
 pub fn prepare(dev: &Dev, r: &Request, ll: &Lldb) -> Result<Attach> {
+    crate::aot::translator_only("debugging")?;
     let u = udid(dev)?;
     let dir = debug_dir(dev);
     let (mut gpid, mut exe) = resolve(dev, &u, r.target, r.launch, r.wait)?;

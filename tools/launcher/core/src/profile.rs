@@ -90,6 +90,7 @@ pub fn linux_pid(gpid: i32, udid: &str) -> Option<i32> {
 
 /// APP (bundle id) or PID of a phone's process.
 pub fn resolve(inst: &Instance, app: &str) -> Result<Target> {
+    crate::aot::translator_only("profiling")?;
     let udid = udid_of(&inst.dir).ok_or_else(|| anyhow!("{} has no sim.env (never booted?)", inst.name))?;
     let gpid: i32 = if let Ok(p) = app.parse() {
         p
