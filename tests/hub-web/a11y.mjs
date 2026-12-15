@@ -174,9 +174,12 @@ const PAGE_LIB = `window.__a11y = (() => {
     return [...new Set(bad)];
   }
   const CONTROLS = 'button, a[href], input:not([type=hidden]), select, textarea, summary, [role=button], [role=switch], [role=checkbox], [role=tab], [role=slider], [tabindex]:not([tabindex="-1"])';
-  // 2.5.8: 24 × 24, or a 24 px circle around it touching no other target; inline links in text are exempt
+  // 2.5.8: 24 × 24, or a 24 px circle around it touching no other target; inline links in text are exempt. With a
+  // modal dialog open only its own controls count: the page behind it is inert (no pointer reaches it), and which of
+  // its controls lie under the dialog depends on the host (Develop's rows)
   function targets() {
-    const els = [...document.querySelectorAll(CONTROLS)].filter((e) => visible(e) && !disabled(e) && !e.closest('.sr-only'));
+    const modal = document.querySelector('dialog:modal');
+    const els = [...document.querySelectorAll(CONTROLS)].filter((e) => visible(e) && !disabled(e) && !e.closest('.sr-only') && (!modal || modal.contains(e)));
     const rects = els.map((e) => e.getBoundingClientRect());
     const bad = [];
     els.forEach((e, i) => {
@@ -255,7 +258,7 @@ async function checkState(name, o = {}) {
   ok(dups.length === 0, `${name}: no two controls share role and name (2.4.6)`, dups);
   if (!o.dialog) {
     const title = await ev("document.title");
-    if (o.title) ok(title.includes(o.title) && /x86Sim/.test(title), `${name}: the page title names the page (2.4.2): "${title}"`);
+    if (o.title) ok(title.includes(o.title) && /x86Sim|Arm64Sim/.test(title), `${name}: the page title names the page (2.4.2): "${title}"`);
     const h1 = live.filter((n) => n.role === "heading" && n.level === 1);
     ok(h1.length === 1, `${name}: one h1 (${h1.map((h) => h.name).join(", ") || "none"})`);
     const levels = live.filter((n) => n.role === "heading").map((n) => n.level);
@@ -467,8 +470,10 @@ if (!only || only.some((p) => p.startsWith("device"))) {
   await ev("[...document.querySelectorAll('button[aria-haspopup=menu]')].find(b => b.getAttribute('aria-label') === 'More tools' && b.getClientRects().length).click()");
   ok(await waitFor("(() => { const m = [...document.querySelectorAll('.menu')].find(m => m.matches(':popover-open')); return m && ['Siri', 'Action button', 'Shake', 'Screenshot with marks'].every(t => m.textContent.includes(t)); })()"), "device: More tools: Siri, Action button, Shake, Screenshot with marks");
   await key("Escape");
-  // the device runs: the screen takes keys, but Tab leaves it; Send Tab sends it until the screen loses the focus
-  await ev("window.__sent = []; (() => { const e = window.__x86simEngine; const o = e.send.bind(e); e.send = (m) => { window.__sent.push(m); o(m); }; e.onText({ t: 'state', running: true }); })()");
+  // the device runs: the screen takes keys, but Tab leaves it; Send Tab sends it until the screen loses the focus.
+  // The fake device's socket says it is off (on each reconnect): its state messages are held back until the test
+  // turns the device off itself, or one arriving mid-check turned the screen off and the keys went nowhere
+  await ev("window.__sent = []; (() => { const e = window.__x86simEngine; const o = e.send.bind(e); e.send = (m) => { window.__sent.push(m); o(m); }; e.__onText = e.onText; e.onText = (m) => { if (m.t !== 'state') e.__onText(m); }; e.__onText({ t: 'state', running: true }); })()");
   ok(await waitFor("document.querySelector('canvas.screen').getAttribute('role') === 'application' && document.querySelector('canvas.screen').tabIndex === 0"), "device: a running screen is an application, a Tab stop");
   const t1 = await tree();
   const scr1 = t1.find((n) => n.name === "f-iphone screen");
@@ -510,7 +515,7 @@ if (!only || only.some((p) => p.startsWith("device"))) {
   await sleep(50);
   ok((await ev("window.__sent.filter(m => m.t === 'button').map(m => m.n + ':' + m.d).join(' ')")) === "volup:true volup:false", "device: an accessibility press (click, no pointer) is a short press (4.1.2)");
   // the device stops: its screen takes no keys again
-  await ev("window.__x86simEngine.onText({ t: 'state', running: false }); window.__sent = []");
+  await ev("(() => { const e = window.__x86simEngine; e.onText = e.__onText; e.onText({ t: 'state', running: false }); })(); window.__sent = []");
   ok(await waitFor("document.querySelector('canvas.screen').getAttribute('role') === 'img'"), "device: stopped, the screen is an image again");
   await ev("document.querySelector('canvas.screen').focus()");
   await sleep(100);
