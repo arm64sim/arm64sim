@@ -99,7 +99,8 @@ jobs:
   hub-tests:
     # Arm64Sim: the hub in a headless browser (tests/hub-web, docs/TESTING.md): behaviour (run.mjs), accessibility
     # (a11y.mjs) and device frames (frames.mjs), against the release x86sim with fake devices, on both machines.
-    # x86-64's image has Google Chrome; Chrome has no Linux arm64 build, so arm64 takes Playwright's Chromium
+    # x86-64's image has Google Chrome; Chrome has no Linux arm64 build, so arm64 takes Playwright's Chromium, kept as
+    # new as Chrome (Playwright 1.52's Chromium 136 laid the device page's side panel out 328 px too wide)
     if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
     strategy:
       fail-fast: false
@@ -134,11 +135,11 @@ jobs:
           for b in /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium; do
             if [ -x "$b" ]; then echo "X86SIM_BROWSER=$b" >> "$GITHUB_ENV"; "$b" --version; exit 0; fi
           done
-          npx -y playwright@1.52.0 install --with-deps chromium
+          npx -y playwright@1.66.0 install --with-deps chromium
           # Ubuntu 24.04 lets a program make user namespaces (Chromium's sandbox) only with an AppArmor profile;
           # Google Chrome's package brings one, Playwright's Chromium none: it exits at start without this
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          b=$(find ~/.cache/ms-playwright -path '*/chrome-linux/chrome' -type f | head -1)
+          b=$(find ~/.cache/ms-playwright -path '*/chrome-linux*/chrome' -type f | head -1)
           [ -n "$b" ] && "$b" --version && echo "X86SIM_BROWSER=$b" >> "$GITHUB_ENV"
       - name: Behaviour (run.mjs)
         run: node tests/hub-web/run.mjs
