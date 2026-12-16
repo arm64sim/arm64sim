@@ -252,11 +252,13 @@ is on GitHub before the one that pins it.
   that on x86-64. A build on aarch64 never matches, whichever Tailwind it uses: cargo's crate hash of anything that
   uses a proc macro (wasm-bindgen, js-sys) includes the host triple, and wasm-bindgen's JS names carry it (x86Sim's own
   `main` built here differs from its `dist` the same way). So after the branch's last change to the page's source, run
-  `upstream-dist.yml` (`gh workflow run upstream-dist.yml -f branch=<branch>`): on `ubuntu-24.04` it builds `dist` with
-  the branch's `build/web.sh` (it stops if that differs from x86Sim's `main`, unless `own_websh`), checks it, and
-  commits and pushes it to the branch. Pull before committing more; run it again after any later source change or
-  rebase. Merging the branch into `arm64sim` then conflicts in `dist`: rebuild it there with the fork's `build/web.sh`
-  (arm64; CI's `web` job checks that one).
+  `upstream-dist.yml` (`gh workflow run upstream-dist.yml -f branch=<branch>`). On `ubuntu-24.04` it builds what
+  x86Sim's checks build, the branch merged with x86Sim's current `main`, with x86Sim's `build/web.sh` (`own_websh` for
+  a pull request that changes it), checks it, and pushes to the branch: the `dist` alone when `main` changed nothing the
+  page is built from, else the merge of `main` with it (a conflict outside `dist` stops it). Pull before committing
+  more; run it again after any later change to the page or when x86Sim's `main` changes it. Merging the branch into
+  `arm64sim` then conflicts in `dist`: rebuild it there with the fork's `build/web.sh` (arm64; CI's `web` job checks
+  that one).
 
 ## Keeping up with x86Sim
 

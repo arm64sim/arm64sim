@@ -1,8 +1,9 @@
-# The hub page's build (tools/launcher/core/src/share/dist) for a pull request to x86Sim, made as x86Sim's CI makes it:
-# the branch's own build/web.sh (x86Sim's, unmodified) on x86-64. An aarch64 build never matches x86Sim's `web` check
-# (cargo's crate hash of anything that uses a proc macro includes the host triple, and wasm-bindgen's JS carries it), so
-# a branch for x86Sim gets its dist from here: it is committed to the branch and pushed (docs/ARM64.md "Pull requests
-# to x86Sim").
+# The hub page's build (tools/launcher/core/src/share/dist) for a pull request to x86Sim, made as x86Sim's CI checks it:
+# x86Sim's build/web.sh on x86-64, on the branch merged with x86Sim's main (a pull request's checks run on that merge).
+# An aarch64 build never matches x86Sim's `web` check (cargo's crate hash of anything that uses a proc macro includes the
+# host triple, and wasm-bindgen's JS carries it), so a branch for x86Sim gets its dist from here (docs/ARM64.md "Pull
+# requests to x86Sim"). When x86Sim's main changed nothing the page is built from, the dist alone is committed to the
+# branch; otherwise the merge of x86Sim's main is committed with it. A conflict outside dist stops it.
 #   gh workflow run upstream-dist.yml -f branch=<branch>
 name: upstream-dist
 on:
@@ -13,7 +14,7 @@ on:
         required: true
         type: string
       own_websh:
-        description: build with the branch's build/web.sh even where it differs from x86Sim's main (a PR that changes it)
+        description: the branch changes build/web.sh (else it must be x86Sim's)
         type: boolean
         default: false
 permissions:
@@ -23,15 +24,54 @@ concurrency:
 jobs:
   dist:
     runs-on: ubuntu-24.04
+    env:
+      BRANCH: ${{ inputs.branch }}
+      DIST: tools/launcher/core/src/share/dist
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          filter: blob:none
+      - name: The branch merged with x86Sim's main, as x86Sim's checks build it
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags --filter=blob:none https://github.com/x86sim/x86sim.git main
+          main=$(git rev-parse FETCH_HEAD)
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$main" HEAD; then
+            echo "the branch has x86Sim's main ($main)"
+            echo "merge=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          conflict=no
+          if ! git merge --no-commit --no-ff "$main"; then
+            others=$(git diff --name-only --diff-filter=U | grep -v "^$DIST/" || true)
+            if [ -n "$others" ]; then
+              echo "::error::merging x86Sim's main into $BRANCH conflicts outside dist (merge it by hand first): $others"
+              exit 1
+            fi
+            # rebuilt below
+            git checkout HEAD -- "$DIST"
+            conflict=yes
+          fi
+          if [ "$conflict" = no ] && git diff --quiet HEAD -- tools/launcher/web build/web.sh; then
+            # x86Sim's main changed nothing the page is built from: the branch's dist is the merge's
+            git merge --abort
+            echo "merge=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "x86Sim's main changed the page's inputs: its merge is committed with the dist"
+            echo "merge=yes" >> "$GITHUB_OUTPUT"
+          fi
       - name: build/web.sh is x86Sim's
         if: ${{ !inputs.own_websh }}
         run: |
-          git fetch --depth=1 https://github.com/x86sim/x86sim.git main
-          git diff --exit-code FETCH_HEAD -- build/web.sh
+          if ! git diff --exit-code "${{ steps.merge.outputs.main }}" -- build/web.sh; then
+            echo "::error::$BRANCH's build/web.sh is not x86Sim's main's (merge x86Sim's main, or own_websh for a PR that changes it)"
+            exit 1
+          fi
       - name: Rust toolchain of the page (tools/launcher/web/rust-toolchain.toml)
         run: cd tools/launcher/web && rustup show active-toolchain
       - uses: actions/cache@v4
@@ -43,16 +83,19 @@ jobs:
           key: upstream-dist-${{ runner.os }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
       - run: build/web.sh
       - run: build/web.sh --check
-      - name: Commit and push the dist
+      - name: Commit and push
         env:
-          BRANCH: ${{ inputs.branch }}
+          MERGE: ${{ steps.merge.outputs.merge }}
+          MAIN: ${{ steps.merge.outputs.main }}
         run: |
-          if git diff --quiet -- tools/launcher/core/src/share/dist; then
+          git add "$DIST"
+          note="Made by the fork's upstream-dist workflow (run $GITHUB_RUN_ID), as x86Sim's CI builds it."
+          if [ "$MERGE" = yes ]; then
+            git commit -m "Merge x86Sim main (${MAIN:0:8}) into $BRANCH; dist built on x86-64 by build/web.sh" -m "$note"
+          elif git diff --cached --quiet; then
             echo "dist is already what build/web.sh builds on x86-64"
             exit 0
+          else
+            git commit -m "hub: dist built on x86-64 by build/web.sh" -m "$note"
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add tools/launcher/core/src/share/dist
-          git commit -m "hub: dist built on x86-64 by build/web.sh" -m "Made by the fork's upstream-dist workflow (run $GITHUB_RUN_ID), as x86Sim's CI builds it."
           git push origin "HEAD:refs/heads/$BRANCH"
