@@ -2,10 +2,10 @@
 // The hub's page in a real browser (headless Chrome over the DevTools protocol; Node's own WebSocket, no packages),
 // against a private x86sim serve with its own X86SIM_ROOT (one stopped fake device with log files, a pool made on the
 // way): every page renders, the hub has no keys of its own, settings persist, the add-device dialog opens, Pools sits
-// at the top of Devices, every tooltip stays inside the window and off the device screen at several window sizes, the
-// log panel keeps one line per entry (full on hover), selects, picks, copies and follows, and the server's access rules
-// hold (owner-only hub API, the Apple Account and Darling install for this machine's browser only, the CSP, gzip). It
-// never touches a real device.
+// at the top of Devices, every tooltip stays inside the window and off the device screen at several window sizes (and
+// still shows in a device's own window, where there is little room beside the screen), the log panel keeps one line per
+// entry (full on hover), selects, picks, copies and follows, and the server's access rules hold (owner-only hub API,
+// the Apple Account and Darling install for this machine's browser only, the CSP, gzip). It never touches a real device.
 //
 //   node tests/hub-web/run.mjs [--shots DIR]
 // X86SIM_BIN: the x86sim program (default: tools/launcher/target/release, then $CARGO_TARGET_DIR/release);
@@ -213,9 +213,9 @@ ok(await waitFor("!!document.querySelector('[data-pool-group=\"Offline\"] [data-
 // ---- tooltips: inside the window, never over a device screen, wrapping when long
 // a screen's visible box: its rectangle cut by the window and every ancestor that clips (what the eye sees)
 const VIS = `window.__visScreens = () => [...document.querySelectorAll('canvas.screen, canvas.pairscreen, canvas.duo3d')].map(c => { const r = c.getBoundingClientRect(); let x0 = Math.max(r.x, 0), y0 = Math.max(r.y, 0), x1 = Math.min(r.right, innerWidth), y1 = Math.min(r.bottom, innerHeight); for (let a = c.parentElement; a; a = a.parentElement) { const cs = getComputedStyle(a); if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') { const b = a.getBoundingClientRect(); x0 = Math.max(x0, b.x); y0 = Math.max(y0, b.y); x1 = Math.min(x1, b.right); y1 = Math.min(y1, b.bottom); } } return { x: x0, y: y0, right: x1, bottom: y1, width: x1 - x0, height: y1 - y0 }; }).filter(c => c.width > 0 && c.height > 0)`;
-async function hoverAll(where) {
+async function hoverAll(where, o = {}) {
   await ev(VIS);
-  const triggers = await ev(`[...document.querySelectorAll('[data-tip]')].map((e, i) => { e.setAttribute('data-tip-i', i); const r = e.getBoundingClientRect(); return { i, x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height }; }).filter(t => t.w > 0 && t.h > 0 && t.x >= 0 && t.y >= 0 && t.x < innerWidth && t.y < innerHeight)`);
+  const triggers = await ev(`[...document.querySelectorAll('${o.sel || "[data-tip]"}')].map((e, i) => { e.setAttribute('data-tip-i', i); const r = e.getBoundingClientRect(); return { i, x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height }; }).filter(t => t.w > 0 && t.h > 0 && t.x >= 0 && t.y >= 0 && t.x < innerWidth && t.y < innerHeight)`);
   let bad = [], seen = 0;
   for (const t of triggers) {
     await mouse("mouseMoved", 1, 1);
@@ -223,7 +223,7 @@ async function hoverAll(where) {
     await mouse("mouseMoved", t.x, t.y);
     let r = null;
     for (let k = 0; k < 15 && !r; k++) { await sleep(60); r = await ev("(() => { const e = document.getElementById('x86sim-tip'); if (!e || e.hidden || getComputedStyle(e).visibility !== 'visible') return null; const b = e.getBoundingClientRect(); const scr = window.__visScreens(); return { x: b.x, y: b.y, w: b.width, h: b.height, vw: innerWidth, vh: innerHeight, hit: scr.some(c => b.x < c.right && c.x < b.right && b.y < c.bottom && c.y < b.bottom), text: e.textContent }; })()"); }
-    if (!r) continue;
+    if (!r) { if (o.all) bad.push(`none for ${await ev(`document.querySelector('[data-tip-i="${t.i}"]').dataset.tip.slice(0, 40)`)}`); continue; }
     // where it settles (a screen that is still fitting itself to the window moves it)
     await sleep(300);
     r = (await ev("(() => { const e = document.getElementById('x86sim-tip'); if (!e || e.hidden) return null; const b = e.getBoundingClientRect(); const scr = window.__visScreens(); return { x: b.x, y: b.y, w: b.width, h: b.height, vw: innerWidth, vh: innerHeight, hit: scr.some(c => b.x < c.right && c.x < b.right && b.y < c.bottom && c.y < b.bottom), text: e.textContent }; })()")) || r;
@@ -231,7 +231,7 @@ async function hoverAll(where) {
     const inside = r.x >= 0 && r.y >= 0 && r.x + r.w <= r.vw + 0.5 && r.y + r.h <= r.vh + 0.5;
     if (!inside || r.hit) bad.push(`${r.text.slice(0, 40)} @${Math.round(r.x)},${Math.round(r.y)} ${Math.round(r.w)}x${Math.round(r.h)}${r.hit ? " over the screen" : ""}`);
   }
-  ok(seen > 0 && bad.length === 0, `tooltips ${where}: ${seen} shown, all inside the window and off the screen` + (bad.length ? ": " + bad.slice(0, 3).join(" | ") : ""));
+  ok(seen > 0 && bad.length === 0 && (!o.all || seen === triggers.length), `tooltips ${where}: ${seen} shown${o.all ? ` of ${triggers.length}` : ""}, all inside the window and off the screen` + (bad.length ? ": " + bad.slice(0, 3).join(" | ") : ""));
 }
 // a stand-in device screen with tool buttons beside it, as on the device page (its tooltips must open away from it)
 const STAGE = `(() => { document.getElementById('tt-stage')?.remove(); const d = document.createElement('div'); d.id = 'tt-stage'; d.className = 'fixed z-50'; d.style.left = '0'; d.style.top = '60px';
@@ -249,6 +249,24 @@ for (const [w, hh] of [[1280, 860], [800, 700], [390, 760]]) {
   await ev(STAGE);
   await hoverAll(`beside a screen ${w}×${hh}`);
   await ev("document.getElementById('tt-stage')?.remove()");
+}
+// a device's own window fitted to its screen and tools (float.rs fit_window; here resizeBy sizes the viewport): no
+// room beside the tool column, so every tooltip wraps above or below its button, off the screen
+{
+  const fit = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "window.resizeBy = (dx, dy) => { window.__fit = [dx, dy]; };" });
+  let [w, hh] = [700, 900];
+  await vp(w, hh);
+  await cdp("Page.navigate", { url: base + "/?nodesync#/float/device-a64-logtest" });
+  for (let k = 0; k < 4; k++) {
+    await sleep(1200);
+    const f = await ev("(() => { const f = window.__fit; window.__fit = null; return f; })()");
+    if (!f) break;
+    [w, hh] = [w + f[0], hh + f[1]];
+    await vp(w, hh);
+  }
+  await sleep(500);
+  await hoverAll(`in a device's own window ${w}×${hh}`, { sel: "[role=toolbar] [data-tip]", all: true });
+  await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: fit.result.identifier });
 }
 await vp(1280, 860);
 

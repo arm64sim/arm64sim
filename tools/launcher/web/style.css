@@ -202,6 +202,10 @@ canvas.pairscreen {
   box-shadow: var(--shadow-md);
 }
 .tip[hidden] { display: none; }
+/* wrapped to the room beside its element (TipBox): at spaces only first (a word too wide for it sticks out, so it
+   doesn't fit), then also inside that word, hyphenated where the browser knows how */
+.tip.words { overflow-wrap: normal; }
+.tip.split { hyphens: auto; }
 .dark .tip { background: var(--color-zinc-50); color: var(--color-zinc-900); }
 
 /* `.btn.outline` and `.badge.outline` share their name with Tailwind's `outline` utility (outline-style: solid),
