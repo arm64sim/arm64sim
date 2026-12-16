@@ -254,9 +254,12 @@ is on GitHub before the one that pins it.
   `main` built here differs from its `dist` the same way). So after the branch's last change to the page's source, run
   `upstream-dist.yml` (`gh workflow run upstream-dist.yml -f branch=<branch>`). On `ubuntu-24.04` it builds what
   x86Sim's checks build, the branch merged with x86Sim's current `main`, with x86Sim's `build/web.sh` (`own_websh` for
-  a pull request that changes it), checks it, and pushes to the branch: the `dist` alone when `main` changed nothing the
-  page is built from, else the merge of `main` with it (a conflict outside `dist` stops it). Pull before committing
-  more; run it again after any later change to the page or when x86Sim's `main` changes it. Merging the branch into
+  a pull request that changes it), checks it, and commits on the branch the `dist` alone when `main` changed nothing the
+  page is built from, else the merge of `main` with it (a conflict outside `dist` stops it). It pushes that to
+  `upstream-dist/<branch>`, not to the branch: x86Sim holds the checks of a push by the workflow's bot for a
+  maintainer's approval, so you push it on yourself (`git fetch origin upstream-dist/<branch> && git push origin
+  FETCH_HEAD:refs/heads/<branch>`, then delete `upstream-dist/<branch>`). Run it again after any later change to the
+  page or when x86Sim's `main` changes it. Merging the branch into
   `arm64sim` then conflicts in `dist`: rebuild it there with the fork's `build/web.sh` (arm64; CI's `web` job checks
   that one).
 

@@ -2,9 +2,12 @@
 # x86Sim's build/web.sh on x86-64, on the branch merged with x86Sim's main (a pull request's checks run on that merge).
 # An aarch64 build never matches x86Sim's `web` check (cargo's crate hash of anything that uses a proc macro includes the
 # host triple, and wasm-bindgen's JS carries it), so a branch for x86Sim gets its dist from here (docs/ARM64.md "Pull
-# requests to x86Sim"). When x86Sim's main changed nothing the page is built from, the dist alone is committed to the
+# requests to x86Sim"). When x86Sim's main changed nothing the page is built from, the dist alone is committed on the
 # branch; otherwise the merge of x86Sim's main is committed with it. A conflict outside dist stops it.
-#   gh workflow run upstream-dist.yml -f branch=<branch>
+# The result goes to upstream-dist/<branch>, not to the branch: x86Sim holds the checks of a push made by this workflow's
+# bot for a maintainer's approval, so the branch's owner pushes it on (a fast-forward):
+#   gh workflow run upstream-dist.yml -f branch=<branch>     (then, when it is done)
+#   git fetch origin upstream-dist/<branch> && git push origin FETCH_HEAD:refs/heads/<branch> && git push origin --delete upstream-dist/<branch>
 name: upstream-dist
 on:
   workflow_dispatch:
@@ -83,7 +86,7 @@ jobs:
           key: upstream-dist-${{ runner.os }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
       - run: build/web.sh
       - run: build/web.sh --check
-      - name: Commit and push
+      - name: Commit and push to upstream-dist/<branch>
         env:
           MERGE: ${{ steps.merge.outputs.merge }}
           MAIN: ${{ steps.merge.outputs.main }}
@@ -98,4 +101,5 @@ jobs:
           else
             git commit -m "hub: dist built on x86-64 by build/web.sh" -m "$note"
           fi
-          git push origin "HEAD:refs/heads/$BRANCH"
+          git push --force origin "HEAD:refs/heads/upstream-dist/$BRANCH"
+          echo "::notice::pushed to upstream-dist/$BRANCH: git fetch origin upstream-dist/$BRANCH && git push origin FETCH_HEAD:refs/heads/$BRANCH && git push origin --delete upstream-dist/$BRANCH"
