@@ -106,13 +106,13 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 libarm64jit is more than a translator: it answers some of what the guest sees (system calls, Mach traps, dyld and
 the shared region, signals) and adds features (crash records, a debugger, a profiler). Each of those needs the same on
-the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = f5254510** (the whole of
-libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e218c and a264b09e); "Keeping up with
-x86Sim" step 3 moves it.
+the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = c6c1ea99** (the whole of
+libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e218c and a264b09e; then 736eebb5 and
+1443b6b8); "Keeping up with x86Sim" step 3 moves it.
 
 | libarm64jit | Native | Where |
 |---|---|---|
-| Translation, AOT image, JIT cache, `translator.conf`, its knobs; the translator's speed and the profile line's translation CPU time (x86Sim ad9e218c) | Not needed: the code runs natively | core `aot::TRANSLATED` |
+| Translation, AOT image, JIT cache, `translator.conf`, its knobs; the translator's speed and the profile line's translation CPU time (x86Sim ad9e218c); how often a process saves its JIT cache (1443b6b8); `DYLD_SHARED_REGION=private` for an AOT-placed executable, whose slid `__PAGEZERO` libarm64jit leaves unmapped (736eebb5) | Not needed: the code runs natively | core `aot::TRANSLATED` |
 | dyld_sim's stat and open of a cached image's path answer ENOENT ("Perf 1", `X86SIM_A64_DYLD_HIDE_CACHED`), so dyld keeps the cache's copy of the frameworks `cachefw` extracts; not for a cache that records its images' inode and mtime (x86Sim a264b09e: iOS 26.0-26.3, built by dyld-1323's builder) | Not done: dyld_sim sees those files, as on a Mac where they exist. Whether it then counts them as overridden cached dylibs (libarm64jit: that turns off libswiftCore's precomputed conformance tables in every process) is not measured yet | (none); core `cachefw.rs` extracts the files |
 | TSD reads (`mrs TPIDRRO_EL0`) | Rewritten at their first fault | darling-xnu `sigexc.c`, mldr `tsd_rewrite.h` |
 | Guest `svc #0x80` (`h_xnu_syscall`, x86sim#264), with `h_sigmask` and the time traps | Same answers | mldr seccomp filter + trampoline page; darling-xnu `emulate_darwin_svc` (probe `rawsvc`) |

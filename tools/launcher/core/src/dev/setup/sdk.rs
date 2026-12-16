@@ -188,8 +188,9 @@ pub fn install_xtool(say: Say) -> Result<()> {
     let p = pins::get("xtool");
     let src = home().join(".cache/omarchy-apple-dev").join(format!("xtool-{}", p.commit));
     let dest = home().join(".local/lib/omarchy-apple-dev").join(format!("xtool-{}", p.commit));
-    // the runtime libraries are copied after xtool: checking libswiftCore.so too finishes a run that stopped there
-    if !dest.join("xtool").is_file() || !dest.join("libswiftCore.so").exists() {
+    let runtime = runtime_dir()?;
+    // (an xtool that doesn't run is rebuilt too: dev status calls it stale)
+    if !xtool_built_by(&dest, &runtime) || super::super::output(&dest.join("xtool"), &["--version"]).is_none() {
         // (before the build, which would stop minutes in)
         if let Some(why) = super::super::status::imobiledevice_too_old() {
             bail!("{why}");
@@ -199,7 +200,6 @@ pub fn install_xtool(say: Say) -> Result<()> {
         swift_build(&src, &["-c", "release", "--product", "xtool", "-Xswiftc", "-no-toolchain-stdlib-rpath"], say)?;
         let o = tc_command("swift").args(["build", "-c", "release", "--show-bin-path"]).args(NATIVE).current_dir(&src).output()?;
         let bin = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-        let runtime = toolchain_root()?.join("usr/lib/swift/linux");
         std::fs::create_dir_all(&dest)?;
         install(&bin.join("xtool"), &dest.join("xtool"), 0o755)?;
         let ldd = Command::new("ldd").arg(dest.join("xtool")).env("LD_LIBRARY_PATH", &runtime).output()?;
@@ -211,6 +211,26 @@ pub fn install_xtool(say: Say) -> Result<()> {
         }
     }
     link(&dest.join("xtool"), &home().join(".local/bin/xtool"))
+}
+
+/// Whether the xtool in DIR runs on the Swift runtime in RUNTIME (runtime_dir()): install_xtool copies its libraries
+/// beside xtool, last (so none finishes a run that stopped there; another toolchain's: `dev setup swift` switched)
+pub fn xtool_built_by(dir: &Path, runtime: &Path) -> bool {
+    let core = |d: &Path| std::fs::read(d.join("libswiftCore.so")).ok();
+    core(dir).is_some_and(|c| core(runtime) == Some(c))
+}
+
+/// The Swift runtime folder what tc_command builds links (the driver's RUNPATH: the runtimeResourcePath beside the
+/// swift-frontend it runs): x86Sim's swift-frontend view's when env() picks it (its usr/lib is the toolchain's), else
+/// the toolchain's own
+pub fn runtime_dir() -> Result<PathBuf> {
+    let key = "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC";
+    let fe = super::super::env().into_iter().find(|(k, _)| k == key).map(|(_, v)| v.into()).or_else(|| std::env::var_os(key).map(PathBuf::from));
+    let usr = match fe {
+        Some(f) => f.parent().and_then(Path::parent).context("swift-frontend's folder")?.to_path_buf(),
+        None => toolchain_root()?.join("usr"),
+    };
+    Ok(usr.join("lib/swift/linux"))
 }
 
 /// cp + chmod (as install -m)
@@ -391,6 +411,7 @@ pub fn binary_sdk_settings(bundle: &Path, say: Say) -> Result<()> {
 /// tools/dev/actool (Swift); ibtool, momc, mapc and xcstringstool are `x86sim tool` wrappers (tools.rs).
 pub fn sdk_tools(bundle: &Path) -> Result<()> {
     let actool = actool_bin();
+    let stamp = std::fs::read_to_string(actool_build().join("stamp")).ok();
     let platforms = bundle.join("Developer/Platforms");
     for p in tools::PLATFORMS {
         // iPhoneOS and MacOSX always (xtool's own platforms); the others when the SDK has them
@@ -400,7 +421,7 @@ pub fn sdk_tools(bundle: &Path) -> Result<()> {
         let bin = platforms.join(format!("{p}.platform/Developer/usr/bin"));
         std::fs::create_dir_all(&bin)?;
         if actool.is_file() {
-            install(&actool, &bin.join("actool"), 0o755)?;
+            install_actool(&actool, &bin.join("actool"), &bin.join("actool.stamp"), stamp.as_deref())?;
         }
         // the Python modules older installs put beside their Python ibtool
         for f in ["nibarchive.py", "keyorder.py", "xcstrings_symbols.py", "ibmac.py"] {
@@ -420,35 +441,65 @@ pub(crate) fn actool_bin() -> PathBuf {
     actool_build().join("release/actool")
 }
 
-/// A hash of tools/dev/actool's files: the built actool's stamp (actool_build()/stamp)
-fn actool_source() -> String {
+/// The built actool's stamp (actool_build()/stamp): a hash of tools/dev/actool's files and the Swift runtime it links
+/// (runtime_dir(), as named and as resolved: a `dev setup swift` switch remakes the view at the same path)
+fn actool_stamp() -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
+    let rt = runtime_dir()?;
+    h.update(rt.as_os_str().as_encoded_bytes());
+    h.update(std::fs::canonicalize(&rt)?.as_os_str().as_encoded_bytes());
     for (rel, f) in crate::diagnose::files_under(&assets().join("actool")) {
         h.update(rel.as_bytes());
         h.update(std::fs::read(&f).unwrap_or_default());
     }
-    format!("{:x}", h.finalize())
+    Ok(format!("{:x}", h.finalize()))
 }
 
-/// Builds actool (tools/dev/actool, a Swift package) unless the build is of these sources; returns it
+/// Carry the build's own stamp along with the binary. An interrupted copy must not leave the
+/// previous stamp on a different binary.
+fn install_actool(from: &Path, to: &Path, stamp: &Path, value: Option<&str>) -> Result<()> {
+    match std::fs::remove_file(stamp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    install(from, to, 0o755)?;
+    if let Some(s) = value {
+        std::fs::write(stamp, s)?;
+    }
+    Ok(())
+}
+
+fn actool_matches(bin: &Path, stamp: &Path, expected: &str) -> bool {
+    bin.is_file() && std::fs::read_to_string(stamp).is_ok_and(|s| s == expected)
+}
+
+/// Whether the built actool is of these sources and the Swift toolchain on PATH
+pub fn actool_current() -> bool {
+    actool_stamp().is_ok_and(|s| actool_matches(&actool_bin(), &actool_build().join("stamp"), &s))
+}
+
+/// Builds actool (tools/dev/actool, a Swift package) unless it is current; returns it
 pub fn build_actool(say: Say) -> Result<PathBuf> {
-    let (pkg, stamp, src) = (assets().join("actool"), actool_build().join("stamp"), actool_source());
-    if !actool_bin().is_file() || std::fs::read_to_string(&stamp).ok().as_deref() != Some(src.as_str()) {
+    let pkg = assets().join("actool");
+    if !actool_current() {
         swift_build(&pkg, &["-c", "release", "--product", "actool", "--package-path", &pkg.to_string_lossy(), "--scratch-path", &actool_build().to_string_lossy()], say)?;
-        std::fs::write(&stamp, &src)?;
+        std::fs::write(actool_build().join("stamp"), actool_stamp()?)?;
     }
     Ok(actool_bin())
 }
 
-/// An install made before actool moved to tools/dev built it from the same pinned sources into the SDK bundle: that
-/// one is kept as this build (repair re-registers the bundle, and rebuilding would fetch its packages again)
+/// Repair re-registers the bundle. Save a matching copy first, but never give an older build
+/// today's source stamp just because the same Swift runtime is on its RUNPATH.
 pub fn keep_installed_actool() -> Result<()> {
-    let have = tools::dirs(tools::Place::SdkPlatforms).into_iter().map(|d| d.join("actool")).find(|p| p.is_file());
-    if let (false, Some(a)) = (actool_bin().is_file(), have) {
-        std::fs::create_dir_all(actool_bin().parent().unwrap())?;
-        install(&a, &actool_bin(), 0o755)?;
-        std::fs::write(actool_build().join("stamp"), actool_source())?;
+    let bin = actool_bin();
+    if bin.is_file() {
+        return Ok(());
+    }
+    let expected = actool_stamp()?;
+    if let Some(dir) = tools::dirs(tools::Place::SdkPlatforms).into_iter().find(|d| actool_matches(&d.join("actool"), &d.join("actool.stamp"), &expected)) {
+        std::fs::create_dir_all(bin.parent().unwrap())?;
+        install_actool(&dir.join("actool"), &bin, &actool_build().join("stamp"), Some(&expected))?;
     }
     Ok(())
 }
@@ -696,6 +747,42 @@ mod tests {
         let e = format!("{:#}", root_of(&proxy.join("swift")).unwrap_err());
         assert!(e.contains("no toolchain is in use"), "{e}");
         std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// an xtool counts as built on the runtime whose libswiftCore.so is beside it; none there: an unfinished install
+    #[test]
+    fn xtool_built_by_its_toolchain() {
+        let t = tmp("xtool");
+        let (xt, a, b) = (t.join("xtool"), t.join("a/usr/lib/swift/linux"), t.join("b/usr/lib/swift/linux"));
+        for (d, c) in [(&a, "a"), (&b, "b")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("libswiftCore.so"), c).unwrap();
+        }
+        std::fs::create_dir_all(&xt).unwrap();
+        assert!(!xtool_built_by(&xt, &a));
+        std::fs::write(xt.join("libswiftCore.so"), "a").unwrap();
+        assert!(xtool_built_by(&xt, &a));
+        assert!(!xtool_built_by(&xt, &b));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn sdk_actool_keeps_its_build_stamp() {
+        let t = tmp("actool-copy");
+        let (src, bin, stamp) = (t.join("built"), t.join("actool"), t.join("actool.stamp"));
+        std::fs::write(&src, "same Swift runtime").unwrap();
+        install_actool(&src, &bin, &stamp, Some("old")).unwrap();
+        assert!(actool_matches(&bin, &stamp, "old"));
+        assert!(!actool_matches(&bin, &stamp, "new"));
+
+        install_actool(&src, &bin, &stamp, None).unwrap();
+        assert!(!actool_matches(&bin, &stamp, "old"));
+        install_actool(&src, &bin, &stamp, Some("new")).unwrap();
+        assert!(actool_matches(&bin, &stamp, "new"));
+        std::fs::remove_file(&src).unwrap();
+        assert!(install_actool(&src, &bin, &stamp, Some("other")).is_err());
+        assert!(!stamp.exists());
+        std::fs::remove_dir_all(t).unwrap();
     }
 
     const EXP: &str = "epoch=6,darwinTools=1.2.0-x86sim.1,oam=1.4.1";

@@ -100,7 +100,8 @@ x86sim log show --process SpringBoard --last 5m             # what logd stored; 
 x86sim log stream --app com.example.myapp                   # the app relaunched with its os_log formatted into a file
 x86sim logs com.example.myapp                 # its os_log and last crash report, symbolicated
 x86sim logs com.example.myapp --translator 200 --grep suspend:   # and its translator log's matching lines
-x86sim app-state com.example.myapp            # running? foreground / background / suspended, memory, last exit
+x86sim app-state com.example.myapp            # running? foreground / background / suspended, memory, CPU, last exit
+x86sim ps --sort cpu                          # the phone's processes; CPU % over ~0.3 s (100% = one core)
 x86sim net work capture com.example.myapp on --relaunch   # its network requests: net log, net show ID, net mock
 
 x86sim ui appearance dark                     # also: content_size, increase_contrast, reduce_motion, ...
@@ -115,6 +116,7 @@ x86sim pair_set PAIR --together off           # start / stop the pair's devices 
 
 x86sim tap 200 400                            # also: swipe, pinch, type, key, home, lock, crown
 x86sim --phone work snapshot                  # the screen as text (AGENT-TOOLS.md); --phone on any command
+x86sim biometric match --wait 5               # Face ID: wait for the app's prompt, then a matching face
 x86sim screenshot shot.png
 x86sim io recordVideo --secs 10 out.mp4       # NVENC if it works, else x264; X86SIM_RECORD_ENCODER=<encoder>
 x86sim record start out.mp4                   # in the background; record stop finishes the file
@@ -316,7 +318,9 @@ x86sim pool down --delete
 ```
 
 `X86SIM_POOL` names the pool when `--pool` is not given (default `pool`), for the `x86sim pool` commands and the MCP
-pool tools.
+pool tools. Without `--os`, `pool up` gives the template the runtime `x86sim device create` picks: the model's own
+build, else iOS 27.2 when it is installed, else the newest that takes the model (MCP `sim_add_device` without `ios`
+does the same).
 
 - **Leases** end at their TTL (`--ttl`, default 30 min; `pool renew`) or when the holder process exits (`--pid`,
   `--hold-parent`; the MCP server holds with its own process, so a session that ends frees its devices). Any pool
@@ -327,9 +331,11 @@ pool tools.
   (MCP `phone_park`, `x86sim limits park NAME`, the hub). A parked device stays its holder's until a take waits:
   then it is reset and handed over. A free member can be stopped for another device's boot when the host is at its
   device limit; the next take that waits boots it again.
-- **Reset on release** (`--reset` at take or release): `apps` (default: uninstall the apps installed during the
-  lease, with their data, then Home), `restart` (a fresh boot), `erase` (re-cloned from the template), `none`. Each
-  also puts the device back in portrait and in the template's appearance (light unless it was made dark). A reset
+- **Reset on release** (`--reset` at take or release): `apps` (default: uninstall every app the template does not
+  have, with their data, then Home, including apps left by an earlier lease), `restart` (a fresh boot),
+  `erase` (re-cloned from the template), `none`. If the template is gone, `apps` keeps the apps present at take.
+  If the template exists but its app list cannot be read in full, the reset fails before removing apps.
+  Each reset also puts the device back in portrait and in the template's appearance (light unless it was made dark). A reset
   that fails says why in the member's note (`pool status`); one that left no device (a re-clone that failed) marks
   the member `broken`: it is never handed out, `pool prune` drops it and `pool up N` makes it again.
 - **Taking**: a take hands out a free member at its home screen whose input and SpringBoard answer. With `--wait`
@@ -356,8 +362,10 @@ pool tools.
   swaps the new folder in, and has the member's Darling prefix set up anew at its next boot.
 - **Growing and repairing**: `pool up N` makes the members that are missing (a half-made folder too: what still runs
   of it is stopped first) and boots those that are off; one whose boot fails is left off with why in its note, the
-  next one is booted, and `pool up` exits 1 at the end. `--no-boot` makes them and boots none (a take that waits boots
-  one). `pool prune [--dry-run] [--force]` drops the members that are no device any more, with what is left of them.
+  next one is booted, and `pool up` exits 1 at the end. `--no-boot` creates missing members without starting them.
+  A fresh `<pool>-template` still boots to the home screen once and stops before cloning, even for `pool up 0`.
+  A later `pool take --wait S` can boot a member. `pool prune [--dry-run] [--force]` drops the members that are
+  no device any more, with what is left of them.
 - **Memory**: `pool up` boots a device only while available memory stays above a reserve (3 GB, `--reserve-mb`)
   after the measured cost of one device; it stops short rather than risk the out-of-memory killer (`--force`).
 - **KSM**: pool devices opt in to kernel same-page merging (`PR_SET_MEMORY_MERGE`, no root). KSM itself is off

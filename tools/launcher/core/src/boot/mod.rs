@@ -610,7 +610,15 @@ impl Boot {
         }
         if self.cfg.or("A64_BOOTWATCH", "1") == "1" {
             let (dev, st, p) = (dev.clone(), st.clone(), prefix.clone());
-            watches.push(std::thread::spawn(move || crate::bootwatch::guard(&dev, &st, &p)));
+            // at home, the scope's disk cap goes back from X86SIM_IO_BOOT_MAX to X86SIM_IO_MAX (container::scope)
+            let settle = container::settle_props(&|k| self.cfg.var(k)).zip(crate::oom::unit(&st));
+            watches.push(std::thread::spawn(move || {
+                crate::bootwatch::guard(&dev, &st, &p, || {
+                    if let Some((props, unit)) = settle {
+                        container::settle_io(&unit, &props);
+                    }
+                })
+            }));
         }
         std::thread::sleep(Duration::from_secs(self.secs));
         copy_launchd_log(&lsim_log, &st.join("launchd.log"));
@@ -1040,7 +1048,8 @@ impl Boot {
         let me = crate::aot::bin();
         let argv = [me.as_os_str(), "ctl".as_ref(), "boot".as_ref(), "inner".as_ref()];
         let unit = format!("x86sim-{}", std::process::id());
-        let mut c = container::scope(&|k| self.cfg.var(k), &unit, &argv);
+        // the boot's disk cap is lifted until its home screen only when the boot watch (which sees home) runs
+        let mut c = container::scope(&|k| self.cfg.var(k), &unit, &argv, self.cfg.or("A64_BOOTWATCH", "1") == "1");
         crate::oom::record_scope(st, &unit);
         let log = std::fs::File::create(st.join("lsim.out"))?;
         c.env_clear().envs(&self.cfg.env).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -1110,6 +1119,20 @@ impl Boot {
                 let Ok(out) = std::fs::File::create(st.join(log)) else { return };
                 let mut c = Command::new("nice");
                 c.args(["-n", "19", "ionice", "-c", "3"]).arg(&aot).arg("aot").arg("--jc").arg(&jc).arg("--device").arg(&dev).args(args);
+                // the upkeep is this boot's: `x86sim stop` ends the boot (SIGTERM), and with it the command (nice and
+                // ionice exec it: the same process), which then stops its builders and keeps what they finished for
+                // the next boot's upkeep to resume. Before, an update ran on after the stop (#592)
+                let boot = std::process::id();
+                // SAFETY: async-signal-safe libc calls between fork and exec
+                unsafe {
+                    c.pre_exec(move || {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        if libc::getppid() as u32 != boot {
+                            libc::raise(libc::SIGTERM);
+                        }
+                        Ok(())
+                    });
+                }
                 let _ = c.env_clear().envs(&env).stdin(Stdio::null()).stdout(out.try_clone().expect("log")).stderr(out).status();
             };
             run(&["maintain"], "aot-maintain.log");
@@ -1212,7 +1235,7 @@ pub fn scope_cli(dev: Option<&Path>, cmd: &[String]) -> Result<i32> {
     anyhow::ensure!(!cmd.is_empty(), "x86sim ctl boot scope [--device DIR] CMD...");
     let cfg = Cfg::load(&dev.map(crate::limits::device_vars).unwrap_or_default())?;
     let argv: Vec<&std::ffi::OsStr> = cmd.iter().map(|s| s.as_ref()).collect();
-    Err(container::scope(&|k| cfg.var(k), &format!("x86sim-{}", std::process::id()), &argv).env_clear().envs(&cfg.env).exec().into())
+    Err(container::scope(&|k| cfg.var(k), &format!("x86sim-{}", std::process::id()), &argv, false).env_clear().envs(&cfg.env).exec().into())
 }
 
 fn sh_quote(s: &str) -> String {

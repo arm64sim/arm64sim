@@ -174,12 +174,11 @@ const PAGE_LIB = `window.__a11y = (() => {
     return [...new Set(bad)];
   }
   const CONTROLS = 'button, a[href], input:not([type=hidden]), select, textarea, summary, [role=button], [role=switch], [role=checkbox], [role=tab], [role=slider], [tabindex]:not([tabindex="-1"])';
-  // 2.5.8: 24 × 24, or a 24 px circle around it touching no other target; inline links in text are exempt. With a
-  // modal dialog open only its own controls count: the page behind it is inert (no pointer reaches it), and which of
-  // its controls lie under the dialog depends on the host (Develop's rows)
+  // 2.5.8: 24 × 24, or a 24 px circle around it touching no other target; inline links in text are exempt
   function targets() {
-    const modal = document.querySelector('dialog:modal');
-    const els = [...document.querySelectorAll(CONTROLS)].filter((e) => visible(e) && !disabled(e) && !e.closest('.sr-only') && (!modal || modal.contains(e)));
+    // showModal makes the rest of the page inert, even when a control behind the dialog has a visible rect.
+    const root = document.activeElement?.closest('dialog:modal') || document;
+    const els = [...root.querySelectorAll(CONTROLS)].filter((e) => visible(e) && !disabled(e) && !e.closest('.sr-only'));
     const rects = els.map((e) => e.getBoundingClientRect());
     const bad = [];
     els.forEach((e, i) => {
