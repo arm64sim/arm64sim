@@ -29,6 +29,28 @@ pub fn browser() -> Option<PathBuf> {
     CHROMIUMS.iter().find_map(|c| on_path(c))
 }
 
+/// The id the desktop knows the app window by, and the StartupWMClass of x86Sim's menu entry (desktop.rs).
+///
+/// On Wayland Chromium ignores --class for an `--app` window: it names the window `<browser>-<app>-<profile>` itself,
+/// where the app is the URL's host and path ("127.0.0.1_/", "/" made "_"; the port and the token's query are left out)
+/// and the profile is the app-window profile's "Default". The browser part is what the browser calls itself, not its
+/// file name (Fedora's chromium-browser says "chrome"). On X11 --class holds, so open() passes this id there too, and
+/// one StartupWMClass matches the window on both. Without a Chromium-family browser (xdg-open): "x86sim".
+pub fn window_id(browser: Option<&std::path::Path>) -> String {
+    let Some(b) = browser else { return "x86sim".into() };
+    let name = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf()).file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let prefix = if name.contains("brave") {
+        "brave"
+    } else if name.contains("edge") {
+        "msedge"
+    } else if name.contains("vivaldi") {
+        "vivaldi"
+    } else {
+        "chrome"
+    };
+    format!("{prefix}-127.0.0.1__-Default")
+}
+
 /// The page's address for a route: "" (devices), "versions", "aot", "settings", "setup", "develop", or a device
 fn url(st: &super::State, route: &str) -> String {
     // a server that wants a token even here (--require-token): the control link
@@ -47,10 +69,14 @@ pub fn open(route: &str) -> Result<String> {
     let profile = data_dir().join("app-window");
     let _ = std::fs::create_dir_all(&profile);
     if let Some(b) = browser() {
+        let id = window_id(Some(&b));
+        // an entry from before this id (or for another browser) would leave the window under the browser's icon
+        crate::desktop::refresh(&id);
         let mut c = std::process::Command::new(&b);
         c.arg(format!("--app={u}"))
             .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--class=x86sim", "--name=x86sim", "--no-first-run", "--no-default-browser-check", "--window-size=1360,880"]);
+            .arg(format!("--class={id}"))
+            .args(["--name=x86sim", "--no-first-run", "--no-default-browser-check", "--window-size=1360,880"]);
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             c.arg("--ozone-platform-hint=auto");
         }
