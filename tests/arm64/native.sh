@@ -38,6 +38,9 @@ fail=0
 for p in "$@"; do
 	case $p in
 	*-tvos | *-watchos | *-xros) echo "skip $p (its platform's phone)"; continue ;;
+	# libarm64jit's own guest heap (gheap.cpp) zeroes freed blocks; a native process runs Apple's libmalloc, which
+	# promises no such thing: on a Mac (iOS 27.2 24B8117, 16 KB pages) the probe fails 35 checks, here 0 to 3
+	gheapzero) echo "skip $p (libarm64jit's guest heap; native processes run Apple's libmalloc)"; continue ;;
 	esac
 	# shimrebind takes libsimshim's guest path (the repo is under /Volumes/SystemRoot in the phone)
 	extra=
