@@ -1,0 +1,58 @@
+# The hub page's build (tools/launcher/core/src/share/dist) for a pull request to x86Sim, made as x86Sim's CI makes it:
+# the branch's own build/web.sh (x86Sim's, unmodified) on x86-64. An aarch64 build never matches x86Sim's `web` check
+# (cargo's crate hash of anything that uses a proc macro includes the host triple, and wasm-bindgen's JS carries it), so
+# a branch for x86Sim gets its dist from here: it is committed to the branch and pushed (docs/ARM64.md "Pull requests
+# to x86Sim").
+#   gh workflow run upstream-dist.yml -f branch=<branch>
+name: upstream-dist
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: the branch of the pull request to x86Sim
+        required: true
+        type: string
+      own_websh:
+        description: build with the branch's build/web.sh even where it differs from x86Sim's main (a PR that changes it)
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: upstream-dist-${{ inputs.branch }}
+jobs:
+  dist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+      - name: build/web.sh is x86Sim's
+        if: ${{ !inputs.own_websh }}
+        run: |
+          git fetch --depth=1 https://github.com/x86sim/x86sim.git main
+          git diff --exit-code FETCH_HEAD -- build/web.sh
+      - name: Rust toolchain of the page (tools/launcher/web/rust-toolchain.toml)
+        run: cd tools/launcher/web && rustup show active-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/x86sim/web-tools
+            ~/.cargo/registry
+            tools/launcher/web/target
+          key: upstream-dist-${{ runner.os }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
+      - run: build/web.sh
+      - run: build/web.sh --check
+      - name: Commit and push the dist
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          if git diff --quiet -- tools/launcher/core/src/share/dist; then
+            echo "dist is already what build/web.sh builds on x86-64"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tools/launcher/core/src/share/dist
+          git commit -m "hub: dist built on x86-64 by build/web.sh" -m "Made by the fork's upstream-dist workflow (run $GITHUB_RUN_ID), as x86Sim's CI builds it."
+          git push origin "HEAD:refs/heads/$BRANCH"

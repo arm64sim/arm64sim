@@ -247,6 +247,16 @@ is on GitHub before the one that pins it.
   one.
 - `build/release/appimage.sh` packs for the machine it runs on, with pinned aarch64 builds of ipsw, 7-Zip and
   rcodesign.
+- **Pull requests to x86Sim** come from a topic branch on `upstream/main` (merged into `arm64sim` too). x86Sim takes a
+  change to the hub's page only with the `dist` its own, unmodified `build/web.sh` builds, and its CI's `web` job checks
+  that on x86-64. A build on aarch64 never matches, whichever Tailwind it uses: cargo's crate hash of anything that
+  uses a proc macro (wasm-bindgen, js-sys) includes the host triple, and wasm-bindgen's JS names carry it (x86Sim's own
+  `main` built here differs from its `dist` the same way). So after the branch's last change to the page's source, run
+  `upstream-dist.yml` (`gh workflow run upstream-dist.yml -f branch=<branch>`): on `ubuntu-24.04` it builds `dist` with
+  the branch's `build/web.sh` (it stops if that differs from x86Sim's `main`, unless `own_websh`), checks it, and
+  commits and pushes it to the branch. Pull before committing more; run it again after any later source change or
+  rebase. Merging the branch into `arm64sim` then conflicts in `dist`: rebuild it there with the fork's `build/web.sh`
+  (arm64; CI's `web` job checks that one).
 
 ## Keeping up with x86Sim
 
