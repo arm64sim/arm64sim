@@ -352,11 +352,16 @@ for (const [th, w, h] of [["light", 1280, 860], ["dark", 1280, 860], ["light", 3
     await go(`/?nodesync#/phone/device-a64-${dev}`, `document.body.innerText.includes('${dev}')`);
     await checkState(`${th}-${w}-phone-${dev}`, { title: dev, reflow: w < 500, narrow: w < 1024 });
   }
+  // a device in a window of its own (float.rs): its header the banner, its screen and tools the main, no sidebar
+  for (const dev of ["f-iphone", "f-pairphone"]) {
+    await go(`/?nodesync#/float/device-a64-${dev}`, `document.body.innerText.includes('${dev}')`);
+    await checkState(`${th}-${w}-float-${dev}`, { title: dev, reflow: w < 500, narrow: true });
+  }
 }
 // 320 px wide (400 % zoom of a 1280 px window): nothing scrolls sideways
 await theme("light");
 await vp(320, 640);
-for (const [p, path, title] of [...PAGES, ["phone", "/?nodesync#/phone/device-a64-f-iphone", "f-iphone"]]) {
+for (const [p, path, title] of [...PAGES, ["phone", "/?nodesync#/phone/device-a64-f-iphone", "f-iphone"], ["float", "/?nodesync#/float/device-a64-f-iphone", "f-iphone"]]) {
   await go(path);
   await checkState(`light-320-${p}`, { title, reflow: true, tab: false, narrow: true });
   if (p === "devices") {
@@ -371,6 +376,15 @@ for (const [p, path, title] of [...PAGES, ["phone", "/?nodesync#/phone/device-a6
 // the stand-in translator above can't use the images x86sim aot names: the page says so and offers no run.
 // arm64sim: an arm64 host has nothing to pre-translate (hub state aot.native): the page says only that
 await vp(1280, 860);
+// a device's page while its own window is open (float.rs): the placeholder, then the window closed (from here, by its
+// name) gives the page its screen back
+await go("/?nodesync#/phone/device-a64-f-iphone", "!!document.querySelector('canvas.screen')");
+// a click as a person's (a user gesture): the browser opens windows only from one
+await cdp("Runtime.evaluate", { expression: "document.querySelector('[role=toolbar] button[aria-label=\"Detach window\"]').click()", userGesture: true });
+ok(await waitFor("document.body.innerText.includes('In its own window') && !document.querySelector('canvas.screen')"), "floated: the device's page is a placeholder while its window is open");
+await checkState("light-1280-floated", { title: "f-iphone" });
+await ev("window.open('', 'x86sim-device-a64-f-iphone')?.close()");
+ok(await waitFor("!!document.querySelector('canvas.screen') && !document.body.innerText.includes('In its own window')"), "floated: its window closed, the page has its screen again");
 if (process.arch === "arm64") {
   await go("/#/aot", "document.body.innerText.includes('Not needed on this computer')");
   ok(await ev("document.querySelector('main h1')?.textContent.trim() === 'Pre-translate' && !document.querySelector('#aot-head')"), "aot: not needed on an arm64 host, and no run offered");
@@ -460,7 +474,7 @@ if (!only || only.some((p) => p.startsWith("device"))) {
   await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
   await sleep(150);
   const second = await ev("document.activeElement.getAttribute('aria-label')");
-  ok(first === "Home" && second === "Lock: the side button", `device: Down moves along the toolbar (${first} → ${second})`);
+  ok(first === "Detach window" && second === "Home", `device: Down moves along the toolbar (${first} → ${second})`);
   ok(t0.filter((n) => n.role === "button" && n.focusable && /^(Home|Volume up)$/.test(n.name)).length >= 2, "device: hardware buttons stay focusable while the device is off (aria-disabled)");
   ok(await ev("[...document.querySelectorAll('button[aria-label=Home]')].every(b => b.getAttribute('aria-disabled') === 'true')"), "…and say they don't work now");
   ok(!(await ev("[...document.querySelectorAll('[role=toolbar] button, [role=toolbar] a')].some(b => /share/i.test(b.getAttribute('aria-label') || ''))")), "device: no Share tool (the sidebar and the device's panel have Share)");

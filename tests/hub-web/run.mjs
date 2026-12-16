@@ -386,6 +386,90 @@ ok(await ev("[...document.querySelectorAll('dialog[open] button')].find(b => b.t
 await shot("develop-download-xcode");
 await key("Escape");
 ok(await waitFor("!document.querySelector('dialog[open]')"), "…Esc closes it");
+// ---- a device in a window of its own (float.rs): the device's toolbar detaches it; meanwhile the device's page is a
+// placeholder (no second stream); the window has the screen and its tools without the hub around it, fitted to them; a
+// reload of the page finds it open again; either side's Reattach, or closing the window, gives the page its screen back.
+// The window is followed by its target id: one that went elsewhere has not closed
+{
+  const devtools = `http://127.0.0.1:${readFileSync(join(T, "chrome/DevToolsActivePort"), "utf8").split("\n")[0]}`;
+  const targets = async () => (await (await fetch(devtools + "/json/list")).json()).filter((t) => t.type === "page");
+  const waitOpen = async (ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const t = (await targets()).find((t) => t.url.includes("#/float/device-a64-logtest")); if (t) return t; await sleep(100); } return null; };
+  const waitGone = async (id, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (!(await targets()).some((t) => t.id === id)) return true; await sleep(100); } return false; };
+  const attach = async (t) => {
+    const s = new WebSocket(t.webSocketDebuggerUrl);
+    await new Promise((r) => (s.onopen = r));
+    let n = 0;
+    const w = new Map();
+    s.onmessage = (m) => { const j = JSON.parse(m.data); if (j.id && w.has(j.id)) { w.get(j.id)(j); w.delete(j.id); } };
+    const fev = async (expr, userGesture = false) => (await new Promise((r) => { const k = ++n; w.set(k, r); s.send(JSON.stringify({ id: k, method: "Runtime.evaluate", params: { expression: expr, userGesture, awaitPromise: true, returnByValue: true } })); })).result?.result?.value;
+    const fwait = async (expr, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await fev(expr)) return true; await sleep(100); } return false; };
+    return { ev: fev, waitFor: fwait, close: () => s.close() };
+  };
+  // a click as a person's (a user gesture): the browser opens windows only from one
+  const gesture = (expr) => cdp("Runtime.evaluate", { expression: expr, userGesture: true, awaitPromise: true, returnByValue: true });
+  const POP = "document.querySelector('[role=toolbar] [role=group][aria-label=\"Window\"] button[aria-label=\"Detach window\"]')";
+  const PLACEHOLDER = "document.body.innerText.includes('In its own window') && !document.querySelector('canvas.screen')";
+  const SCREEN = "!!document.querySelector('canvas.screen') && !document.body.innerText.includes('In its own window')";
+  await vp(1280, 860);
+  await cdp("Page.navigate", { url: base + "/?nodesync#/phone/device-a64-logtest" });
+  ok(await waitFor(`!!${POP}`), "Own window: the device's toolbar has Detach window");
+  await gesture(`${POP}.click()`);
+  ok(await waitFor(PLACEHOLDER), "…the device's page: a placeholder, no screen");
+  await shot("floated-placeholder");
+  const ft = await waitOpen();
+  ok(!!ft, "…a window of its own at #/float/<device>");
+  if (ft) {
+    const fw = await attach(ft);
+    ok(await fw.waitFor("document.querySelector('header h1')?.textContent.trim() === 'logtest' && !!document.querySelector('[role=main] canvas.screen') && !!document.querySelector('[role=toolbar][aria-label=\"Device tools\"]')"), "…the window: the device's name, its screen and its tools");
+    ok(await fw.ev("!document.querySelector('#pages, #dv-side') && !document.querySelector('button[aria-label=\"Detach window\"]') && !!document.querySelector('[role=toolbar] [aria-label=\"Window\"] button[aria-label=\"Reattach to main window\"]') && document.title.startsWith('logtest')"), "…no sidebar, no panels; Reattach where Detach was");
+    // fitted: the stage's content plus its margin fills the window, no empty room beside it
+    await sleep(1200);
+    const fit = await fw.ev(`(() => { const st = document.querySelector('[role=main] > div'); let l = 1e9, r = -1e9, t = 1e9, b = -1e9;
+      for (const k of st.children) { const c = k.getBoundingClientRect(); if (c.width <= 2 || c.height <= 2) continue; l = Math.min(l, c.left); r = Math.max(r, c.right); t = Math.min(t, c.top); b = Math.max(b, c.bottom); }
+      return [Math.round(st.clientWidth - (r - l)), Math.round(st.clientHeight - (b - t)), innerWidth, innerHeight]; })()`);
+    ok(fit && fit[0] <= 40 && fit[1] <= 40 && Math.min(fit[0], fit[1]) <= 32, `…fitted to the screen and its tools (room left: ${fit?.[0]}×${fit?.[1]} in ${fit?.[2]}×${fit?.[3]})`);
+    await cdp("Page.reload");
+    ok(await waitFor(PLACEHOLDER, 10000), "…a reload of the page finds the window open");
+    // Reattach brings the main window back (the one named x86sim-main: no second one) and closes this one
+    ok(await ev("window.name === 'x86sim-main'"), "…the main window has the name Reattach finds it by");
+    await fw.ev("document.querySelector('button[aria-label=\"Reattach to main window\"]').click()", true);
+    ok(await waitGone(ft.id), "…the window's Reattach to main window closes it");
+    ok(await waitFor(SCREEN), "…and the page has its screen again");
+    ok((await targets()).filter((t) => t.url.includes("#/phone/device-a64-logtest")).length === 1, "…in the same main window, not a new one");
+    fw.close();
+  }
+  await gesture(`${POP}.click()`);
+  const ft1 = (await waitFor(PLACEHOLDER)) && (await waitOpen());
+  ok(!!ft1, "Own window: detached again");
+  await gesture("[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'Reattach').click()");
+  ok(!!ft1 && (await waitGone(ft1.id)) && (await waitFor(SCREEN)), "…the placeholder's Reattach closes it and takes the screen back");
+  // a device's window with no main window to go back to (opened on its own here): Reattach opens one on the device's page
+  {
+    const before = new Set((await targets()).map((t) => t.id));
+    await fetch(`${devtools}/json/new?${encodeURIComponent(`${base}/?nodesync#/float/device-a64-logtest`)}`, { method: "PUT" });
+    const lone = await waitOpen();
+    const f = lone && (await attach(lone));
+    if (f) {
+      await f.waitFor("!!document.querySelector('button[aria-label=\"Reattach to main window\"]')");
+      await f.ev("document.querySelector('button[aria-label=\"Reattach to main window\"]').click()", true);
+      f.close();
+    }
+    ok(!!lone && (await waitGone(lone.id)), "Own window, no main window left: Reattach closes it");
+    let fresh = null;
+    for (let i = 0; i < 50 && !fresh; i++) { fresh = (await targets()).find((t) => !before.has(t.id) && t.id !== lone?.id && t.url.includes("#/phone/device-a64-logtest")); if (!fresh) await sleep(100); }
+    ok(!!fresh, "…and opens a main window on the device's page");
+    if (fresh) await fetch(`${devtools}/json/close/${fresh.id}`);
+  }
+  // closed by hand once its page is up, then closed at once (before its page could say anything)
+  for (const [when, settle] of [["once it is up", true], ["as it opens", false]]) {
+    await gesture(`${POP}.click()`);
+    await waitFor(PLACEHOLDER);
+    const t = await waitOpen();
+    if (t?.id && settle) { const f = await attach(t); await f.waitFor("!!document.querySelector('header h1')"); f.close(); }
+    if (t?.id) await fetch(`${devtools}/json/close/${t.id}`);
+    ok(!!t?.id && (await waitGone(t.id)) && (await waitFor(SCREEN)), `…a window closed by hand ${when} gives the screen back`);
+  }
+}
 ok(consoleErrors.length === 0, "no errors in the console" + (consoleErrors.length ? ": " + consoleErrors.slice(0, 3).join(" | ") : ""));
 clearTimeout(deadline);
 console.log(`hub-web: ${passed} passed, ${failed} failed`);
