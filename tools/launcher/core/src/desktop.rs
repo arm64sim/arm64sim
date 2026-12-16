@@ -8,6 +8,14 @@
 //! swap. It is also the stable name for a link on PATH (~/.local/bin/x86sim), with or without the menu entry.
 //! An x86sim.desktop that this did not write (a distro package, a hand-made one) is left alone.
 //!
+//! The app window is a Chromium `--app` window, which on Wayland carries Chromium's own id, not x86sim
+//! (`share::app::window_id`). The entry's StartupWMClass names that id, so docks put the window under the x86Sim entry
+//! (a pinned launcher too), and a hidden entry named after it (`<id>.desktop`, NoDisplay) gives KWin the window's
+//! icon: KWin looks the icon up only by that file name. `x86sim open` rewrites both when the id changes (another
+//! browser). On Fedora KDE, Plasma still files every Chromium window under Chromium while the distro's
+//! chromium-browser.desktop says StartupWMClass=Chromium-browser: Plasma matches that against the program's name
+//! before the window's id (docs/USAGE.md).
+//!
 //! `x86sim.AppImage install-desktop` / `uninstall-desktop` (AppRun), or the setup page.
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -65,8 +73,19 @@ pub fn state() -> State {
     }
 }
 
-/// The entry for `exec`: the AppImage's own (build/release/x86sim.desktop) with Exec and TryExec naming it, and the mark
-pub fn render(exec: &Path) -> Result<String> {
+/// The hidden entry that names the app window's icon for KWin (none when the id is x86sim's own)
+fn alias_path(id: &str) -> Option<PathBuf> {
+    (id != "x86sim").then(|| data_home().join(format!("applications/{id}.desktop")))
+}
+
+/// The id the app window will have (share::app::window_id for the browser it opens in)
+fn window_id() -> String {
+    crate::share::app::window_id(crate::share::app::browser().as_deref())
+}
+
+/// The entry for `exec`: the AppImage's own (build/release/x86sim.desktop) with Exec and TryExec naming it,
+/// StartupWMClass the app window's id, and the mark
+pub fn render(exec: &Path, window_id: &str) -> Result<String> {
     let e = exec.to_str().context("the path is not UTF-8")?;
     // Exec takes the path quoted; the spec's escapes inside quotes are not worth carrying for paths that need them
     if !exec.is_absolute() || e.contains(['"', '`', '$', '\\', '%', '\n']) {
@@ -77,7 +96,7 @@ pub fn render(exec: &Path) -> Result<String> {
     let mut added = false;
     let ours = |out: &mut String, added: &mut bool| {
         if !*added {
-            out.push_str(&format!("Exec=\"{e}\"\nTryExec={e}\n{MARK}\n"));
+            out.push_str(&format!("Exec=\"{e}\"\nTryExec={e}\nStartupWMClass={window_id}\n{MARK}\n"));
             *added = true;
         }
     };
@@ -87,7 +106,7 @@ pub fn render(exec: &Path) -> Result<String> {
                 ours(&mut out, &mut added);
             }
             group = l.trim();
-        } else if group == "[Desktop Entry]" && (l.starts_with("Exec=") || l.starts_with("TryExec=") || l.starts_with("X-X86Sim-")) {
+        } else if group == "[Desktop Entry]" && (l.starts_with("Exec=") || l.starts_with("TryExec=") || l.starts_with("StartupWMClass=") || l.starts_with("X-X86Sim-")) {
             continue;
         }
         out.push_str(l);
@@ -95,6 +114,61 @@ pub fn render(exec: &Path) -> Result<String> {
     }
     ours(&mut out, &mut added);
     Ok(out)
+}
+
+/// The hidden entry for the window's icon: the entry's name and icon, never listed in a menu
+fn render_alias(exec: &Path) -> Result<String> {
+    let e = exec.to_str().context("the path is not UTF-8")?;
+    let keep = |l: &&str| ["Type=", "Name=", "Icon="].iter().any(|k| l.starts_with(k));
+    let head: Vec<&str> = TEMPLATE.lines().take_while(|l| !l.starts_with('[') || l.trim() == "[Desktop Entry]").filter(keep).collect();
+    Ok(format!("[Desktop Entry]\n{}\nExec=\"{e}\"\nNoDisplay=true\n{MARK}\n", head.join("\n")))
+}
+
+/// Our hidden entries other than `keep` (from an id the window no longer has)
+fn stale_aliases(keep: Option<&Path>) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(data_home().join("applications")) else { return vec![] };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "desktop") && *p != entry_path() && Some(p.as_path()) != keep)
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| is_ours(&t)))
+        .collect()
+}
+
+/// Writes the entry and the window's hidden entry for `id`, both running `link` (a hidden entry of another id goes);
+/// whether anything changed
+fn write_entries(link: &Path, id: &str) -> Result<bool> {
+    let mut want = vec![(entry_path(), render(link, id)?)];
+    let alias = alias_path(id);
+    if let Some(a) = &alias {
+        // a file of that name that is not ours (Chromium's own entry for an installed web app) stays
+        if std::fs::read_to_string(a).map_or(true, |t| is_ours(&t)) {
+            want.push((a.clone(), render_alias(link)?));
+        }
+    }
+    let mut changed = false;
+    for (p, text) in want {
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            put(&p, text.as_bytes())?;
+            changed = true;
+        }
+    }
+    for p in stale_aliases(alias.as_deref()) {
+        changed |= std::fs::remove_file(p).is_ok();
+    }
+    Ok(changed)
+}
+
+/// Before the app window opens: an installed entry follows the window's id (`x86sim open`). It keeps running what it
+/// ran (its TryExec): this `x86sim` may be another install, a checkout, whose link is not the one in the menu.
+pub fn refresh(id: &str) {
+    if state() != State::Installed {
+        return;
+    }
+    let text = std::fs::read_to_string(entry_path()).unwrap_or_default();
+    let Some(link) = text.lines().find_map(|l| l.strip_prefix("TryExec=")).map(PathBuf::from) else { return };
+    if write_entries(&link, id).unwrap_or(false) {
+        refresh_menus();
+    }
 }
 
 /// Atomic write: a temp file menus ignore (no .desktop suffix), renamed over
@@ -131,6 +205,8 @@ fn refresh_menus() {
     };
     let apps = data_home().join("applications");
     q("update-desktop-database", &[std::ffi::OsStr::new("-q"), apps.as_os_str()]);
+    // KDE notices on its own, but only after a while: a window opened right after would miss the change
+    q("kbuildsycoca6", &[]);
     // an icon cache only exists if something made one; a stale one would hide the new icon
     let hicolor = data_home().join("icons/hicolor");
     if hicolor.join("icon-theme.cache").exists() {
@@ -145,10 +221,9 @@ pub fn install(appimage: &Path) -> Result<PathBuf> {
     }
     anyhow::ensure!(appimage.is_file(), "no AppImage at {}", appimage.display());
     let link = link_path();
-    let text = render(&link)?;
     relink(&link, appimage)?;
     put(&icon_path(), ICON)?;
-    put(&entry_path(), text.as_bytes())?;
+    write_entries(&link, &window_id())?;
     refresh_menus();
     Ok(entry_path())
 }
@@ -159,6 +234,9 @@ pub fn uninstall() -> Result<bool> {
         return Ok(false);
     }
     std::fs::remove_file(entry_path()).with_context(|| format!("removing {}", entry_path().display()))?;
+    for p in stale_aliases(None) {
+        let _ = std::fs::remove_file(p);
+    }
     let _ = std::fs::remove_file(icon_path());
     // the link stays: it is also the stable name links on PATH point at (AppRun)
     refresh_menus();
@@ -192,15 +270,19 @@ mod tests {
 
     #[test]
     fn entry_names_the_link() {
-        let t = render(Path::new("/home/a b/.local/share/x86sim/x86sim.AppImage")).unwrap();
+        let t = render(Path::new("/home/a b/.local/share/x86sim/x86sim.AppImage"), "chrome-127.0.0.1__-Default").unwrap();
         assert!(t.starts_with("[Desktop Entry]\n"));
         assert!(t.contains("\nExec=\"/home/a b/.local/share/x86sim/x86sim.AppImage\"\n"));
         assert!(t.contains("\nTryExec=/home/a b/.local/share/x86sim/x86sim.AppImage\n"));
-        assert!(t.contains("\nIcon=x86sim\n") && t.contains("\nStartupWMClass=x86sim\n"));
+        assert!(t.contains("\nIcon=x86sim\n") && t.contains("\nStartupWMClass=chrome-127.0.0.1__-Default\n"));
+        assert_eq!(t.matches("StartupWMClass=").count(), 1, "{t}");
         assert_eq!(t.matches("Exec=").count(), 2, "one Exec and one TryExec: {t}");
         assert!(is_ours(&t));
         assert!(!is_ours(TEMPLATE));
-        assert!(render(Path::new("/x/$HOME/a")).is_err());
-        assert!(render(Path::new("x86sim.AppImage")).is_err());
+        assert!(render(Path::new("/x/$HOME/a"), "x86sim").is_err());
+        assert!(render(Path::new("x86sim.AppImage"), "x86sim").is_err());
+        let a = render_alias(Path::new("/a/x86sim.AppImage")).unwrap();
+        assert!(a.starts_with("[Desktop Entry]\nType=Application\nName=") && a.contains("\nIcon=x86sim\n") && a.contains("\nNoDisplay=true\n"), "{a}");
+        assert!(is_ours(&a) && !a.contains("StartupWMClass") && !a.contains("Comment="), "{a}");
     }
 }

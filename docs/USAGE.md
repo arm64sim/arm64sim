@@ -12,6 +12,12 @@ window of its own. The AppImage opens it (no command, or its app menu entry), an
 window is a Chromium-family browser's (`--app`, a profile of its own in `~/.local/share/x86sim/app-window`; the first
 of chromium, google-chrome, brave, edge, vivaldi, or `X86SIM_BROWSER`), so the browser keeps none of its shortcuts
 there: Ctrl+W, Ctrl+T, F5, F11 and the like reach the device. Without one the page opens in the default browser.
+On Wayland the browser names the window itself (`chrome-127.0.0.1__-Default` for Chromium and Chrome, `brave-…`
+for Brave), so the app menu entry (`install-desktop`) names that id in StartupWMClass, beside a hidden entry of the
+same name that gives the window its icon; `x86sim open` keeps both in step with the browser. On KDE Plasma with
+Fedora's chromium, the window still shows under Chromium: Plasma matches the program's name (`chromium-browser`)
+against every entry's StartupWMClass before the window's id, and Fedora's chromium-browser.desktop says
+`StartupWMClass=Chromium-browser`. A copy of that entry in `~/.local/share/applications` without the line fixes it.
 The same page works from any browser (`http://127.0.0.1:7380`), over SSH port forwarding, and through a share link.
 Its pages:
 
