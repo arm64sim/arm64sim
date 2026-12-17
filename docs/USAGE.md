@@ -27,8 +27,12 @@ Its pages:
   its own, rename, clone, erase or remove it. Drop an .app, .ipa or .xcarchive on a running device's row to install
   it. **Running** keeps to the devices that are on; **Table** shows every device as one table instead of the groups
   (state, model, memory, CPU, OS and uptime as the width allows; a pool's member keeps to Open there, its pool's
-  controls are in the list). Both are remembered in this browser. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
-  (copied or saved).
+  controls are in the list). Both are remembered in this browser. A device's page has its screen and buttons, its
+  feature toggles, memory, CPU and processes, and its logs (copied or saved). **Detach window** (beside the screen;
+  **Open in own window** in the ⋯ menus) moves the screen and its buttons into a window of their own, fitted to them,
+  as Simulator gives each device a window. The device's page shows **Reattach** meanwhile, and the window has
+  **Reattach** where Detach was; closing the window also brings the screen back. Not offered on a phone or tablet, or
+  below 640 px.
   Its Simulate section sets appearance, text size, Increase Contrast, fidelity and the hardware keyboard, and erases
   or clones the device. Location sets the simulated location (as `x86sim location`): a place (latitude, longitude, or a
   map link with it), one of Apple's scenarios, or a route between places at a speed. Further folds hold Share, Web
@@ -56,7 +60,14 @@ Its pages:
   Download Xcode asks for both when needed)
   ([BUILDING-APPS.md](BUILDING-APPS.md#apple-account); in this machine's own browser only), updates (AppImage), GPU
   helpers and disk use.
-- **Setup**: the first-run steps, which stay available afterwards as a check of the computer.
+- **Setup**: the first-run steps, which stay available afterwards as a check of the computer. Its check lists the host
+  programs x86Sim and its features run (core `hosttools.rs`): a missing one x86Sim needs fails, one a single feature
+  needs (ffmpeg for recordings and the camera, tesseract for `x86sim dismiss`, a clipboard tool, a sound player,
+  rsvg-convert / pdftocairo / heif-dec for asset catalogs) warns, naming the feature and the package. **Install**
+  (this machine's own browser only, never through a share link or tunnel) installs them with pkexec (apt-get, dnf or
+  pacman: the system's password dialog). Where it can't (an ostree or SteamOS system, a read-only /usr, no pkexec or
+  no password dialog, a distribution it doesn't know) it shows the command to run in a terminal. From a terminal:
+  `x86sim aot setup install-missing` (`--dry-run` prints the command it would run).
 - **Develop**: the app toolchain (see [Building and shipping apps](BUILDING-APPS.md)): what is installed, and
   install / repair for each piece.
 
@@ -77,9 +88,11 @@ running; `x86sim serve stop` stops the hub.
 ```sh
 x86sim update --check --json                  # AppImage only: exit 3 when a newer release is available
 x86sim update                                 # install it and list the phones to restart
+x86sim aot setup check                        # Setup's check: CPU, kernel, memory, disk, GPU, host programs
+x86sim aot setup install-missing --dry-run    # the install of the host programs it misses (pkexec; without --dry-run: runs it)
 
 x86sim device models                          # the models a device can be
-x86sim device create --model "iPhone 17 Pro" work
+x86sim device create --model "iPhone 17 Pro" work   # Siri/Search assets reflinked from a stopped device on its runtime
 x86sim runtime list all                       # runtimes in Apple's catalogue
 x86sim runtime delete 24K150 --dry-run        # what deleting a version frees (--all: its caches too)
 x86sim device delete work --stop              # the device's folder, state, prefix and frame ring
@@ -153,8 +166,8 @@ A model can be created only on a runtime that takes it (the runtime's own profil
 Each device renders on its own GPU setting: `auto` (a discrete GPU first), one GPU, or `cpu` (lavapipe, Mesa's CPU
 Vulkan driver: no GPU is used). `cpu` is always there: x86Sim comes with its own lavapipe and needs no driver installed.
 `x86sim gpu [PHONE] list` shows the host's GPUs, the setting and the GPU a running device uses; `x86sim gpu [PHONE]
-set auto|cpu|NAME|ID` changes it for the next start (the hub: the device's GPU fold; MCP `sim_gpu`). Devices on the
-same GPU share one GPU helper process (mtlvk). On an AMD GPU, give your user read-write access to `/dev/udmabuf`
+set auto|cpu|NAME|ID` changes it for the next start, however the device is started (the hub: the device's GPU fold;
+MCP `sim_gpu`). Devices on the same GPU share one GPU helper process (mtlvk). On an AMD GPU, give your user read-write access to `/dev/udmabuf`
 (the Setup page checks it): without it every buffer is copied to the GPU and rendering is slower. How it works:
 [METAL.md](METAL.md#gpu-selection).
 
@@ -168,6 +181,7 @@ silence. The browser view plays a device's sound either way (below). How it work
 - `X86SIM_AUDIO_VOLUME`: gain on the host, `0`..`1` (default `0.5`).
 - `X86SIM_AUDIO_MIC=0`: inputs read silence while output still plays (default: the host's default source).
 - `X86SIM_AUDIO_PLAYER=pw-cat|pacat`: the player program (default: `pw-cat` when it has `--raw`, else `pacat`).
+  With neither, the device is silent: its log says so once a boot and Setup's check warns ("Device sound").
 
 `X86SIM_AUDIO_LOG=1` (with or without `X86SIM_AUDIO`, at boot): the device's audio driver (libsimaudio) logs calls on its
 objects and unknown properties to each process's stderr.
@@ -489,9 +503,16 @@ x86Sim runs on Windows inside WSL 2, as on any other Linux. Two things differ:
 
 - **Open the hub in a Windows browser.** The hub is a web page: start its server with `x86sim serve --bg` and open
   `http://127.0.0.1:7380` in Windows (WSL 2 passes localhost through).
-- **Devices render on the CPU**, with the lavapipe that comes with x86Sim. The default GPU setting, `auto`, picks it
-  by itself. WSL 2's own Vulkan driver, Mesa's Dozen (on Windows' Direct3D 12), is below what x86Sim's GPU helper
-  needs; `x86sim gpu floor` lists what each Vulkan device lacks.
+- **The GPU needs x86Sim's build of Mesa's Dozen.** WSL 2's only GPU Vulkan driver is Dozen (Vulkan on Windows'
+  Direct3D 12). Distributions' Mesa leaves it out, and upstream Dozen lacks features x86Sim's GPU helper needs, so
+  out of the box devices render on the CPU with the lavapipe that comes with x86Sim (`auto` picks it by itself).
+  For the GPU, build the Vulkan driver from the `x86sim` branch of `x86sim/mesa` and export the variables the `mesa`
+  fork's notes in [REPOS.md](REPOS.md) show (`VK_ADD_DRIVER_FILES`, `dzn_enable_8bit_loads_stores=true`) before
+  starting the hub or a device; `auto` then picks Dozen. `x86sim gpu floor` lists what each Vulkan device lacks. On
+  an Intel Meteor Lake laptop (2026-12-16) Settings scrolled at about 24 frames a second on Dozen against 13 on the
+  CPU, and warm boots took 32 s against 40 s (the first boot on Dozen is slower, about 2 minutes).
+  On Dozen two frames are in flight by default (`SIMFB_MAX_INFLIGHT=2`): about 43 frames a second against 33 with
+  one, measured back to back; set `SIMFB_MAX_INFLIGHT=1` for one ([METAL.md](METAL.md), backpressure).
 
 ## NixOS and containers
 

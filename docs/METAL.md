@@ -133,6 +133,8 @@ More mtlvk diagnostics (all in mtlvk's environment, i.e. the launcher's; off whe
 - `MTLVK_SKIP_RESOLVE_DRAWS`: skips every draw of passes with a resolve texture; `MTLVK_SKIP_FRAG=a,b` skips, in those
   passes, the draws whose fragment function is named (exactly) in the list.
 - `MTLVK_MIRROR_CHANGED=0`: a mirror is copied back whole after a command buffer, not only the chunks the GPU changed.
+- `MTLVK_MIRROR_THREADS=<n>` (default 4): a mirror of 2 MB or more is copied back on this many threads (a full iPhone
+  screen, 12.7 MB: 3.5 -> 1.9 ms a frame on Dozen); 1 copies on the completion thread alone.
 - `MTLVK_OCCLUSION_HACK` (test, visionOS): pipelines whose fragment function is none, `fsOcclusion` or
   `fragmentShaderClearAll` write no colour (RealityKit's fsOcclusion writes only a sample mask; Vulkan leaves the
   attachment undefined, NVIDIA showed black).
@@ -141,6 +143,11 @@ More mtlvk diagnostics (all in mtlvk's environment, i.e. the launcher's; off whe
 - Memory: `MTLVK_MMAP_THRESHOLD=<KiB>` (default 256; `0`: glibc's dynamic threshold) and `MTLVK_ARENA_MAX` (default 4;
   `0`: glibc's 8 per core) for mtlvk's malloc; `MTLVK_FILETRIM=<MB>` (default 8) drops clean file pages once mtlvk's
   file-backed memory grew that much since the last trim.
+- `MTLVK_GPU_KEEPALIVE_MS=<ms>`: while a client is connected, a 4-byte fill is committed this often so the GPU never
+  powers down between frames (`linux/mtlvk/src/keepalive.rs`). Default 10 on Dozen, off on every other driver; 0 turns
+  it off. Under WSL 2 the GPU starts powering down ~50 ms after its queue goes idle and the transition takes ~0.5 s:
+  the first frames of every gesture waited 150-500 ms for it (p95 commit to GPU start 120-155 ms; with the
+  keepalive 1.4 ms).
 - `MTLVK_IDLE_EXIT=<s>`: mtlvk ends after this long with no client and no running phone naming its socket
   (default 30; `0`: never).
 
@@ -191,10 +198,13 @@ and the one a running device renders on.
   `<deviceUUID>,<vendor>:<device>`: the Vulkan deviceUUID stays the same across processes, reboots and driver
   versions, and the PCI vendor:device takes over when it changed (RADV derives its UUID from the PCI address, so a
   card moved to another slot gets a new one). The loader's index is never stored: its order can change between boots.
-- **Passing it on**: the launcher keeps the setting per device (`BootSettings::gpu`, `core/src/gpu.rs`) and passes it
-  to the boot as `MTLVK_DEVICE_ID`. By hand, `MTLVK_DEVICE_ID=<id>|cpu|auto` or `MTLVK_DEVICE=<n>` (the n-th device
-  in the loader's order) do the same. A choice that is not there (`cpu` on a host without lavapipe, a GPU taken out)
-  falls back to mtlvk's own pick; the boot's log names the device used and warns when `cpu` got a GPU.
+- **Passing it on**: the setting is kept per device (`BootSettings::gpu`, `core/src/gpu.rs`), and every boot of the
+  device reads it, `x86sim ctl boot` run by hand too (`boot::mtlvk::device_id`), and passes it to mtlvk as
+  `MTLVK_DEVICE_ID`. `MTLVK_DEVICE_ID=<id>|cpu|auto` in the boot's environment wins over the setting; in `x86sim.env` it is a
+  host-wide default for devices left on auto. `MTLVK_DEVICE=<n>` (the n-th device in the loader's order) applies when
+  none of them names a GPU. A choice that is not
+  there (`cpu` on a host without lavapipe, a GPU taken out) falls back to mtlvk's own pick; the boot's log names the
+  device used and warns when `cpu` got a GPU.
 - **One mtlvk per GPU choice**: the boot derives a key from the choice (`boot::mtlvk::key`: none for auto, `-cpu`,
   `-i<n>` for an index, else `-` and the first 8 hex digits of the UUID) and runs that choice's mtlvk at
   `<socket dir>/mtlvk<key>.{sock,pid,log}`. Devices that want the same GPU share one mtlvk (it keeps an object table per
@@ -449,12 +459,14 @@ unimplemented.
   backboardd's own commit until the completion reaches it, since backboardd answers a screenshot request
   (`CARenderServerRenderDisplay`, which XCUIScreen's screenshots and UIKit's snapshots use) without waiting for the
   GPU and the reader's lock could otherwise beat the commit to metalhostd.
-- **Backpressure.** `SFBSwapchainSwapBegin` waits until fewer than `SIMFB_MAX_INFLIGHT` (default 1) of the display's
-  presents still wait for the GPU, at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off). On Apple's
-  simulator the render server cannot start a frame before a swapchain surface is free; without the wait backboardd
-  encoded frames as fast as the CPU went, and on a slow GPU (an AMD iGPU drawing an iPad's 1640x2360 frames) the
-  queue grew to about 0.5 s of work, which was the lag. Measured there: submit-to-shown worst case 371-578 ms before,
-  27 ms after.
+- **Backpressure.** `SFBSwapchainSwapBegin` waits until fewer than `SIMFB_MAX_INFLIGHT` (default 1, 2 on Dozen (WSL 2))
+  of the display's presents still wait for the GPU, at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it
+  off). On Apple's simulator the render server cannot start a frame before a swapchain surface is free; without the wait
+  backboardd encoded frames as fast as the CPU went, and on a slow GPU (an AMD iGPU drawing an iPad's 1640x2360 frames)
+  the queue grew to about 0.5 s of work, which was the lag. Measured there: submit-to-shown worst case 371-578 ms
+  before, 27 ms after. On Dozen the boot makes it 2 unless the user set it (`boot/mod.rs` `gpu_defaults`, passed on
+  through `sim.env`): backboardd encodes a frame while the last one is on the GPU, and Settings scrolled at about 43
+  frames a second against 33 with 1, measured back to back (Intel Meteor Lake, WSL 2, 2026-12-17).
 - CA renders only damaged regions into each of the 3 swapchain buffers (per-buffer damage shapes at
   `SimDisplay+0x6490`). That only works because our textures alias the surfaces' pages: what the GPU wrote last time
   is still there.

@@ -52,7 +52,8 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // main thread at 100% forever: IMCore asks StatusKit per chat item, each sync XPC call failed its lookup, and asked again.
 // mobileassetd + assetsubscriptiond (Speed 26, on demand): Siri's UAF assets (Understanding, TTS, ASR: ~870 MB, as a Mac's
 // iOS 27 simulator device downloads them). Without them assistantd finds no asset set and Siri says "Data for using Siri
-// is downloading" forever; with them it downloads once into the device's data/private/var/MobileAsset.
+// is downloading" forever; with them it downloads once into the device's data/private/var/MobileAsset (device create
+// reflinks them from a stopped device on the same runtime: devices::seed_assets).
 // corespeechd, sirittsd, siriinferenced, siriknowledged, siriactionsd (Speed 26, on demand): Siri's speech capture,
 // speech synthesis, inference, knowledge and actions services, which a Mac's simulator has on demand. Without corespeechd
 // assistantd's recording failed at once ("Unable to prepareAudioProvider", kAFAssistantErrorDomain 221).
@@ -181,11 +182,13 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // sounds (ToneLibrary's TLAlertSystemSoundController for a push's or a local notification's "default") and its lock sound.
 // Without the job each call returned with nothing played: a push showed its banner in silence, AudioServicesPlaySystemSound
 // (1007)'s completion came back after ~15 ms, and `x86sim audio record` saw no stream. ~14 MB PSS once a sound has played.
-// watchOS and visionOS too (their runtimes have the same job; arm64sim, 2026-12-15). Compressed sounds (IMA4, AAC) stay
-// silent: CA_UISoundClient::DequeueOutput pulls them with AudioConverterFillComplexBufferRealtimeSafe, which won't
-// refill a codec ("AudioConverter realtime-safety violation: calling an unsafe AudioCodec"); not compared with Apple's
-// simulator yet. iOS 27's keyboard clicks don't come here: UIKit plays them through CoreHaptics from
-// /Library/Audio/Tunings/Generic/Haptics/Library/hapticpatternlibrary.plist, which no simulator runtime has.
+// watchOS and visionOS too (their runtimes have the same job): without it AudioServicesPlaySystemSound was silent there,
+// its completion coming at once. With it, 1007, alarm.caf and lock.caf reach simaudio's tap (watchOS 27.2 and visionOS
+// 27.2, 2026-12-16); the watch's lock button locks in silence (not compared with Apple's simulator). ~14 MB PSS on the
+// watch, ~40 MB on Vision Pro once a sound has played. Compressed sounds
+// (IMA4, AAC) stay silent on every platform: CA_UISoundClient::DequeueOutput pulls them with
+// AudioConverterFillComplexBufferRealtimeSafe, which won't refill a codec ("AudioConverter realtime-safety violation:
+// calling an unsafe AudioCodec"); not compared with Apple's simulator yet.
 // akd (iOS, on demand: AuthKit's com.apple.ak.* Mach services): Sign in with Apple. ASAuthorizationAppleIDProvider's
 // request asks it (com.apple.ak.authorizationservices.xpc); without it the request failed at once with
 // ASAuthorizationError 1000 ("Connection init failed at lookup with error 3"), where Apple's 27.2 simulator shows its
@@ -551,8 +554,8 @@ mod tests {
             assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.ShortcutsUI".into()), "{p}");
         }
         assert!(!list("tvos", "arm64-tvos", "std", false, false).contains(&"com.apple.ShortcutsUI".into()));
-        // system sounds, notification sounds: AudioToolbox's system sound server, on iOS as on tvOS
-        for p in ["ios", "tvos"] {
+        // system sounds, notification sounds: AudioToolbox's system sound server, on every platform
+        for p in ["ios", "tvos", "watchos", "xros"] {
             assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.audio.systemsoundserver-simd".into()), "{p}");
         }
     }

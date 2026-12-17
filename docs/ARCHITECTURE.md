@@ -362,11 +362,11 @@ publish wakes Linux readers through a futex on the ring's seq word (ring version
 
 - **GPU completion**: with Metal, a present is copied once every command buffer committed before its
   `SFBSwapchainSwapSubmit` has completed; a 1 s watchdog copies anyway.
-- **Backpressure**: a swap begins (`SFBSwapchainSwapBegin`) only once fewer than `SIMFB_MAX_INFLIGHT` (default 1) of
-  the display's presents still wait for the GPU, cut at `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off),
-  as on Apple's simulator, where the render server cannot start a frame before a swapchain surface is free. Without
-  it the render server encoded frames as fast as the CPU went and a slow GPU built up a queue of about half a
-  second, most of it frames that were then dropped.
+- **Backpressure**: a swap begins (`SFBSwapchainSwapBegin`) only once fewer than `SIMFB_MAX_INFLIGHT` (default 1, 2 on
+  Dozen (WSL 2)) of the display's presents still wait for the GPU, cut at `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in
+  either turns it off), as on Apple's simulator, where the render server cannot start a frame before a swapchain surface
+  is free. Without it the render server encoded frames as fast as the CPU went and a slow GPU built up a queue of about
+  half a second, most of it frames that were then dropped.
 - **Pacing**: a completed present is published at the next refresh slot (`SIMFB_HZ`, default 60; 0 = at once); a newer
   ready present replaces one still waiting.
 - **Repeated frames**: a present equal to the latest frame is not copied (visionOS composites a still scene at
@@ -576,6 +576,12 @@ installApplication:consumeSource:options:completion:]` -> installcoordinationd -
 `data/Containers/Bundle/Application/<uuid>`) -> containermanagerd (data container) -> lsd (registration) ->
 SpringBoard (icon). The device type's capabilities (`cli/lib/devicetype-<model>.json`) are written as
 `<device>/capabilities.plist` and given to MobileGestalt with `SIMULATOR_CAPABILITIES`.
+
+`DARLING_RPC_SPIN` in the boot's environment reaches the phone's processes (`sim.env`): how many times a thread
+looks for darlingserver's reply without sleeping (recvmsg with MSG_DONTWAIT and a few pauses) before it sleeps in
+recvmsg (Darling's `dserver-rpc-defs.h`, default 24). Where waking a sleeping thread is dear (WSL 2's hypervisor:
+about a third of darlingserver's time went to `sock_def_readable` wake-ups), 256 made the app-close animation 24 ->
+21.5 ms a frame and darlingserver's own CPU lower, with no idle cost measured.
 
 simctl's developer commands (`x86sim ctl simctl`, `tools/launcher/core/src/simctl.rs`: `x86sim launch|terminate|
 get_app_container|listapps|push|location|addmedia|log stream|io|pidof|spawn|appinfo|install_app_data`) go to the same job as one-line JSON requests (`req <id> <json>`, answered by a

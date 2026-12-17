@@ -46,7 +46,7 @@ pub struct Check {
     pub fix: String,
 }
 
-fn check(name: &'static str, level: Level, detail: impl Into<String>, fix: impl Into<String>) -> Check {
+pub(crate) fn check(name: &'static str, level: Level, detail: impl Into<String>, fix: impl Into<String>) -> Check {
     Check { name, level, detail: detail.into(), fix: fix.into() }
 }
 
@@ -115,10 +115,6 @@ pub fn version() -> String {
     std::env::var("X86SIM_VERSION").unwrap_or_else(|_| format!("{} (checkout)", env!("X86SIM_GIT_VERSION")))
 }
 
-fn on_path(cmd: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
-}
-
 fn read(p: &str) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
@@ -154,6 +150,26 @@ pub fn darling_state() -> DarlingState {
         }
     }
     DarlingState::Ready
+}
+
+/// A checkout whose external/darling is behind the commit it pins (a pull without a submodule update): phones boot on a
+/// Darling without the fixes merged since (2026-12-16: one built before #439's fix, so a Vision Pro never reached its
+/// home screen). None: the pinned commit, or no Darling checkout (an AppImage, a worktree using another's build).
+pub fn darling_behind() -> Option<String> {
+    let root = repo_root();
+    let src = root.join("external/darling");
+    let git = |dir: &Path, rev: &str| {
+        let o = Command::new("git").arg("-C").arg(dir).args(["rev-parse", rev]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    if !src.join(".git").exists() {
+        return None;
+    }
+    let (pin, head) = (git(&root, "HEAD:external/darling")?, git(&src, "HEAD")?);
+    // behind only: a Darling checkout ahead of the pin (work on the fork) is no reason to reset it
+    let behind = pin != head
+        && Command::new("git").arg("-C").arg(&src).args(["merge-base", "--is-ancestor", &head, &pin]).stdin(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    behind.then(|| format!("external/darling is at {head:.9}, x86Sim pins {pin:.9}: run build/submodules.sh external/darling, then make darling-install"))
 }
 
 /// Darling runs without root, through a user namespace (the AppImage's userns mode, build/release/darling-userns.sh)
@@ -219,7 +235,7 @@ pub fn install_darling(say: &dyn Fn(&str)) -> Result<()> {
     anyhow::ensure!(st?.success(), "copying {} failed", src.display());
     let cmd = install_command(&stage).context("no install helper")?;
     say("Waiting for your password (system dialog)…");
-    let tool = if on_path("pkexec") { "pkexec" } else { anyhow::bail!("pkexec is not installed; run this in a terminal instead:\n  sudo {}", cmd.join(" ")) };
+    let tool = if crate::dev::shims::on_path("pkexec").is_some() { "pkexec" } else { anyhow::bail!("pkexec is not installed; run this in a terminal instead:\n  sudo {}", cmd.join(" ")) };
     let out = Command::new(tool).args(&cmd).stdin(Stdio::null()).output()?;
     let _ = std::fs::remove_dir_all(&stage);
     match out.status.code() {
@@ -374,13 +390,8 @@ pub fn checks() -> Vec<Check> {
             }
         });
     }
-    // tools the scripts run
-    let miss: Vec<&str> = ["curl", "openssl", "setsid", "ip", "ipsw", "7z"].into_iter().filter(|t| !on_path(t)).collect();
-    v.push(if miss.is_empty() {
-        check("Programs", Level::Ok, "curl, openssl, setsid, ip, ipsw, 7-Zip", "")
-    } else {
-        check("Programs", Level::Fail, format!("missing: {}", miss.join(", ")), "Install them with your package manager (ip is in iproute2; ipsw and 7-Zip come with the AppImage).")
-    });
+    // the host programs x86Sim and its features run (hosttools.rs)
+    v.extend(crate::hosttools::checks());
     // shared libraries the shipped binaries need from the host (issue #16: darlingserver linked against
     // libxml2.so.2, which Arch replaced with libxml2.so.16, and every pre-translate worker failed)
     let mut bins: Vec<PathBuf> = vec![];
@@ -474,6 +485,9 @@ pub fn checks() -> Vec<Check> {
             check("Darling", Level::Warn, format!("an older build is installed ({})", if installed.is_empty() { "unknown" } else { &installed }), "Update it below (asks for your password once).")
         }
     });
+    if let Some(why) = darling_behind() {
+        v.push(check("Darling source", Level::Warn, "behind the commit x86Sim pins", format!("{why}.")));
+    }
     v
 }
 
