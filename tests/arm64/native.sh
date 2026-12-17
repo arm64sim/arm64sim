@@ -41,6 +41,9 @@ for p in "$@"; do
 	# libarm64jit's own guest heap (gheap.cpp) zeroes freed blocks; a native process runs Apple's libmalloc, which
 	# promises no such thing: on a Mac (iOS 27.2 24B8117, 16 KB pages) the probe fails 35 checks, here 0 to 3
 	gheapzero) echo "skip $p (libarm64jit's guest heap; native processes run Apple's libmalloc)"; continue ;;
+	# icreach checks that an invalidation drops libarm64jit's cached blocks (x86sim/dynarmic#7): a native process has
+	# none ("the block was not loaded from the cache, nothing tested", exit 2)
+	icreach) echo "skip $p (libarm64jit's JIT cache; native code is not translated)"; continue ;;
 	esac
 	# shimrebind takes libsimshim's guest path (the repo is under /Volumes/SystemRoot in the phone)
 	extra=

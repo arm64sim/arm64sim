@@ -106,9 +106,9 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 libarm64jit is more than a translator: it answers some of what the guest sees (system calls, Mach traps, dyld and
 the shared region, signals) and adds features (crash records, a debugger, a profiler). Each of those needs the same on
-the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = 4a318b2d** (the whole of
+the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = 57d90af6** (the whole of
 libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e218c and a264b09e; then 736eebb5 and
-1443b6b8; then 8ec3d964; then 953bf735); "Keeping up with x86Sim" step 3 moves it.
+1443b6b8; then 8ec3d964; then 953bf735; then 5508985e and cf2658a7); "Keeping up with x86Sim" step 3 moves it.
 
 | libarm64jit | Native | Where |
 |---|---|---|
@@ -126,6 +126,8 @@ libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e
 | `thread_get_state` of a running thread; the unified `ARM_THREAD_STATE` flavour | Same: the thread is held, waited for and read, then released; the unified flavour has its header | darlingserver `thread.c`, `misc.c` (probes `getstaterun`, `gcsuspend`, `sigctxgc`) |
 | A crash record, with dyld's and `abort_with_payload`'s reason | Same file and lines | darling-xnu `sigexc.c` (`sigexc_crashlog`, `sigexc_crashlog_abort`), `abort_with_payload.c` (probe `crashsig`) |
 | A converted signal's `si_signo` (Darwin's number) | Same | darling-xnu `sigaction.c` |
+| A guest SIGUSR1 left at `SIG_DFL` ends the process (x86Sim 5508985e, #672: libarm64jit's memlog handler took it); only the tools' SIGUSR1, queued with their value, is the translator's | Same: no translator handler natively, Darling's default action applies; `x86sim debug` / `profile` use ptrace and perf events, not SIGUSR1 | (none; probe `usr1dfl`) |
+| Pointer authentication as an arm64 (not arm64e) process on Apple silicon (x86Sim cf2658a7, #676): address keys off, so `PAC*` / `AUT*` leave the pointer unchanged (a wrong modifier too) and `RETAA`, `BLRAA`, `LDRAA` act as their plain forms | **Differs** (Known gaps): Linux's per-process keys stay on, so signing changes the pointer and a wrong modifier faults; code that signs and authenticates its own pointers (`-mbranch-protection=standard`) runs the same. mldr turns the keys off only for arm64e or with Darling's `DisablePointerAuthentication` | mldr `maybe_disable_ptrauth` (probe `pauth`) |
 | Apps' `DYLD_*` (`X86SIM_A64_GENV_`), `DYLD_SHARED_CACHE_DIR` | Same | mldr `apply_guest_env`; core `mksimdevice.rs` |
 | `x86sim debug`: the gdb stub lldb attaches to (`gdbstub.cpp`), `X86SIM_A64_DEBUG=wait` for `--launch` | Same packets and answers, from outside with ptrace; mldr waits for the tracer at `wait`. No hardware watchpoints (0 slots, as libarm64jit reports) | core `native/gdbstub.rs` (`x86sim ctl gdbstub`), mldr; "Debugging and profiling" |
 | `x86sim profile`: the sampler (`prof.cpp`) | Same raw file, from perf events on each thread | core `native/sampler.rs` (`x86sim ctl sampler`); "Debugging and profiling" |
@@ -197,6 +199,10 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
 - A Darwin `svc #0x80` with a bad pointer, to a call Darling converts in user space (`stat`'s structure, signal
   sets, ...): XNU answers EFAULT, the program gets SIGSEGV (libarm64jit checks the pointers first, `xnu_bad_pointer`).
   Calls through libsystem_kernel's functions are not affected: there a bad pointer faults on a device too.
+- Pointer authentication keys stay on in native arm64 processes (Linux's default), where Apple's simulator runs arm64
+  code with the address keys off (probe `pauth`: `pacia` changes the pointer, a wrong modifier's `autia` / `blraa`
+  ends in SIGSEGV; on Apple both leave the pointer as it was). Matched return-address signing is unaffected. The fix
+  would be mldr's `maybe_disable_ptrauth` for every simulator process, not only arm64e.
 
 ## Names
 
