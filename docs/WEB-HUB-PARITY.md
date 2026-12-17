@@ -68,7 +68,7 @@ has = the same feature, partial = some of it, missing = not there. "core" names 
 | Advanced › facts (UDID, model id, runtime, prefix, frame ring, disk use) | missing | has |
 | Rename… | missing | has |
 | Remove device… (with size freed) | missing | has |
-| Open in own window | missing | has (Detach window: the screen, its frame and buttons in a window fitted to them, float.rs; the device's page shows a placeholder with Reattach) |
+| Open in own window | missing | has (a popup window of the device page) |
 | Pre-translate this version (link to the page) | missing | has |
 | Accessibility Inspector (axinspect_ui.rs) | has | has |
 | Network capture and mocks (net_ui.rs) | has | has |

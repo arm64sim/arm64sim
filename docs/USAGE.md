@@ -29,12 +29,6 @@ Its pages:
   (state, model, memory, CPU, OS and uptime as the width allows; a pool's member keeps to Open there, its pool's
   controls are in the list). Both are remembered in this browser. A device's page has its screen and buttons, its feature toggles, memory, CPU and processes, and its logs
   (copied or saved).
-  **Detach window** (at the top of the buttons beside the screen; **Open in own window** in the ⋯ menus) moves the
-  screen, its frame and its buttons into a window of their own, fitted to them, as Simulator shows each device; several
-  devices can each have one. The device's page shows a placeholder meanwhile (no second stream) with **Reattach**; the
-  window has **Reattach to main window** where Detach was, which brings the main window back in front on the device's
-  page (restored when minimized, opened again when it was closed). Closing the window gives the page its screen back too. To keep it above other windows, use the desktop's own setting (KDE: Alt+F3 › More Actions ›
-  Keep Above Others, or a window rule on its title; GNOME: Always on Top in the window menu).
   Its Simulate section sets appearance, text size, Increase Contrast, fidelity and the hardware keyboard, and erases
   or clones the device. Location sets the simulated location (as `x86sim location`): a place (latitude, longitude, or a
   map link with it), one of Apple's scenarios, or a route between places at a speed. Further folds hold Share, Web

@@ -1,8 +1,6 @@
 //! One device: its screen (js/engine.js, constructed here with the elements this renders) with its tools beside it (a
 //! toolbar: the device's hardware buttons and gestures, then this browser's tools), the paired device beside it
 //! (js/pairview.js), the Accessibility Inspector's layer over the screen, and the side panel of folds (panels.rs).
-//! In a window of its own (`float`, float.rs) only the screen, its pair and its tools, under a small header; the main
-//! window's page shows `Floated` meanwhile.
 //!
 //! The screen is a named control for assistive technology and agents: role application while the device runs (keys go
 //! to the device; Tab and Shift+Tab leave it unless Send Tab is on), an image otherwise, described by its state (Off,
@@ -105,8 +103,6 @@ pub struct View {
     /// the Accessibility Inspector's layer over the screen (panels.rs AxPanel fills it)
     pub ax: Signal<panels::AxLayer>,
     pub ax_pick: Signal<Option<(f64, f64, bool)>>,
-    /// in a window of its own (float.rs): no panels, no "Open in own window"
-    pub float: bool,
     canvas: Signal<Option<Rc<MountedData>>>,
     pointer: Signal<bool>,
     paste: Signal<bool>,
@@ -294,11 +290,12 @@ fn PowerButtons(p: Phone, pending: bool) -> Element {
 fn DeviceMenu(p: Phone) -> Element {
     let off = !p.live() && p.state != "stopping";
     let running = p.state == "running";
-    let (p1, p2, p3, p4, p5, p6) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+    let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+    let id = p.id.clone();
     let stop_first = if off { "" } else { "Stop it first" };
     rsx! {
         MenuButton { label: "More for {p.name}", class: "btn ghost icon-sm", tip: "More", side: "bottom",
-            MenuItem { onclick: move |_| crate::float::pop_out(&p6), "Open in own window" }
+            MenuItem { onclick: move |_| { let _ = api::window().open_with_url_and_target_and_features(&format!("#/phone/{}", api::enc(&id)), &format!("x86sim-{id}"), "popup,width=520,height=980"); }, "Open in own window" }
             if running { MenuItem { onclick: move |_| { spawn(crate::pages::devices::power(p1.clone(), "restart")); }, "Restart" } }
             MenuSep {}
             MenuItem { onclick: move |_| crate::pages::dialogs::open("rename", Some(p2.clone())), "Rename…" }
@@ -327,54 +324,8 @@ fn screen_word(screen: &str, state: &str, running: bool) -> &'static str {
     }
 }
 
-/// A device's page while the device is in a window of its own (float.rs): its header, and the way back
 #[component]
-pub fn Floated(id: String) -> Element {
-    let facts = use_facts(id.clone());
-    let p = facts();
-    let back = id.clone();
-    rsx! {
-        div { class: "flex h-full flex-col",
-            header { class: "flex h-12 shrink-0 items-center gap-2 border-b px-3 sm:px-4", PhoneHeader { id: id.clone() } }
-            div { class: "grid min-h-0 flex-1 place-items-center bg-zinc-100 p-8 text-center dark:bg-zinc-900",
-                div { class: "flex flex-col items-center gap-3",
-                    Icon { name: "picture-in-picture-2", class: "size-8 text-zinc-600 dark:text-zinc-400" }
-                    p { class: "text-sm font-medium", "In its own window" }
-                    div { class: "flex flex-wrap justify-center gap-2",
-                        button { class: "btn", r#type: "button", onclick: move |_| crate::float::dock(&back),
-                            Icon { name: "picture-in-picture" }
-                            "Reattach"
-                        }
-                        if let Some(p) = p {
-                            button { class: "btn outline", r#type: "button", onclick: move |_| crate::float::pop_out(&p),
-                                Icon { name: "picture-in-picture-2" }
-                                "Show window"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The header of a device's own window: its name (the page's h1) and its state (the way back is in its toolbar)
-#[component]
-fn FloatHeader(id: String) -> Element {
-    let facts = use_facts(id.clone());
-    let p = facts();
-    let name = p.as_ref().map(|p| p.name.clone()).unwrap_or(id.clone());
-    let st = p.as_ref().map(|p| p.shown_state()).unwrap_or_default();
-    rsx! {
-        div { class: "flex min-w-0 flex-1 items-center gap-2",
-            PageTitle { title: name, class: "min-w-0 truncate text-sm font-semibold" }
-            if !st.is_empty() { DeviceState { state: st, class: "shrink-0" } }
-        }
-    }
-}
-
-#[component]
-pub fn PhoneView(id: String, #[props(default)] float: bool) -> Element {
+pub fn PhoneView(id: String) -> Element {
     let h = hub();
     let control = h.control();
     let facts = use_facts(id.clone());
@@ -394,7 +345,6 @@ pub fn PhoneView(id: String, #[props(default)] float: bool) -> Element {
         front: Signal::new(String::new()),
         ax: Signal::new(panels::AxLayer::default()),
         ax_pick: Signal::new(None),
-        float,
         canvas: Signal::new(None),
         pointer: Signal::new(false),
         paste: Signal::new(false),
@@ -470,22 +420,6 @@ pub fn PhoneView(id: String, #[props(default)] float: bool) -> Element {
             e.act1("setPair", pair_view().map(|j| j.0).unwrap_or(JsValue::NULL));
         }
     });
-    // a device's own window fitted to its screen, pair and tools once they are laid out, and again when the device
-    // turns or its pair comes or goes (a size the user gives it stays until then)
-    let fit_key = use_memo(move || facts().map(|p| (p.screen.clone(), p.orientation.clone(), p.pair.and_then(|x| x.peer))));
-    use_effect(move || {
-        let key = fit_key();
-        let stage = els.read()[4].clone();
-        if !float || key.is_none() || engine().is_none() {
-            return;
-        }
-        if let Some(stage) = stage {
-            spawn(async move {
-                gloo_timers::future::TimeoutFuture::new(400).await;
-                crate::float::fit_window(&stage);
-            });
-        }
-    });
     let p = facts();
     let name = p.as_ref().map(|p| p.name.clone()).unwrap_or(id.clone());
     let running = view.running();
@@ -519,14 +453,9 @@ pub fn PhoneView(id: String, #[props(default)] float: bool) -> Element {
     rsx! {
         div { class: "flex h-full flex-col",
         // the device's own header row: back to Devices, its name (the page's h1), state, power and More
-        if float {
-            header { class: "flex h-10 shrink-0 items-center gap-2 border-b px-3", FloatHeader { id: id.clone() } }
-        } else {
-            header { class: "flex h-12 shrink-0 items-center gap-2 border-b px-3 sm:px-4", PhoneHeader { id: id.clone() } }
-        }
-        // a device's own window: the header its banner, the rest its main
-        div { class: "flex min-h-0 flex-1 flex-col lg:flex-row", role: float.then_some("main"),
-            div { class: if float { "relative flex min-h-0 min-w-0 flex-1 items-center justify-center gap-3.5 bg-zinc-100 p-2 dark:bg-zinc-900" } else { "relative flex h-[72dvh] min-h-0 min-w-0 shrink-0 items-center justify-center gap-3.5 bg-zinc-100 p-2 lg:h-auto lg:flex-1 dark:bg-zinc-900" },
+        header { class: "flex h-12 shrink-0 items-center gap-2 border-b px-3 sm:px-4", PhoneHeader { id: id.clone() } }
+        div { class: "flex min-h-0 flex-1 flex-col lg:flex-row",
+            div { class: "relative flex h-[72dvh] min-h-0 min-w-0 shrink-0 items-center justify-center gap-3.5 bg-zinc-100 p-2 lg:h-auto lg:flex-1 dark:bg-zinc-900",
                 onmounted: move |e| put(4, e),
                 if let Some(pp) = peer.clone().filter(|p| p.platform == "watchos") { PairBox { key: "{pp.id}", partner: pp, control, first: true } }
                 div { class: "screenwrap", onmounted: move |e| put(1, e),
@@ -555,30 +484,25 @@ pub fn PhoneView(id: String, #[props(default)] float: bool) -> Element {
                 if takes_keys { span { id: "{kid}", class: "sr-only", "{keys_line}" } }
                 span { class: "sr-only", role: "status", "{name} screen: {word}" }
                 if let Some(pp) = peer.clone().filter(|p| p.platform != "watchos") { PairBox { key: "{pp.id}", partner: pp, control, first: false } }
-                // a device's own window keeps its tools beside the screen at every width
-                div { class: if float { "self-center" } else { "hidden self-center sm:block" },
+                div { class: "hidden self-center sm:block",
                     ToolColumn { vertical: true, onwidth: move |w: f64| if (*tools_w.peek() - w).abs() > 0.5 { tools_w.set(w) } }
                 }
-                if !float {
-                    Tip { text: "Panels", class: "absolute right-2 bottom-2 lg:hidden",
-                        button { class: "btn outline icon-sm", r#type: "button", "aria-label": "Panels",
-                            onclick: move |_| { if let Some(s) = side.peek().clone() { spawn(async move { let _ = s.scroll_to(ScrollBehavior::Smooth).await; let _ = s.set_focus(true).await; }); } },
-                            Icon { name: "panel-right" }
-                        }
+                Tip { text: "Panels", class: "absolute right-2 bottom-2 lg:hidden",
+                    button { class: "btn outline icon-sm", r#type: "button", "aria-label": "Panels",
+                        onclick: move |_| { if let Some(s) = side.peek().clone() { spawn(async move { let _ = s.scroll_to(ScrollBehavior::Smooth).await; let _ = s.set_focus(true).await; }); } },
+                        Icon { name: "panel-right" }
                     }
                 }
             }
-            if !float { div { class: "shrink-0 border-b px-2 py-1 sm:hidden", ToolColumn { vertical: false } } }
+            div { class: "shrink-0 border-b px-2 py-1 sm:hidden", ToolColumn { vertical: false } }
             // a scroller of its own only beside the screen: stacked under it the page scrolls, and a pane with nothing
             // to scroll that still counted as one would swallow the finger or wheel (#dv-side hands no scroll on).
             // Positioned, so its sr-only text's absolute boxes scroll with it instead of making the page area taller,
             // and clipped sideways, so those past a truncated cell don't make it (or the panels) scroll sideways
-            if !float {
-                aside { id: "dv-side", "aria-label": "Device panels", tabindex: "-1",
-                    class: "relative w-full shrink-0 overflow-x-clip border-l bg-white outline-none lg:w-88 lg:overflow-y-auto dark:bg-zinc-950",
-                    onmounted: move |e| side.set(Some(e.data())),
-                    panels::SidePanels {}
-                }
+            aside { id: "dv-side", "aria-label": "Device panels", tabindex: "-1",
+                class: "relative w-full shrink-0 overflow-x-clip border-l bg-white outline-none lg:w-88 lg:overflow-y-auto dark:bg-zinc-950",
+                onmounted: move |e| side.set(Some(e.data())),
+                panels::SidePanels {}
             }
             if paste() {
                 PasteDialog {
@@ -673,8 +597,6 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
         n += 1;
         n
     };
-    // first: this device's window (detach it, or from its own window reattach it)
-    let window_i = next();
     let hw: Vec<_> = hw.into_iter().map(|t| (next(), t)).collect();
     let gestures: Vec<_> = gestures.into_iter().map(|t| (next(), t)).collect();
     let pointer_i = (control && platform == "ios" && ipad).then(&mut next);
@@ -696,16 +618,6 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
         Toolbar { label: "Device tools", vertical,
             class: if vertical { "flex flex-col items-center gap-2" } else { "flex flex-wrap items-center justify-center gap-1" },
             onresize: move |e: ResizeEvent| if let (Some(f), Ok(s)) = (onwidth, e.get_border_box_size()) { f.call(s.width) },
-            div { class: pill, role: "group", "aria-label": "Window",
-                if v.float {
-                    Tool { index: window_i, icon: "picture-in-picture", label: "Reattach to main window", tip: "Back into the hub's window; this one closes", side,
-                        onclick: move |_| crate::float::return_from_window(&v.id.peek()) }
-                } else {
-                    Tool { index: window_i, icon: "picture-in-picture-2", label: "Detach window", tip: "The screen and its buttons in a window of their own", side,
-                        onclick: move |_| if let Some(p) = v.facts.peek().clone() { crate::float::pop_out(&p) } }
-                }
-            }
-            if !vertical { div { class: sep, "aria-hidden": "true" } }
             if device_group {
                 div { class: pill, role: "group", "aria-label": "Device buttons",
                     for (i, (k, icon, label, msg)) in hw {
