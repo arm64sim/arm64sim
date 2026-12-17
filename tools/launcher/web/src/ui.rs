@@ -156,9 +156,6 @@ pub struct TipReq {
     pub text: String,
     pub side: &'static str,
     pub at: (f64, f64, f64, f64),
-    /// wrapped to this width (TipBox: it fits nowhere at its own), at spaces only (`true`) or also inside a word too
-    /// wide for it
-    pub wrap: Option<(f64, bool)>,
 }
 
 pub static TIP: GlobalSignal<Option<TipReq>> = Signal::global(|| None);
@@ -200,7 +197,7 @@ pub fn Tip(#[props(into)] text: String, #[props(default)] side: &'static str, #[
             let Some(m) = me.peek().clone() else { return };
             let Ok(r) = m.get_client_rect().await else { return };
             if *mine.peek() == n {
-                *TIP.write() = Some(TipReq { n, text, side, at: (r.origin.x, r.origin.y, r.size.width, r.size.height), wrap: None });
+                *TIP.write() = Some(TipReq { n, text, side, at: (r.origin.x, r.origin.y, r.size.width, r.size.height) });
             }
         });
     };
@@ -263,50 +260,19 @@ fn screens() -> Vec<(f64, f64, f64, f64)> {
         .collect()
 }
 
-const TIP_GAP: f64 = 6.0;
-const TIP_EDGE: f64 = 8.0;
-
-/// The free stretch of the row `y0`..`y1` around `x`, from the window's edges or the nearest screens left and right
-/// of `x` (empty when a screen covers `x`)
-fn free_x(x: f64, (y0, y1): (f64, f64), vw: f64, screens: &[(f64, f64, f64, f64)]) -> (f64, f64) {
-    screens.iter().filter(|s| s.1 < y1 && y0 < s.1 + s.3).fold((TIP_EDGE, vw - TIP_EDGE), |(lo, hi), s| {
-        if s.0 + s.2 <= x {
-            (lo.max(s.0 + s.2), hi)
-        } else if s.0 >= x {
-            (lo, hi.min(s.0))
-        } else {
-            (x, x)
-        }
-    })
-}
-
-/// The widest a tooltip can be beside an element at `t` without covering a screen: the free stretch of the element's
-/// row. One that fits nowhere at its own width wraps to it (a tool column between a screen and the window's edge)
-pub fn room(t: (f64, f64, f64, f64), vw: f64, screens: &[(f64, f64, f64, f64)]) -> f64 {
-    let (lo, hi) = free_x(t.0 + t.2 / 2.0, (t.1, t.1 + t.3), vw, screens);
-    hi - lo
-}
-
 /// Where a tooltip of size `(w, h)` goes for an element at `t` in a `vw` × `vh` window: on its preferred side, else
-/// another one, inside the window, never over a `screen` (above or below the element it moves sideways off one),
-/// over the element itself only when nothing else is free.
+/// another one, inside the window, never over a `screen`, over the element itself only when nothing else is free.
 pub fn place(t: (f64, f64, f64, f64), (w, h): (f64, f64), (vw, vh): (f64, f64), side: &str, screens: &[(f64, f64, f64, f64)]) -> Option<(f64, f64)> {
-    const GAP: f64 = TIP_GAP;
-    const EDGE: f64 = TIP_EDGE;
+    const GAP: f64 = 6.0;
+    const EDGE: f64 = 8.0;
     let hits = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
     let cx = |x: f64| x.max(EDGE).min((vw - EDGE - w).max(EDGE));
     let cy = |y: f64| y.max(EDGE).min((vh - EDGE - h).max(EDGE));
     let (tx, ty, tw, th) = t;
-    // above or below: centred on the element, moved along its row's free stretch when a screen is in the way
-    let along = |y: f64| {
-        let x = tx + tw / 2.0 - w / 2.0;
-        let (lo, hi) = free_x(tx + tw / 2.0, (y, y + h), vw, screens);
-        if hi - lo >= w { x.max(lo).min(hi - w) } else { x }
-    };
     let at = |s: &str| -> Option<(f64, f64, f64, f64)> {
         let (x, y, fits) = match s {
-            "top" => (along(ty - GAP - h), ty - GAP - h, ty - GAP - h >= EDGE),
-            "bottom" => (along(ty + th + GAP), ty + th + GAP, ty + th + GAP + h <= vh - EDGE),
+            "top" => (tx + tw / 2.0 - w / 2.0, ty - GAP - h, ty - GAP - h >= EDGE),
+            "bottom" => (tx + tw / 2.0 - w / 2.0, ty + th + GAP, ty + th + GAP + h <= vh - EDGE),
             "left" => (tx - GAP - w, ty + th / 2.0 - h / 2.0, tx - GAP - w >= EDGE),
             _ => (tx + tw + GAP, ty + th / 2.0 - h / 2.0, tx + tw + GAP + w <= vw - EDGE),
         };
@@ -327,13 +293,7 @@ pub fn place(t: (f64, f64, f64, f64), (w, h): (f64, f64), (vw, vh): (f64, f64), 
 pub fn TipLayer() -> Element {
     let req = TIP.read().clone();
     let Some(req) = req else { return rsx! {} };
-    // a keyed list of one: a new key (another tooltip, or this one wrapped) is a new box, measured again (Dioxus diffs a
-    // lone root by its template, not its key)
-    rsx! {
-        for req in [req] {
-            TipBox { key: "{req.n}-{req.wrap:?}", req }
-        }
-    }
+    rsx! { TipBox { key: "{req.n}", req } }
 }
 
 #[component]
@@ -363,44 +323,21 @@ fn TipBox(req: TipReq) -> Element {
         Some((x, y)) => (format!("{x}px"), format!("{y}px"), "visible"),
         None => ("0px".into(), "0px".into(), "hidden"),
     };
-    let (side, at, wrap) = (req.side, req.at, req.wrap);
-    let max_w = wrap.map(|(w, _)| w).unwrap_or((vw - 16.0).min(320.0));
-    let class = match wrap {
-        Some((_, true)) => "tip words",
-        Some((_, false)) => "tip split",
-        None => "tip",
-    };
-    let again = req.clone();
+    let side = req.side;
+    let at = req.at;
     rsx! {
         // the text is already the description of what it explains (Tip): not read twice
-        div { id: "x86sim-tip", class, role: "tooltip", "aria-hidden": "true",
-            left, top, visibility: vis, max_width: "{max_w}px",
+        div { id: "x86sim-tip", class: "tip", role: "tooltip", "aria-hidden": "true",
+            left, top, visibility: vis, max_width: "{(vw - 16.0).min(320.0)}px",
             onmouseenter: move |_| *TIP_HOVER.write() = true,
             onmouseleave: move |_| { *TIP_HOVER.write() = false; *TIP.write() = None; },
             onmounted: move |e| {
-                let el: web_sys::Element = e.as_web_event();
-                let req = again.clone();
                 spawn(async move {
                     let Ok(r) = e.data().get_client_rect().await else { return };
-                    let scr = screens();
-                    // wrapped at spaces only: a word wider than the room sticks out, so it doesn't fit
-                    let fits = el.scroll_width() <= el.client_width();
-                    match place(at, (r.size.width, r.size.height), (vw, vh), side, &scr).filter(|_| fits) {
+                    match place(at, (r.size.width, r.size.height), (vw, vh), side, &screens()) {
                         Some(p) => pos.set(Some(p)),
-                        None => {
-                            if !TIP.peek().as_ref().is_some_and(|t| t.n == req.n) {
-                                return;
-                            }
-                            // nowhere free of a screen at its own width: once more, wrapped to the room beside its element
-                            // at spaces, then also inside a word too wide for it; still nowhere: no tooltip
-                            let w = room(at, vw, &scr).floor();
-                            let next = match wrap {
-                                None => (w < r.size.width).then_some((w, true)),
-                                Some((w, true)) if !fits => Some((w, false)),
-                                _ => None,
-                            };
-                            *TIP.write() = next.map(|wrap| TipReq { wrap: Some(wrap), ..req });
-                        }
+                        // nowhere free of a screen: no tooltip
+                        None => *TIP.write() = None,
                     }
                 });
             },
