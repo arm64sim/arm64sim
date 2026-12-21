@@ -41,13 +41,35 @@ the device's next start.
 | `cpu_quota` | `X86SIM_CPU_QUOTA` | none | `CPUQuota`, e.g. `400%` = four cores |
 | `cpu_weight` | `X86SIM_CPU_WEIGHT` | `40` | `CPUWeight` (desktop apps: 100) |
 | `io_max` | `X86SIM_IO_MAX` | `40M` | `IOReadBandwidthMax` / `IOWriteBandwidthMax` (`0`: no scope at all) |
-| (host-wide only) | `X86SIM_IO_BOOT_MAX` | (unset: off) | opt-in: the same caps while the phone boots, until its home screen (e.g. `400M`; never less than `X86SIM_IO_MAX`), then `X86SIM_IO_MAX`. A cold boot reaches home ~3x sooner but can take most of the disk meanwhile. One boot: `X86SIM_IO_BOOT_MAX=400M x86sim start PHONE` |
+| (host-wide only) | `X86SIM_IO_BOOT_MAX` | `400M` on a host with no desktop session, else unset (off) | the same caps while the phone boots, until its home screen (never less than `X86SIM_IO_MAX`), then `X86SIM_IO_MAX`. Headless (no graphical logind session of the user, no `DISPLAY` / `WAYLAND_DISPLAY`): on by default, as there is no desktop for the steady cap to keep responsive; set it empty to keep boots at `X86SIM_IO_MAX`. With a desktop: opt-in, as a boot can then take most of the disk for its seconds. One boot: `X86SIM_IO_BOOT_MAX=400M x86sim start PHONE`. See [Boot disk cap](#boot-disk-cap) |
 | `io_iops` | `X86SIM_IO_IOPS` | `4000` | `IOReadIOPSMax` |
+| (host-wide only) | `X86SIM_IO_TEST_MAX`, `X86SIM_IO_TEST_IOPS` | `400M`, `40000` | the caps while a UI test runs on the phone (see [UI tests](#ui-tests)); the phone's own cap when it is higher; empty: that cap stays |
 | | `X86SIM_IO_DEV` | the device under the checkout (`df`) | The block device the two I/O limits name |
 
 Set them with `x86sim limits device NAME cpu_quota=400% mem_max=6G` (empty value: the default), the MCP `sim_limits`
 tool, or the device page's **Limits** fold in the web hub. A variable in the environment of the process that boots the
 device wins over the device's setting.
+
+The disk caps also apply to a running phone's page faults. While the host keeps its page cache, those are few; when
+the host keeps evicting it (memory reclaim with free memory left, e.g. after fragmentation), each app launch reads its
+code back from disk (1.5-3 GB for a cold Settings launch) at the cap: 40 s to minutes at the defaults.
+
+### UI tests
+
+An app a UI test launches (`XCUIApplication.launch()`, WebDriverAgent's sessions) has testmanagerd's 30 s, after which
+the test gets "Timed out attempting to launch app" (XCTDaemonErrorDomain 5, [TESTING.md](TESTING.md), Appium and
+WebDriverAgent). A cold launch at the default caps took 19, 45 and 84 s and then hung; at `400M` / `40000` IOPS,
+11-13 s. So while a UI test runs on a phone (`x86sim test`, also `--ui-test-runner` and the `xcodebuild` stand-in's
+`test-without-building`, the MCP `xctest_run` tool, every shard and clone of a sharded run), its scope gets
+`X86SIM_IO_TEST_MAX` and `X86SIM_IO_TEST_IOPS` (default `400M`, `40000`), each only where it is above the phone's
+own cap, and then the phone's own caps again (core `boot::container::lift_io`; `x86sim test` says it in a line).
+The other phones keep theirs. The caps go back when the last runner on the phone ends: a `flock` on the runner's
+per-phone lock (`<device>/data/tmp/x86sim-xctest`, which jetsam also reads) waits for that, so a run that fails,
+times out or is killed (also with SIGKILL) puts them back too, and a phone's next start begins at its own caps
+anyway. An empty value keeps that cap during tests: `X86SIM_IO_TEST_MAX= X86SIM_IO_TEST_IOPS= x86sim test ...`.
+
+Apple's simulator caps no disk, so this only narrows a difference x86Sim makes: the cap keeps a phone's page faults
+off the desktop, and a UI test needs app launches within testmanagerd's limit more than the desktop needs the disk.
 
 Check what a running device got: `systemctl --user show x86sim-<pid>.scope -p MemoryMax -p CPUQuotaPerSecUSec`
 (the scope's name is in `systemctl --user list-units 'x86sim-*'`).
@@ -64,6 +86,21 @@ memory or the scope reached its `mem_max` (core `oom.rs`; the answer is kept in 
 
 Without a systemd user manager (no systemd, an ssh / container / `sudo -u` session) there is no scope: the per-device
 caps and `X86SIM_TOTAL_MEM_MAX` are not applied (a warning says so); the host-wide boot checks still are.
+
+### Boot disk cap
+
+Measured with an iPhone 17 Pro, iOS 27.2 (NVMe; a host whose page cache stayed under 2.6 GB with 18 GB free, so a
+boot re-read what reclaim took back), three boots each, interleaved; "cold": the phone's own files dropped from the
+page cache first:
+
+| Boot | steady cap (40M) | `X86SIM_IO_BOOT_MAX=400M` |
+|------|------------------|---------------------------|
+| cold | no home after 900 s, 3 of 3 (37-38 GB read) | 33.9, 23.7, 22.0 s (median 23.7; 3.1-4.7 GB read) |
+| warm | 26.5 s, then no home after 900 s twice | 24.0, 24.1, 19.4 s (median 24.0) |
+
+A second phone already running (its home screen swiped, 12 s windows, 9 each) kept its frame times while the other
+booted: frame gap p50 / p90 16.9 / 25.1 ms idle, 16.7 / 24.7 ms during a capped boot, 16.7 / 25.0 ms during a 400M
+boot. On a host with page cache to spare the gain is smaller (#592: a cold boot 88 s at 40M, 19 s uncapped).
 
 ## Many devices on one host
 
@@ -97,6 +134,14 @@ ksmd scans 1000 pages every 20 ms while devices boot. Once they are up, little o
 scan keeps merging going for about a tenth of ksmd's CPU (not measured on x86Sim's own hosts yet). `pool up` slows it after the last boot
 when it may write the setting, and otherwise says to run `x86sim pool ksm idle` (sudo); `pool ksm boot` sets 1000 again.
 `X86SIM_KSM_IDLE_SCAN` changes the idle rate.
+
+**Idle pool members.** A device at its home screen that nobody uses still takes about a tenth of a core (0.11 measured
+on an iPhone 17 Pro, iOS 27.2, 2026-12-17): its timers and its services' polls. A pool freezes its free members (the
+scope's cgroup freezer, as `x86sim pause`; no root): 0.000 cores while frozen, the memory kept, thawed by a take in
+about 0.1 s ([USAGE.md](USAGE.md#device-pool), `pool up --freeze off` to keep them running). Time goes on while a
+device is frozen: at the thaw its clock reads the real time, so timers that came due meanwhile fire at once and an
+app sees the jump, as after a Mac's sleep. A frozen member still counts as running for the device limit and its memory;
+a boot that waits for room may still have it stopped (it is thawed first).
 
 ## At a limit
 

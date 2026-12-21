@@ -864,9 +864,14 @@ pub fn device_ring(dev: &Dev) -> PathBuf {
 
 /// The newest frame as an RGB PNG at `out` (simctl io screenshot)
 pub fn screenshot(ring: &Path, out: &Path) -> Result<()> {
+    std::fs::write(out, screenshot_png(ring)?).with_context(|| format!("x86sim io screenshot: {}", out.display()))
+}
+
+/// The newest frame of the ring as a PNG
+pub fn screenshot_png(ring: &Path) -> Result<Vec<u8>> {
     let f = crate::ring::Ring::new(ring).latest().with_context(|| format!("x86sim io screenshot: no frames in {} (is the device booted?)", ring.display()))?;
     anyhow::ensure!(f.stride as usize >= f.w as usize * 4, "x86sim io screenshot: stride {} < width*4 {}", f.stride, f.w * 4);
-    std::fs::write(out, f.png(0)?).with_context(|| format!("x86sim io screenshot: {}", out.display()))
+    f.png(0)
 }
 
 /// io recordVideo's settings
@@ -1043,10 +1048,12 @@ pub fn spawn(dev: &Dev, prog: &str, args: &[String], env: &Map<String, Value>, t
 
 /// simctl's answer for a command that needs the device booted, when it is not: SimError 405, exit 149
 pub fn need_booted(dev: &Dev) -> Result<()> {
-    if crate::devlife::running(&crate::devlife::realpath(&dev.dir)) {
+    let real = crate::devlife::realpath(&dev.dir);
+    if crate::devlife::running(&real) {
         return Ok(());
     }
-    Err(sim_error("com.apple.CoreSimulator.SimError", 405, &["Unable to lookup in current state: Shutdown"], None))
+    let state = if crate::boot::booting(&real) { "Booting" } else { "Shutdown" };
+    Err(sim_error("com.apple.CoreSimulator.SimError", 405, &[&format!("Unable to lookup in current state: {state}")], None))
 }
 
 /// A value as Foundation's -[NSDictionary description] prints it (simctl appinfo / listapps / monitor): old-style

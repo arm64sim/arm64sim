@@ -21,14 +21,15 @@ if(X86SIM_JIT_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND X86SIM_LLD)
 endif()
 add_subdirectory(${DYNARMIC_SRC} dynarmic EXCLUDE_FROM_ALL)
 add_executable(a64hugecopy a64hugecopy.c)
-add_library(arm64jit SHARED host.cpp jit.cpp boundary.cpp handlers.cpp malloc.cpp objc.cpp gheap.cpp signals.cpp fp16.cpp stubdylib.cpp jitcache.cpp dyldsim.cpp guestlibc.cpp swiftconf.cpp swiftscan.cpp astc.cpp lzfse.cpp gdbstub.cpp prof.cpp xnulog.cpp callconv.S)
+add_library(arm64jit SHARED host.cpp atlas.cpp jit.cpp boundary.cpp handlers.cpp malloc.cpp objc.cpp gheap.cpp signals.cpp fp16.cpp stubdylib.cpp jitcache.cpp dyldsim.cpp guestlibc.cpp swiftconf.cpp swiftscan.cpp astc.cpp lzfse.cpp gdbstub.cpp prof.cpp xnulog.cpp callconv.S)
 target_compile_options(arm64jit PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2 -mcx16 -Wall -fvisibility=hidden>)
 target_link_options(arm64jit PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined)
 target_link_libraries(arm64jit PRIVATE dynarmic fmt::fmt pthread)  # fmt: jit.cpp's replacement of mcl's assert handler
 # Speed 31: ARM's astc-encoder (third_party/astcenc, Apache-2.0) for the native libate ASTC decode (astc.cpp)
 file(GLOB ASTCENC_SRC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/astcenc/astcenc_*.cpp)
 add_library(astcenc_x86sim STATIC ${ASTCENC_SRC})
-# decode only (astc.cpp makes its contexts with ASTCENC_FLG_DECOMPRESS_ONLY): the encoder is not compiled
+# decode only (astc.cpp makes its contexts with ASTCENC_FLG_DECOMPRESS_ONLY), SSE4.1 only: the encoder and the other SIMD
+# back ends aren't vendored (third_party/astcenc/README.x86sim)
 target_compile_definitions(astcenc_x86sim PUBLIC ASTCENC_DECOMPRESS_ONLY PRIVATE ASTCENC_SSE=41 ASTCENC_AVX=0 ASTCENC_POPCNT=1 ASTCENC_F16C=0 ASTCENC_NEON=0 ASTCENC_SVE=0)
 target_compile_options(astcenc_x86sim PRIVATE -O2 -msse4.1 -mpopcnt -fvisibility=hidden -w)
 target_link_libraries(arm64jit PRIVATE astcenc_x86sim)

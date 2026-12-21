@@ -32,7 +32,7 @@ jpeg-encoder = "0.7"
 qrcode = { version = "0.14", default-features = false }
 # the virtual camera's QR reader (services/simcam.rs: AVCaptureMetadataOutput's codes, read from the frames on the host)
 rqrr = { version = "0.11", default-features = false }
-sha1_smol = "1"
+sha1 = "0.10"
 # Share audio: Opus (libopus built from source by audiopus_sys and linked statically; tools/launcher/.cargo/config.toml
 # keeps it off the host's pkg-config and lets its CMake build under CMake 4)
 opus = "0.3"
@@ -47,17 +47,18 @@ sha2 = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 base64 = "0.23"
 flate2 = "1"
-# Xcode's 3D device models (devicemodel.rs): Apple's .usdz read from the user's own Xcode.xip (never shipped); a pure Rust
-# USD reader and the package's zip (the web page decodes the textures itself)
-openusd = "0.9"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+# Xcode's 3D device models (devicemodel.rs): Apple's .usdz read from the user's own Xcode.xip (never shipped) by
+# devicemodel/usd.rs; LZ4 (block decoding only) for its crate layers, and the package's zip (the web page decodes the
+# textures itself)
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-decode"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Unicode normalization: names in the Files app's storage matched in any form (documents.rs), labels compared
 # composed (ax.rs: Foundation hands file names out decomposed)
 unicode-normalization = "0.1"
 # x86sim dev convert: asset symbol names as Swift reads Unicode (letters, numbers, marks, unassigned code points)
 unicode-general-category = "1"
 # x86sim env --file ENV.toml (simenv.rs)
-toml = { version = "1", default-features = false, features = ["std", "parse", "serde", "preserve_order"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde", "display", "preserve_order"] }
 # property lists (binary or XML): device preferences, app bundles, Web Inspector messages
 plist = { version = "1", default-features = false, features = ["serde"] }
 # Xcode.xip and its packages (xip.rs): the xar table of contents (the XML reader plist already uses)

@@ -18,7 +18,7 @@
 //! external tools' versions in tools/dev/pins.toml (pins.rs).
 //!
 //!   - project.rs: what kind of project a directory is; build/: building it (every kind);
-//!   - the SDK tools Swift Build runs: ib/ (ibtool), momc.rs, coremlc/, xcstrings.rs (with py.rs, pyplist.rs, xmltree.rs);
+//!   - the SDK tools Swift Build runs: ib/ (ibtool), momc.rs, coremlc/, exutil.rs, xcstrings.rs (with py.rs, pyplist.rs, xmltree.rs);
 //!   - pbxproj.rs, xcproj.rs (Xcode 27's project.xcproj as a project.pbxproj), xcbuild/ (the CocoaPods workspace builder), shims.rs (the PATH shims), xcodebuild/, xcrun.rs.
 use crate::aot::{repo_root, scratch};
 use crate::instance::Instance;
@@ -35,6 +35,7 @@ pub mod build;
 pub mod convert;
 pub mod coremlc;
 pub mod device;
+pub mod exutil;
 pub mod flutter;
 pub mod glob;
 pub mod ib;
@@ -65,8 +66,8 @@ pub mod xcstrings;
 pub mod xmltree;
 
 pub use project::{Kind, Project};
-pub use setup::job::{cancel_job, job, start_job, tail_bytes, Job};
-pub use setup::{install_swift, run_installer, setup_lldb, swift_url, verify};
+pub use setup::job::{cancel_job, job, start_job, tail_bytes};
+pub use setup::{install_swift, run_installer, setup_lldb, verify};
 pub use status::{status, Piece, Status};
 
 /// The Swift x86Sim installs when there is none: 6.4 matches Xcode 27's SDK. x86Sim's swift-frontend (pins.toml

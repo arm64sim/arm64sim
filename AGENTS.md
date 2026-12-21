@@ -95,6 +95,17 @@ Do not "fix" these by building or committing them; each is deliberate.
 - **Put code in the layer that owns the job,** not where the symptom shows. Examples: Metal translation and ordering
   belong in `external/metal2vulkan`'s runtime, not `linux/mtlvk`; per-phone services never take host-wide locks or
   write host-wide state.
+- **Keep the code lean.** Leave the tree smaller than you found it where you can, without dropping a feature or
+  Apple parity:
+  - **Dependencies:** before adding one, or when one is used only for a small part, bring in just that part (its
+    license credited in `NOTICE`) instead of the whole crate or library. If two dependencies do the same job, keep one.
+  - **Never hand-roll crypto, signing or security-sensitive parsing:** those stay in a maintained, reviewed dependency.
+  - **Remove dead code you find** (unused items, fields, scripts, probes, committed binaries nothing builds or names)
+    instead of leaving it (in a pull request of its own when it is unrelated to yours); git history keeps it.
+  - **Add a test only when it guards real behaviour:** Apple parity (goldens, `ref-mac.sh`), a regression, a contract
+    (a JSON schema, a CLI's exit codes). Not getters, std, or what the compiler already checks.
+  Why: every line, dependency and test is something the next person must read, build and keep working; whole crates
+  pulled in for one function and code nobody calls cost build time and review time and hide the code that matters.
 - **Keep one change per pull request.**
 - **Fill in the pull request template** (`.github/pull_request_template.md`) completely: what and why, fit, tested,
   docs, AI credit.
@@ -115,7 +126,7 @@ Paths are relative to `tools/launcher/core/src` (written "core/") unless they st
 | Hub, server side | core/`share/` (`server.rs`, `video.rs`, `ws.rs`), core/`share/hub/` (settings, AOT page, account) | Hub routes; they call core modules |
 | Hub, web page | `tools/launcher/web` (Dioxus → wasm; API types in `web/hubapi`), built by `build/web.sh` into core/`share/dist` | UI only. Follow `.claude/skills/hub-ui` |
 | Guest-side code | `host/<name>/` (simshim, simfb, indigohid, simhid, openurl, metalhostd+vkmtl, iosurfaced, simax, simnet, simaudio, simbridge, simhost, ...) | Mach-O that runs in the simulator or in Darling. Binaries are committed under `host/<name>/arm64*/` and are only ever made by `build/mac-build-arm64-shims.sh` (simhost: `mac-build-simhost.sh`, diag: `mac-build-diag.sh`). These scripts **run on Linux** despite their names (`build/mac-env.sh` → `linux-env.sh`). Never commit a hand-built binary |
-| Native Linux pieces | `linux/arm64jit` (libarm64jit, a64hugecopy; `install.sh`), `linux/mtlvk` (Metal command server, `make mtlvk`) | JIT and GPU host processes |
+| Native Linux pieces | `linux/arm64jit` (libarm64jit, a64hugecopy; core `arm64jit.rs`: `x86sim build arm64jit`), `linux/mtlvk` (Metal command server, `make mtlvk`) | JIT and GPU host processes |
 | Submodules | `external/darling`, `external/dynarmic`, `external/metal2vulkan` (branch `x86sim` of each fork) | A fix to their code goes into the fork (docs/REPOS.md has the push order). Example: a Metal translation or command-ordering fix belongs in metal2vulkan's runtime, not as a workaround in `linux/mtlvk` |
 | Configuration | `cli/lib/config.sh` (the one implementation) → core/`config.rs` (`config::get`, `load`, `apply`) | Every `X86SIM_*` setting. Rust never re-implements the defaults |
 | Build scripts | `build/` (`linux-env.sh`, `linux-swiftc.sh`, `linux-metal.sh`, `linux-bin/`, `sdk/`, `release/`), `Makefile` | Everything builds on Linux (rule 1) |
@@ -214,9 +225,11 @@ When you review a pull request (yours or anyone's), in this order:
    the purpose clear and worth it, and is it in `docs/PARITY.md` (section 6)?
 2. **Fit:** for each new function, type, knob, module or binary, find what already does that job and its
    canonical home (section 8). Duplicates and wrong layers are findings; when salvaging, move or dedupe them.
-3. **Security:** process kills by pattern or the wrong PID namespace, privilege, `unsafe`, parsing of untrusted input,
+3. **Lean (section 7):** a new dependency where a small part would do, two dependencies for one job, dead code left
+   behind or added, and tests that guard nothing are findings.
+4. **Security:** process kills by pattern or the wrong PID namespace, privilege, `unsafe`, parsing of untrusted input,
    paths, downloads without pins, binaries not built by the project's scripts.
-4. **Test for real** with x86Sim's own tools, before and after (a phone, a build, `x86sim test`), not only CI.
-5. **Docs:** workarounds in `docs/WORKAROUNDS.md`, knobs documented, the user-facing docs updated.
-6. **Large or broad changes** (a new knob, module, service, committed binary or file format, a boot, jetsam or pool
+5. **Test for real** with x86Sim's own tools, before and after (a phone, a build, `x86sim test`), not only CI.
+6. **Docs:** workarounds in `docs/WORKAROUNDS.md`, knobs documented, the user-facing docs updated.
+7. **Large or broad changes** (a new knob, module, service, committed binary or file format, a boot, jetsam or pool
    behaviour change, anything every phone or build runs) go to the maintainer before merging.

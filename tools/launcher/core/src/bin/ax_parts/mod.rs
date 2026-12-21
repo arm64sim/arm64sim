@@ -146,6 +146,15 @@ fn run(mut args: Vec<String>) -> Result<()> {
             print!("{}", o.text());
         }
     };
+    // x86sim flow record: this command as the MCP call it is (x86sim_core::flow::record_step), kept once it succeeded
+    let recorded = if x86sim_core::flow::recording(&inst.dir) {
+        let conds = serde_json::json!({"label": xlabel, "value": xvalue, "contains": xcontains, "count": xcount.as_deref().and_then(|c| c.parse::<i64>().ok()),
+                                       "enabled": enabled, "selected": selected, "focused": focused});
+        let o = CliOpts { ms: ms.clone(), at: at.clone(), dir: dir.clone(), timeout: timeout.clone(), into: into.clone(), submit_tap: submit_tap.clone(), hold: hold.clone(), conds, gone, clear, submit, keys, append, kill, kdown, kup };
+        cli_step(&cmd, &args, &rest, &o)
+    } else {
+        None
+    };
     match cmd.as_str() {
         "snapshot" | "snap" | "ss" => {
             let prev = ax::last(&inst);
@@ -205,13 +214,9 @@ fn run(mut args: Vec<String>) -> Result<()> {
         }
         "find" => {
             need("a target")?;
-            let s = ax::snapshot(&inst, SnapOpts { all, ..Default::default() })?;
-            let hits = ax::find_all(&s, &ax::parse_target(&rest));
-            if hits.is_empty() {
-                bail!("nothing matches {rest:?}");
-            }
+            let (hits, s) = ax::find_elements(&inst, &rest, all, ocr)?;
             if json {
-                x86sim_core::json::print(&ax::Found { phone: inst.name.clone(), elements: hits.into_iter().cloned().collect(), ..Default::default() })?;
+                x86sim_core::json::print(&ax::Found { phone: inst.name.clone(), elements: hits, ..Default::default() })?;
             } else {
                 for e in hits {
                     println!("{}  [{} {}]", e.line(s.screen), e.layer, e.app);
@@ -266,9 +271,8 @@ fn run(mut args: Vec<String>) -> Result<()> {
             print(ax::scroll(&inst, &d, amount, at.as_deref(), after)?)
         }
         "swipe" => {
-            let n: Vec<f64> = args.iter().filter_map(|a| a.parse().ok()).collect();
-            if n.len() >= 4 {
-                print(ax::swipe(&inst, (n[0], n[1]), (n[2], n[3]), n.get(4).map(|m| *m as u64).unwrap_or(250), after)?)
+            if let Some((from, to, dur)) = parse_swipe_points(&args) {
+                print(ax::swipe(&inst, from, to, dur, after)?)
             } else {
                 print(ax::swipe_dir(&inst, args.first().map(|s| s.as_str()).unwrap_or("up"), after)?)
             }
@@ -286,6 +290,10 @@ fn run(mut args: Vec<String>) -> Result<()> {
             let dflt = if cmd == "expect" { 0.0 } else { 20.0 };
             let t = Duration::from_secs_f64(timeout.and_then(|t| t.parse().ok()).unwrap_or(dflt));
             print(x86sim_core::axact::expect(&inst, &rest, &x, t)?)
+        }
+        "wait-still" => {
+            let max = args.first().map(|s| s.parse::<f64>().map_err(|_| anyhow!("wait still [SECONDS]: a number, not {s:?}"))).transpose()?.unwrap_or(10.0);
+            print(ax::wait_still(&inst, Duration::from_secs_f64(max.clamp(0.0, 600.0)), After::parse(after_s.as_deref().or(Some("none")))))
         }
         "wait-for" | "waitfor" => {
             need("a target")?;
@@ -350,9 +358,9 @@ fn run(mut args: Vec<String>) -> Result<()> {
             let mut listing = String::new();
             let (png, w, h) = match (&target_opt, marks) {
                 (Some(t), _) => {
-                    let (p, w, h, e) = x86sim_core::marks::element_shot(&inst, t, div)?;
-                    listing = format!("{}\n", e.line((w as f64, h as f64)));
-                    (p, w, h)
+                    let s = x86sim_core::marks::element_shot(&inst, t, div)?;
+                    listing = format!("crop ({:.0},{:.0} {:.0}x{:.0} pt, {:.2}x)\n{}\n", s.crop[0], s.crop[1], s.crop[2], s.crop[3], s.scale, s.el.line(s.screen));
+                    (s.png, s.w, s.h)
                 }
                 (None, Some(m)) => {
                     let (p, w, h, n, snap) = x86sim_core::marks::marked(&inst, m, div, ocr)?;
@@ -368,5 +376,97 @@ fn run(mut args: Vec<String>) -> Result<()> {
         }
         o => bail!("unknown command {o} (x86sim help)"),
     }
+    if let Some((tool, a)) = recorded {
+        x86sim_core::flow::record_step(&inst.dir, tool, &a);
+    }
     Ok(())
+}
+
+/// The options an agent command was given, for [`cli_step`]
+struct CliOpts {
+    ms: Option<String>,
+    at: Option<String>,
+    dir: Option<String>,
+    timeout: Option<String>,
+    into: Option<String>,
+    submit_tap: Option<String>,
+    hold: Option<String>,
+    conds: serde_json::Value,
+    gone: bool,
+    clear: bool,
+    submit: bool,
+    keys: bool,
+    append: bool,
+    kill: bool,
+    kdown: bool,
+    kup: bool,
+}
+
+/// An agent command as the MCP call that does the same (tool, arguments): what `x86sim flow record` keeps of it.
+/// None for commands that are no step (snapshot, find, inspect, ...)
+fn cli_step(cmd: &str, args: &[String], rest: &str, o: &CliOpts) -> Option<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    let num = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<f64>().ok());
+    let arg = |i: usize| args.get(i).cloned();
+    let on = |b: bool| b.then_some(true);
+    let with = |mut v: serde_json::Value, extra: &serde_json::Value| {
+        if let (Some(m), Some(x)) = (v.as_object_mut(), extra.as_object()) {
+            m.extend(x.clone());
+        }
+        v
+    };
+    Some(match cmd {
+        "tap" => ("tap", json!({"target": rest})),
+        "long-press" | "longpress" => ("long_press", json!({"target": rest, "ms": num(&o.ms)})),
+        "type" => ("type", json!({"text": rest, "target": o.into, "clear": on(o.clear), "submit": on(o.submit), "keys": on(o.keys)})),
+        "fill" => {
+            let fields: Vec<_> = args.iter().filter_map(|a| a.split_once('=')).map(|(t, v)| json!({"target": t, "text": v, "clear": o.append.then_some(false)})).collect();
+            let submit = o.submit_tap.clone().map(serde_json::Value::String).or(on(o.submit).map(serde_json::Value::Bool));
+            ("fill", json!({"fields": fields, "submit": submit}))
+        }
+        "drag" => ("drag", json!({"from": arg(0), "to": arg(1), "hold_ms": num(&o.hold), "ms": num(&o.ms)})),
+        "set-value" | "setvalue" if args.len() >= 2 => ("set_value", json!({"target": args[0], "value": args[1..].join(" ")})),
+        "key" => ("key", json!({"key": rest, "action": if o.kdown { Some("down") } else if o.kup { Some("up") } else { None }, "hold_ms": num(&o.ms)})),
+        "scroll" => ("scroll", json!({"direction": arg(0).unwrap_or_else(|| "down".into()), "amount": args.get(1).and_then(|a| a.parse::<f64>().ok()), "target": o.at})),
+        "swipe" => match parse_swipe_points(args) {
+            Some(((x1, y1), (x2, y2), ms)) => ("swipe", json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "ms": ms})),
+            None => ("swipe", json!({"direction": arg(0).unwrap_or_else(|| "up".into())})),
+        },
+        "scroll-to" | "scrollto" => ("scroll_to", json!({"target": rest, "direction": o.dir})),
+        "expect" => ("expect", with(json!({"target": rest, "exists": o.gone.then_some(false), "timeout": num(&o.timeout)}), &o.conds)),
+        "wait-for" | "waitfor" => ("wait_for", with(json!({"target": rest, "gone": on(o.gone), "timeout": num(&o.timeout)}), &o.conds)),
+        "wait-still" => ("wait", json!({"still": true, "seconds": args.first().and_then(|a| a.parse::<f64>().ok())})),
+        "press" => ("press", json!({"button": arg(0), "ms": args.get(1).and_then(|m| m.parse::<u64>().ok())})),
+        "open" => ("open_url", json!({"url": rest})),
+        "launch" => ("app_launch", json!({"bundle_id": arg(0), "args": (args.len() > 1).then(|| args[1..].to_vec())})),
+        "terminate" if !o.kill => ("app_terminate", json!({"bundle_id": rest})),
+        _ => return None,
+    })
+}
+
+/// Parses point-based `swipe` arguments: either `"X1,Y1" "X2,Y2" [MS]` (upright points, matching `tap "X,Y"` and
+/// `drag`) or 4 numbers `X1 Y1 X2 Y2 [MS]`.
+fn parse_swipe_points(args: &[String]) -> Option<((f64, f64), (f64, f64), u64)> {
+    if args.len() >= 2 {
+        if let (ax::Target::Point(x1, y1), ax::Target::Point(x2, y2)) = (ax::parse_target(&args[0]), ax::parse_target(&args[1])) {
+            let dur = args.get(2).and_then(|m| m.parse().ok()).unwrap_or(250);
+            return Some(((x1, y1), (x2, y2), dur));
+        }
+    }
+    let n: Vec<f64> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    (n.len() >= 4).then(|| ((n[0], n[1]), (n[2], n[3]), n.get(4).map(|m| *m as u64).unwrap_or(250)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_swipe_points;
+
+    #[test]
+    fn swipe_points_pairs_and_numbers() {
+        let s = |a: &[&str]| a.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_swipe_points(&s(&["100,200", "300,400"])), Some(((100.0, 200.0), (300.0, 400.0), 250)));
+        assert_eq!(parse_swipe_points(&s(&["100 200", "300 400", "500"])), Some(((100.0, 200.0), (300.0, 400.0), 500)));
+        assert_eq!(parse_swipe_points(&s(&["10", "20", "30", "40"])), Some(((10.0, 20.0), (30.0, 40.0), 250)));
+        assert_eq!(parse_swipe_points(&s(&["up"])), None);
+    }
 }

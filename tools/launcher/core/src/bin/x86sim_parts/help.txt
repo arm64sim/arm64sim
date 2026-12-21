@@ -5,8 +5,12 @@ Devices
                        can a phone run on this machine, what is missing: processor, kernel, memory, disk, Vulkan and
                        the GPU a phone gets, Darling (no-root mode or setuid), systemd user manager, runtimes and their
                        pre-translated image, each device (booted, SpringBoard answering); exit 1 when something fails
-  wait [home|app] [s]  wait for the home screen (or an app page) on the framebuffer, then for its input (home) and
-                       one answer of its app list
+  wait [home|app] [s]  wait for the home screen (or an app page) on the framebuffer, then for its input (home),
+                       one answer of its app list and SpringBoard's accessibility naming its icons (home)
+  wait still [S] [--after full|diff]
+                       until the screen stands still (nothing moved for 250 ms; a blinking caret, the clock or a
+                       spinner are not movement), at most S seconds (default 10); says how long it took or that it was
+                       still changing (exit 0 either way); --after: the screen then (or only what changed)
   device models|list   arm64 device models (iPhone, iPad, Apple TV, Apple Watch) / devices (var/device-a64*)
   device create --model "iPhone 17 Pro" [name]
                        new arm64 device of that model (var/device-a64-<name>); boot it with A64_DEVICE=<dir>. An Apple TV
@@ -83,11 +87,13 @@ Agents (read the screen as text, act on elements; same core as the MCP server's 
                        --ocr: the whole screen's text that no element says too. --compact: the JSON in one line, the
                        most common app / pid / window / layer once at the top (kept only on elements with another),
                        no oid / key / more, frames in whole points
-  find TARGET          what a target matches. TARGET: @e3 | id:IDENTIFIER | "label text" | ROLE:text (icon:Siri,
-                       button:Save, control:Siri: anything that acts) | X Y (points)
+  find TARGET [--all] [--ocr] [--json]
+                       what a target matches (with OCR fallback when no element matches). TARGET: @e3 | id:IDENTIFIER |
+                       "label text" | ROLE:text (icon:Siri, button:Save, control:Siri: anything that acts)
   tap TARGET | long-press TARGET [--ms N]
-                       touch an element (scrolled into view first if needed); answers with the screen after it settled
-                       (--after diff|none). tap X Y with two numbers stays device pixels (below)
+                       touch an element or upright screen point ("X,Y" / "X Y", in snapshot points, following
+                       orientation; elements scrolled into view first); answers with the screen after it settled
+                       (--after diff|none). tap X Y with two plain numbers is unrotated framebuffer device pixels (below)
   type TEXT [--into TARGET] [--clear] [--submit] [--keys]
                        into the focused field as the software keyboard does (any characters); --submit and a newline in
                        TEXT press the Return key (submits a field or web form, a new line in a text view); --keys: key presses;
@@ -102,7 +108,10 @@ Agents (read the screen as text, act on elements; same core as the MCP server's 
                        to VALUE as a touch would (the app hears it); no VALUE: the control and the values it takes
   key NAME|COMBO       return tab escape delete up down ... or cmd+a, shift+tab (a number: a HID usage); --ms N
                        holds it N ms, --down holds it until key NAME --up
-  scroll up|down|left|right [SCREENS] [--at TARGET] | scroll-to TARGET [--dir D] | swipe up|down|left|right|home|back
+  scroll up|down|left|right [SCREENS] [--at TARGET] | scroll-to TARGET [--dir D]
+  swipe up|down|left|right|home|back | swipe "X1,Y1" "X2,Y2" [MS]
+                       swipe by direction or between upright screen points (following orientation; plain numbers below
+                       are unrotated framebuffer device pixels)
   wait-for TARGET [--gone] [--timeout S] [--value V ...]
                        until it shows (or goes); wakes on new frames; with expect's conditions: until they hold
   expect TARGET [--gone] [--label L] [--value V] [--contains T] [--enabled|--disabled] [--selected|--unselected]
@@ -128,19 +137,32 @@ Agents (read the screen as text, act on elements; same core as the MCP server's 
                        Apple's I/O > Keyboard: Toggle Software Keyboard (Cmd-K: the on-screen keyboard while a hardware
                        keyboard is connected), Connect Hardware Keyboard (Shift-Cmd-K; disconnected, the software
                        keyboard shows on every focus as on a device; kept across boots). type works either way
+  flow run FILE [--junit F] [--json] | flow shrink FILE [-o OUT] [--check CMD] [--max-tries N] [--json]
+                       a test as a file of steps (TOML or JSON: [setup] from_saved / reset / env / app, then [[steps]]
+                       tap = "General", expect = { target = "About", timeout = 5 }, ...), run through the same core as
+                       these commands: each step's result and time, the failed one's error, kind and screen (exit 1;
+                       --junit: JUnit XML). shrink: the fewest steps that still fail the same way (ddmin, every try
+                       from the setup's state; --check CMD: its exit 0 says a try still fails), written to OUT or
+                       FILE.min.toml (docs/AGENT-TOOLS.md "Flows")
+  flow record start [--app BUNDLEID] | flow record stop OUT | flow record status
+                       record the phone: each agent command and MCP action that succeeds on it becomes a step; stop
+                       writes the flow to OUT (.toml or .json). A bare name for FILE or OUT (login) is a flow kept in
+                       var/flows (login.toml), also an MCP resource (x86sim://flow/login.toml)
 
 Display and input
   view [DEVICE]        the same as open: the device in the hub
   screenshot [out.png] [divisor] [--fresh[=MS]] [--json]
-                       newest frame as PNG (default ./x86sim-<time>.png, full size; an open iPhone Duo: its inner
-                       screen, upright); --fresh: if no frame came since the command started, waits up to MS (default
-                       1000, at most 10000) for one; --json: the file, the frame's seq and publish time (time_ns, age_ms) and, with
-                       --fresh, whether it came after the start ("fresh")
+                       newest frame as PNG, upright as the front app stands (default ./x86sim-<time>.png, full size;
+                       an open iPhone Duo: its inner screen); --fresh: if no frame came since the command started, waits
+                       up to MS (default 1000, at most 10000) for one; --json: the file, the frame's seq and publish
+                       time (time_ns, age_ms) and, with --fresh, whether it came after the start ("fresh")
   screenshot [out.png] --scale N | --marks [actionable] | --target TARGET [--scale N]
                        the screen in use, upright as the front app stands, N times smaller (default: in points); every
                        element outlined with its @ref (actionable: controls and [ocr] text only); or one element cropped
                        with a margin
   tap X Y | swipe X1 Y1 X2 Y2 [ms] | pinch CX CY R1 R2 [ms] | pan2 X1 Y1 X2 Y2 [ms]
+                       unrotated portrait framebuffer device pixels (for upright snapshot points use tap "X,Y" or
+                       swipe "X1,Y1" "X2,Y2" above)
   type TEXT | key USAGE | home | lock | openurl URL | app BUNDLEID | dismiss [rounds] | raw LINE...
   crown DELTA [steps]  Apple Watch / Vision Pro: turn the Digital Crown
   button NAME [ms]     a hardware button as Apple's simulator presses it: home lock side volup voldown siri action
@@ -328,7 +350,7 @@ Apps (as xcrun simctl install/uninstall/launch)
 
 Tests (as xcodebuild test-without-building; `x86sim test --help`)
   test [PHONE] --xctestrun FILE.xctestrun [--only-testing T] [--skip-testing T] [--json F] [--junit F]
-  test [PHONE] --app A.app [--test-bundle B.xctest] | --test-bundle B.xctest | --ui-test-runner R.app --app A.app
+  test [PHONE] --app A.app [--test-bundle B.xctest] | --test-bundle B.xctest | --ui-test-runner R.app [--app A.app]
   test [PHONE] --spm DIR
                        run XCTest unit / logic tests and XCUITest UI tests (UI tests: the device's xctest feature):
                        per-test results, failures with file:line, junit.xml + results.json; exit 0 passed, 1 failed.
@@ -373,6 +395,11 @@ Limits (docs/LIMITS.md; every boot checks them: the hub, MCP, pool, x86sim test,
                        no device (a half-made pool clone)
   pause NAME | resume NAME
                        freeze a running device (no CPU, its memory kept) / let it run on where it was, with no boot
+  recover NAME [--service auto|backboardd|springboard] [--wait S]
+                       a booted device whose backboardd or SpringBoard is stuck (status: hung, unresponsive) brought
+                       back without a reboot: the stuck service restarted through the device's own launchd (launchctl
+                       kickstart -k; open apps close); returns once SpringBoard answers and touches arrive (default
+                       120 s). A device that answers is left alone unless --service names one
 
 Pool (devices kept booted for agents / CI; `x86sim pool help`)
   pool up N [--model M] [--preset lean] [--no-boot] [--wait S]
@@ -396,6 +423,7 @@ Tools
 
 Build
   build [target]       make [target] in the repo root (mtlvk, darling, ...; see `make help`)
+  build arm64jit       build the arm64 translator (libarm64jit, a64hugecopy, arm64host) and install it into Darling
 
 Repos (the submodules we change are forks in the x86sim GitHub org)
   repos [status]       dirty / unpushed submodules

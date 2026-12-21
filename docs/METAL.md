@@ -94,8 +94,8 @@ Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfac
 `x86sim ctl boot` (core `boot/mtlvk.rs`) starts this boot's mtlvk on `mtlvk<key>.sock` in its socket dir (log
 `mtlvk<key>.log` beside it; the socket dir is `x86sim-st-<hash of the state dir>` in the run dir, short whatever the
 root, #455; the key names the GPU choice, see [GPU selection](#gpu-selection)), or shares a
-running one (`A64_MTLVK_SOCKET`), and waits up to 5 s for the socket. If mtlvk does not come up, it boots with
-`X86SIM_METAL=0`:
+running one (`A64_MTLVK_SOCKET`), and waits for the socket while mtlvk runs, up to 30 s (Dozen's first start on WSL 2
+can take seconds to enumerate the adapters). If mtlvk does not come up, it boots with `X86SIM_METAL=0`:
 - `X86SIM_METAL=1`: `com.apple.metal.simulator.mtlprobe` only (the test client).
 - `X86SIM_METAL=proc1,proc2`: `com.apple.metal.simulator.<proc>` for those processes (MTLSimDriver looks up
   `com.apple.metal.simulator.<getprogname()>` first).
@@ -184,8 +184,10 @@ completions until its processes were gone).
 ## GPU selection
 
 Each device has a GPU setting, applied at its next start: `auto` (mtlvk's own pick among the Vulkan devices above
-metal2vulkan-runtime's floor: a discrete GPU, else an integrated one, else the first, a CPU device last), `cpu` (a
-software Vulkan device, lavapipe: no GPU at all, slow) or one GPU. Set it with `x86sim gpu [PHONE] set
+metal2vulkan-runtime's floor: a discrete GPU, else an integrated one, else the first, a CPU device last; where the
+loader finds no usable device and the host has no lavapipe of its own, mtlvk runs again with the one that comes with
+x86Sim and takes it, as Apple's simulator always gives apps a Metal device), `cpu` (a software Vulkan device,
+lavapipe: no GPU at all, slow) or one GPU. Set it with `x86sim gpu [PHONE] set
 auto|cpu|NAME|ID`, MCP `sim_gpu`, or the device page's GPU section in the hub; `x86sim gpu [PHONE] list` shows the host's GPUs
 and the one a running device renders on.
 
@@ -217,8 +219,15 @@ and the one a running device renders on.
   `vertexPipelineStoresAndAtomics` only with `hk_enable_vertex_pipeline_stores_atomics=true`; without it the GPU is
   below the floor and phones draw on lavapipe.
 - **Lifetime**: an mtlvk's users are the other devices whose darlingservers or booting `x86sim-boot` processes name
-  its resolved socket path in their environment (each device once, by its prefix); it is stopped only when none is left. Stopping a device starts
-  no mtlvk.
+  its resolved socket path in their environment, and the boot of the state dir it belongs to (a device starts its
+  helper before its container, so no darlingserver names the socket yet); each device counts once, by its prefix. It
+  is stopped only when none is left, by whichever device's stop comes last: a device's stop (`x86sim stop`, `x86sim
+  ctl boot --stop`, the hub, MCP, the pool) ends the helpers of its own state dir and the one it shared, which belongs
+  to the device that started it (`boot::mtlvk::stop_all`; the boot records a shared helper's socket as
+  `mtlvk.shared` in its socket dir). Before, a shared helper whose starting device stopped first outlived the last
+  device on it. `x86sim stop` and the other launcher stops then end every unused helper of every device, whatever its
+  age, and mtlvk's own `MTLVK_IDLE_EXIT` is the last resort. Helpers are ended by pid and start time. Stopping a
+  device starts no mtlvk.
 - **lavapipe for `cpu`**: x86Sim comes with its own lavapipe, so `cpu` is a choice on every computer: one with no GPU,
   one with no Vulkan driver or loader installed, or one whose user wants a device off the GPU. `build/lavapipe.sh`
   builds it from Mesa's pinned source release (26.2.5, sha256 checked) with only llvmpipe and lavapipe, no window
@@ -449,7 +458,8 @@ unimplemented.
   `-[MTLSimCommandBuffer commit]` in its own process (backboardd) to add a completed handler to every command
   buffer. A present copies the surface once every command buffer committed before its `SwapSubmit` has completed:
   the handler runs after mtlvk's `EV_CB_DONE`, and the surface's pages then hold the result. There is no fixed
-  delay. A newer present supersedes a waiting one, and a 1 s watchdog copies anyway if completions stop. When the
+  delay. That copy does not lock the surface (its lock would find no GPU work pending; the lock and unlock round trips
+  to iosurfaced took 1.45 of the copy's 3.0 ms on WSL 2); the watchdog's copy, made before the work is done, does. A newer present supersedes a waiting one, and a 1 s watchdog copies anyway if completions stop. When the
   GPU then finishes that present after all (a long first draw), simfb copies it again if no newer present came
   (GitHub #309): the watchdog's copy may hold the surface's old content, or its top rows (the GPU's copy back from
   VRAM overtakes the CPU's top-down copy), and a screen that stands still presents nothing that would replace it.
@@ -509,6 +519,11 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   says, `Device::new`. Lowerings and the pipeline cache live in `pipeline_cache_dir`:
   `$XDG_CACHE_HOME/metal2vulkan-rt` (`MTLVK_PIPELINE_CACHE=<dir>`, `0` for none; `MTLVK_PIPELINE_CACHE_MB` caps the
   lowerings, default 128). The registryID is Vulkan's vendor << 32 | device id.
+- **Pipelines made when their state is**: the runtime answers a render or compute pipeline state's creation before
+  the driver compiles it, and leaves the compile (`finish_pipeline`) to its consumer, on a thread of the consumer's.
+  mtlvk queues every new state to two finisher threads, as Metal compiles a state when it is made; a state no
+  finisher has reached yet is made by its first draw or dispatch, on the thread that encodes the command buffer (a
+  first-use wait, `first_use_unfinished_waits` in the metrics `SIGUSR1` prints).
 - **Indices**: textures and samplers sit at set-1 indices the consumer chooses. mtlvk grants both whole ranges and
   hands them out process-wide (one device for every phone), a released index again only after 5 s; constexpr
   samplers keep the index their state words took first. Sampler states are shared by descriptor across every

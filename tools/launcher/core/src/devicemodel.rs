@@ -4,16 +4,18 @@
 //! 3D phone (gui duo3d) and the web page's (share/web/duo3d.js, served by `x86sim serve`) draw them when they are
 //! there; without them both show the phone flat.
 //!
-//! The model is read with a pure Rust USD reader (openusd) and turned into one skinned mesh in the 3D phone's space
+//! The model is read with x86Sim's own USD reader (`usd`: only what these models use) and turned into one skinned mesh in the 3D phone's space
 //! (`Model`): inner-screen pixels, x from the hinge (the left half at x < 0), y up, the inner screen at z = 0 facing +z.
 //! Its materials are UsdPreviewSurface's inputs (colours, factors, textures and the uv set each reads), its skeleton a
 //! chain of links along the hinge. The animation has three clips of 1.5 degrees a frame from flat (bend 0) to closed
 //! (bend 180): frames 0..120 the right half folds (the left one holds still, as the 3D phone draws it), 130..250 the
-//! left one, 260..380 both; `pose` blends the first clip's frames for a hinge angle. Apple's model puts the outer
-//! screen on the left half's back and the cameras on the right half's.
+//! left one, 260..380 both; the hub page (web/js/duo3d.js) blends the first clip's frames for a hinge angle. Apple's
+//! model puts the outer screen on the left half's back and the cameras on the right half's.
+mod usd;
+
 use anyhow::{Context, Result};
-use openusd::{sdf, usd, vt};
 use std::collections::HashMap;
+use usd::Value;
 use std::path::{Path, PathBuf};
 
 /// The iPhone Duo's model file name in `dir()`
@@ -154,7 +156,6 @@ pub struct Tex {
 /// phone's picture)
 #[derive(Clone, Debug, Default)]
 pub struct Mat {
-    pub name: String,
     pub base: [f32; 3],
     pub base_tex: Option<Tex>,
     pub metallic: f32,
@@ -284,95 +285,85 @@ fn trs(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> M4 {
     m
 }
 
-// ---- reading values
-fn val(p: &usd::Prim, name: &str) -> Option<vt::Value> {
-    p.attribute(name).get::<vt::Value>().ok().flatten()
-}
-fn val_at(p: &usd::Prim, name: &str, t: f64) -> Option<vt::Value> {
-    p.attribute(name).get_at::<vt::Value>(usd::TimeCode::new(t)).ok().flatten()
-}
-fn f3s(v: Option<vt::Value>) -> Vec<[f64; 3]> {
+// ---- reading values (`usd` widens numbers to f64 exactly; these narrow them as the model keeps them)
+fn f3s(v: Option<Value>) -> Vec<[f64; 3]> {
     match v {
-        Some(vt::Value::Vec3fVec(a)) => a.iter().map(|q| [q.x as f64, q.y as f64, q.z as f64]).collect(),
-        Some(vt::Value::Vec3dVec(a)) => a.iter().map(|q| [q.x, q.y, q.z]).collect(),
-        Some(vt::Value::Vec3hVec(a)) => a.iter().map(|q| [q.x.to_f64(), q.y.to_f64(), q.z.to_f64()]).collect(),
+        Some(Value::Vecs(3, a)) => a.chunks_exact(3).map(|q| [q[0], q[1], q[2]]).collect(),
         _ => vec![],
     }
 }
-fn f2s(v: Option<vt::Value>) -> Vec<[f32; 2]> {
+fn f2s(v: Option<Value>) -> Vec<[f32; 2]> {
     match v {
-        Some(vt::Value::Vec2fVec(a)) => a.iter().map(|q| [q.x, q.y]).collect(),
-        Some(vt::Value::Vec2dVec(a)) => a.iter().map(|q| [q.x as f32, q.y as f32]).collect(),
+        Some(Value::Vecs(2, a)) => a.chunks_exact(2).map(|q| [q[0] as f32, q[1] as f32]).collect(),
         _ => vec![],
     }
 }
-fn ints(v: Option<vt::Value>) -> Vec<i32> {
+fn ints(v: Option<Value>) -> Vec<i32> {
     match v {
-        Some(vt::Value::IntVec(a)) => a,
+        Some(Value::Ints(a)) => a,
         _ => vec![],
     }
 }
-fn floats(v: Option<vt::Value>) -> Vec<f32> {
+fn floats(v: Option<Value>) -> Vec<f32> {
     match v {
-        Some(vt::Value::FloatVec(a)) => a,
-        Some(vt::Value::DoubleVec(a)) => a.iter().map(|x| *x as f32).collect(),
+        Some(Value::Nums(a)) => a.iter().map(|x| *x as f32).collect(),
         _ => vec![],
     }
 }
-fn toks(v: Option<vt::Value>) -> Vec<String> {
+fn toks(v: Option<Value>) -> Vec<String> {
     match v {
-        Some(vt::Value::TokenVec(a)) => a.iter().map(|t| t.as_str().to_string()).collect(),
-        Some(vt::Value::StringVec(a)) => a,
+        Some(Value::Texts(a)) => a,
         _ => vec![],
     }
 }
-fn mats(v: Option<vt::Value>) -> Vec<M4> {
+fn mats(v: Option<Value>) -> Vec<M4> {
     match v {
-        Some(vt::Value::Matrix4dVec(a)) => a.iter().map(|m| m.0).collect(),
+        Some(Value::Matrices(a)) => a,
         _ => vec![],
     }
 }
-fn mat4(v: Option<vt::Value>) -> Option<M4> {
+fn mat4(v: Option<Value>) -> Option<M4> {
     match v {
-        Some(vt::Value::Matrix4d(m)) => Some(m.0),
+        Some(Value::Matrix(m)) => Some(m),
         _ => None,
     }
 }
-fn quats(v: Option<vt::Value>) -> Vec<[f64; 4]> {
+fn quats(v: Option<Value>) -> Vec<[f64; 4]> {
     match v {
-        Some(vt::Value::QuatfVec(a)) => a.iter().map(|q| [q.w as f64, q.x as f64, q.y as f64, q.z as f64]).collect(),
-        Some(vt::Value::QuathVec(a)) => a.iter().map(|q| [q.w.to_f64(), q.x.to_f64(), q.y.to_f64(), q.z.to_f64()]).collect(),
-        Some(vt::Value::QuatdVec(a)) => a.iter().map(|q| [q.w, q.x, q.y, q.z]).collect(),
+        Some(Value::Quats(a)) => a,
         _ => vec![],
     }
 }
-fn scalar(v: &vt::Value) -> Option<f32> {
+fn scalar(v: &Value) -> Option<f32> {
     match v {
-        vt::Value::Float(x) => Some(*x),
-        vt::Value::Double(x) => Some(*x as f32),
-        vt::Value::Int(x) => Some(*x as f32),
+        Value::Num(x) => Some(*x as f32),
+        Value::Int(x) => Some(*x as f32),
         _ => None,
     }
 }
-fn vec3(v: &vt::Value) -> Option<[f32; 3]> {
+fn vec3(v: &Value) -> Option<[f32; 3]> {
     match v {
-        vt::Value::Vec3f(q) => Some([q.x, q.y, q.z]),
-        vt::Value::Vec3d(q) => Some([q.x as f32, q.y as f32, q.z as f32]),
+        Value::Vec(q) if q.len() == 3 => Some([q[0] as f32, q[1] as f32, q[2] as f32]),
         _ => None,
     }
 }
-fn vec4(v: Option<vt::Value>) -> Option<[f32; 4]> {
+fn vec4(v: Option<Value>) -> Option<[f32; 4]> {
     match v {
-        Some(vt::Value::Vec4f(q)) => Some([q.x, q.y, q.z, q.w]),
-        Some(vt::Value::Vec4d(q)) => Some([q.x as f32, q.y as f32, q.z as f32, q.w as f32]),
+        Some(Value::Vec(q)) if q.len() == 4 => Some([q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]),
         _ => None,
     }
 }
 fn interp(p: &usd::Prim, name: &str) -> String {
-    p.attribute(name).metadata::<openusd::tf::Token>("interpolation").ok().flatten().map(|t| t.as_str().to_string()).unwrap_or_default()
+    match p.meta(name, "interpolation") {
+        Some(Value::Text(t)) => t,
+        _ => String::new(),
+    }
 }
 fn element_size(p: &usd::Prim, name: &str) -> usize {
-    p.attribute(name).metadata::<i32>("elementSize").ok().flatten().unwrap_or(1).max(1) as usize
+    match p.meta(name, "elementSize") {
+        Some(Value::Int(n)) => n.max(1) as usize,
+        _ => 1,
+    }
 }
 /// the last element of a joint path ("/a/b" -> "b"): joints are matched by their whole path
 fn joint_key(s: &str) -> String {
@@ -381,11 +372,11 @@ fn joint_key(s: &str) -> String {
 
 /// A primvar read per face corner: values and, per corner, the value's index
 fn primvar(p: &usd::Prim, name: &str, fvi: &[i32]) -> (Vec<[f32; 2]>, Vec<usize>) {
-    let vals = f2s(val(p, &format!("primvars:{name}")));
+    let vals = f2s(p.get(&format!("primvars:{name}")));
     if vals.is_empty() {
         return (vec![[0.0, 0.0]], vec![0; fvi.len()]);
     }
-    let idx = ints(val(p, &format!("primvars:{name}:indices")));
+    let idx = ints(p.get(&format!("primvars:{name}:indices")));
     let fv = interp(p, &format!("primvars:{name}")) != "vertex" && (vals.len() != fvi.iter().map(|&i| i as usize + 1).max().unwrap_or(0) || !idx.is_empty() || vals.len() == fvi.len());
     let per: Vec<usize> = if !idx.is_empty() {
         if idx.len() == fvi.len() {
@@ -403,9 +394,9 @@ fn primvar(p: &usd::Prim, name: &str, fvi: &[i32]) -> (Vec<[f32; 2]>, Vec<usize>
 }
 
 /// The texture a shader input is connected to (a UsdUVTexture), with its uv set and channel
-fn texture(stage: &usd::Stage, input: &usd::Attribute, images: &mut Vec<Image>, pkg: &mut Package) -> Option<Tex> {
-    let src = input.connections().ok()?.into_iter().next()?;
-    let (prim_path, prop) = src.split_property()?;
+fn texture(stage: &usd::Stage, shader: &usd::Prim, input: &str, images: &mut Vec<Image>, pkg: &mut usd::Package) -> Option<Tex> {
+    let src = shader.connections(input).into_iter().next()?;
+    let (prim_path, prop) = usd::split_property(&src)?;
     let channel = match prop.trim_start_matches("outputs:") {
         "r" => 0,
         "g" => 1,
@@ -413,15 +404,10 @@ fn texture(stage: &usd::Stage, input: &usd::Attribute, images: &mut Vec<Image>, 
         "a" => 3,
         _ => 4,
     };
-    let sh = stage.prim(prim_path).ok()?;
-    // the path inside the package: the resolved one's "pkg.usdz[inner/path]", else the authored one (relative to the
-    // layer that holds it, so matched by its end)
-    let (authored, resolved) = match val(&sh, "inputs:file") {
-        Some(vt::Value::AssetPath(a)) => (a.authored_path.clone(), a.resolved_path().map(str::to_string)),
-        _ => return None,
-    };
-    let inner = |s: &str| s.rsplit_once('[').map(|(_, r)| r.trim_end_matches(']').to_string());
-    let name = resolved.as_deref().and_then(inner).or_else(|| inner(&authored)).or_else(|| pkg.find(authored.trim_start_matches("./"))).unwrap_or(authored);
+    let sh = stage.prim(prim_path)?;
+    // the path inside the package: resolved against the layer that holds it, else the authored one matched by its end
+    let Some(Value::Asset(authored, resolved)) = sh.get("inputs:file") else { return None };
+    let name = resolved.or_else(|| pkg.find(authored.trim_start_matches("./"))).unwrap_or(authored);
     let image = match images.iter().position(|i| i.name == name) {
         Some(i) => i,
         None => {
@@ -432,46 +418,24 @@ fn texture(stage: &usd::Stage, input: &usd::Attribute, images: &mut Vec<Image>, 
     };
     // the uv set: the st input's primvar reader's varname
     let mut uv = 0;
-    if let Some(st) = sh.attribute("inputs:st").connections().ok().and_then(|c| c.into_iter().next()) {
-        if let Ok(reader) = stage.prim(st.prim_path()) {
-            let v = match val(&reader, "inputs:varname") {
-                Some(vt::Value::String(s)) => s,
-                Some(vt::Value::Token(t)) => t.as_str().to_string(),
-                _ => String::new(),
-            };
-            uv = u8::from(v == "st1");
+    if let Some(st) = sh.connections("inputs:st").into_iter().next() {
+        if let Some(reader) = usd::split_property(&st).and_then(|(p, _)| stage.prim(p)) {
+            uv = u8::from(matches!(reader.get("inputs:varname"), Some(Value::Text(v)) if v == "st1"));
         }
     }
-    Some(Tex { image, uv, channel, scale: vec4(val(&sh, "inputs:scale")).unwrap_or([1.0; 4]), bias: vec4(val(&sh, "inputs:bias")).unwrap_or([0.0; 4]) })
-}
-
-/// The .usdz's files (a zip, stored)
-struct Package(zip::ZipArchive<std::io::Cursor<Vec<u8>>>);
-impl Package {
-    /// the package's file whose path ends with `tail`
-    fn find(&mut self, tail: &str) -> Option<String> {
-        (0..self.0.len()).filter_map(|i| self.0.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.to_string()))).find(|n| n.ends_with(&format!("/{tail}")) || n == tail)
-    }
-    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
-        use std::io::Read;
-        let mut f = self.0.by_name(name).ok()?;
-        let mut b = vec![];
-        f.read_to_end(&mut b).ok()?;
-        Some(b)
-    }
+    Some(Tex { image, uv, channel, scale: vec4(sh.get("inputs:scale")).unwrap_or([1.0; 4]), bias: vec4(sh.get("inputs:bias")).unwrap_or([0.0; 4]) })
 }
 
 /// A material prim's UsdPreviewSurface
-fn material(stage: &usd::Stage, path: &sdf::Path, images: &mut Vec<Image>, pkg: &mut Package) -> Mat {
-    let mut m = Mat { name: path.name().unwrap_or_default().to_string(), base: [0.18; 3], metallic: 0.0, roughness: 0.5, opacity: 1.0, clearcoat_roughness: 0.01, ..Default::default() };
-    let Ok(prim) = stage.prim(path.clone()) else { return m };
-    let Ok(children) = prim.children() else { return m };
-    let Some(surf) = children.into_iter().find(|c| matches!(val(c, "info:id"), Some(vt::Value::Token(t)) if t.as_str() == "UsdPreviewSurface")) else { return m };
+fn material(stage: &usd::Stage, path: &str, images: &mut Vec<Image>, pkg: &mut usd::Package) -> Mat {
+    let mut m = Mat { base: [0.18; 3], metallic: 0.0, roughness: 0.5, opacity: 1.0, clearcoat_roughness: 0.01, ..Default::default() };
+    let Some(prim) = stage.prim(path) else { return m };
+    let Some(surf) = prim.children().find(|c| matches!(c.get("info:id"), Some(Value::Text(t)) if t == "UsdPreviewSurface")) else { return m };
     let mut emissive = false;
     for (name, slot) in [("diffuseColor", 0), ("metallic", 1), ("roughness", 2), ("occlusion", 3), ("normal", 4), ("opacity", 5), ("clearcoat", 6), ("clearcoatRoughness", 7), ("emissiveColor", 8)] {
-        let a = surf.attribute(format!("inputs:{name}"));
-        let tex = texture(stage, &a, images, pkg);
-        let v = a.get::<vt::Value>().ok().flatten();
+        let a = format!("inputs:{name}");
+        let tex = texture(stage, &surf, &a, images, pkg);
+        let v = surf.get(&a);
         match slot {
             0 => {
                 if let Some(c) = v.as_ref().and_then(vec3) {
@@ -510,35 +474,26 @@ fn material(stage: &usd::Stage, path: &sdf::Path, images: &mut Vec<Image>, pkg: 
 
 /// Reads a .usdz into a `Model`
 pub fn load(path: &Path) -> Result<Model> {
-    let bytes = std::fs::read(path)?;
-    let mut pkg = Package(zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("not a usdz (zip) package")?);
-    let stage = usd::Stage::open(path.to_string_lossy().as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut paths = vec![];
-    stage.traverse(usd::PrimPredicate::ALL, |p| paths.push(p.clone())).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let kind = |p: &sdf::Path| stage.prim(p.clone()).ok().and_then(|q| q.type_name().ok().flatten()).map(|t| t.as_str().to_string()).unwrap_or_default();
+    let mut pkg = usd::Package::open(path)?;
+    let stage = usd::Stage::open(&mut pkg)?;
+    let prims: Vec<(usd::Prim, String)> = stage.prims().map(|p| (p, p.type_name())).collect();
+    let of_type = |t: &'static str| prims.iter().filter(move |(_, k)| k == t).map(|(p, _)| *p);
 
     // the skeleton and its animation
-    let skel_path = paths.iter().find(|p| kind(p) == "Skeleton").context("no Skeleton")?.clone();
-    let skel = stage.prim(skel_path.clone())?;
-    let joints: Vec<String> = toks(val(&skel, "joints")).iter().map(|j| joint_key(j)).collect();
+    let skel = of_type("Skeleton").next().context("no Skeleton")?;
+    let joints: Vec<String> = toks(skel.get("joints")).iter().map(|j| joint_key(j)).collect();
     // the shaders hold 32 joint matrices (WebGL 2 promises 256 vertex uniform vectors)
     anyhow::ensure!(!joints.is_empty() && joints.len() <= 32, "{} joints", joints.len());
-    let bind = mats(val(&skel, "bindTransforms"));
-    let rest = mats(val(&skel, "restTransforms"));
+    let bind = mats(skel.get("bindTransforms"));
+    let rest = mats(skel.get("restTransforms"));
     anyhow::ensure!(bind.len() == joints.len(), "bindTransforms");
     let parent: Vec<Option<usize>> = joints.iter().map(|j| j.rsplit_once('/').and_then(|(par, _)| joints.iter().position(|k| k == par))).collect();
-    let anim_path = paths.iter().find(|p| kind(p) == "SkelAnimation").context("no SkelAnimation")?.clone();
-    let anim = stage.prim(anim_path)?;
-    let anim_joints: Vec<Option<usize>> = toks(val(&anim, "joints")).iter().map(|j| joints.iter().position(|k| *k == joint_key(j))).collect();
+    let anim = of_type("SkelAnimation").next().context("no SkelAnimation")?;
+    let anim_joints: Vec<Option<usize>> = toks(anim.get("joints")).iter().map(|j| joints.iter().position(|k| *k == joint_key(j))).collect();
 
     // the 3D phone's space from the model's: the model has the thickness along +y (the inner screen's side), the height
     // along z (its top at -z) and the width along x; ours is (x, -z, y - screen) in pixels. Found from the inner screen.
-    let mut meshes = vec![];
-    for p in &paths {
-        if kind(p) == "Mesh" {
-            meshes.push(stage.prim(p.clone())?);
-        }
-    }
+    let meshes: Vec<usd::Prim> = of_type("Mesh").collect();
     // materials, in order of first use
     let mut mat_list: Vec<Mat> = vec![];
     let mut mat_of: HashMap<String, usize> = HashMap::new();
@@ -555,34 +510,34 @@ pub fn load(path: &Path) -> Result<Model> {
     }
     let mut raws = vec![];
     for m in &meshes {
-        let points = f3s(val(m, "points"));
-        let fvc = ints(val(m, "faceVertexCounts"));
-        let fvi = ints(val(m, "faceVertexIndices"));
+        let points = f3s(m.get("points"));
+        let fvc = ints(m.get("faceVertexCounts"));
+        let fvi = ints(m.get("faceVertexIndices"));
         if points.is_empty() || fvi.is_empty() {
             continue;
         }
-        let mpath = m.relationship("material:binding").targets().ok().and_then(|t| t.into_iter().next());
-        let key = mpath.as_ref().map(|p| p.as_str().to_string()).unwrap_or_default();
+        let mpath = m.targets("material:binding").into_iter().next();
+        let key = mpath.clone().unwrap_or_default();
         let mat = match mat_of.get(&key) {
             Some(&i) => i,
             None => {
                 let mm = match &mpath {
                     Some(p) => material(&stage, p, &mut images, &mut pkg),
-                    None => Mat { name: "none".into(), base: [0.1; 3], roughness: 0.5, opacity: 1.0, ..Default::default() },
+                    None => Mat { base: [0.1; 3], roughness: 0.5, opacity: 1.0, ..Default::default() },
                 };
                 mat_list.push(mm);
                 mat_of.insert(key, mat_list.len() - 1);
                 mat_list.len() - 1
             }
         };
-        let normals = f3s(val(m, "normals"));
+        let normals = f3s(m.get("normals"));
         let n_fv = normals.len() == fvi.len() && interp(m, "normals") != "vertex";
         let (st, st_i) = primvar(m, "st", &fvi);
         let (st1, st1_i) = primvar(m, "st1", &fvi);
         // the skin: per point, its joints in the skeleton's order and weights
-        let mj: Vec<Option<usize>> = toks(val(m, "skel:joints")).iter().map(|j| joints.iter().position(|k| *k == joint_key(j))).collect();
-        let ji = ints(val(m, "primvars:skel:jointIndices"));
-        let jw = floats(val(m, "primvars:skel:jointWeights"));
+        let mj: Vec<Option<usize>> = toks(m.get("skel:joints")).iter().map(|j| joints.iter().position(|k| *k == joint_key(j))).collect();
+        let ji = ints(m.get("primvars:skel:jointIndices"));
+        let jw = floats(m.get("primvars:skel:jointWeights"));
         let es = element_size(m, "primvars:skel:jointIndices");
         let constant = interp(m, "primvars:skel:jointIndices") == "constant";
         let mut infl = vec![];
@@ -624,7 +579,7 @@ pub fn load(path: &Path) -> Result<Model> {
             }
             at += c;
         }
-        let gbind = mat4(val(m, "primvars:skel:geomBindTransform")).unwrap_or(ID);
+        let gbind = mat4(m.get("primvars:skel:geomBindTransform")).unwrap_or(ID);
         raws.push(Raw { mat, corners, tris, points, st, st1, infl, gbind });
     }
     anyhow::ensure!(!raws.is_empty(), "no meshes");
@@ -735,9 +690,9 @@ pub fn load(path: &Path) -> Result<Model> {
     let mut frames = vec![];
     for f in 0..=CLIP_END {
         let t = f as f64;
-        let tr = f3s(val_at(&anim, "translations", t));
-        let ro = quats(val_at(&anim, "rotations", t));
-        let sc = f3s(val_at(&anim, "scales", t));
+        let tr = f3s(anim.get_at("translations", t));
+        let ro = quats(anim.get_at("rotations", t));
+        let sc = f3s(anim.get_at("scales", t));
         let mut local: Vec<M4> = rest.iter().copied().chain(std::iter::repeat(ID)).take(joints.len()).collect();
         for (ai, j) in anim_joints.iter().enumerate() {
             let Some(j) = *j else { continue };
@@ -770,51 +725,6 @@ pub fn load(path: &Path) -> Result<Model> {
 }
 
 impl Model {
-    /// The joint matrices at hinge angle `deg` (0 closed .. 180 flat): the first clip's frames blended
-    pub fn pose(&self, deg: f64) -> Vec<[f32; 16]> {
-        let f = ((180.0 - deg.clamp(0.0, 180.0)) / DEG_PER_FRAME).clamp(0.0, CLIP_END as f64);
-        let (a, t) = (f.floor() as usize, (f - f.floor()) as f32);
-        let b = (a + 1).min(CLIP_END);
-        self.frames[a].iter().zip(&self.frames[b]).map(|(x, y)| std::array::from_fn(|k| x[k] + (y[k] - x[k]) * t)).collect()
-    }
-
-    /// Vertex `vi`'s position under the joint matrices `bones`
-    pub fn skin(&self, vi: usize, bones: &[[f32; 16]]) -> [f32; 3] {
-        let v = &self.v[vi];
-        let mut o = [0f32; 3];
-        for s in 0..4 {
-            let w = v.w[s] as f32 / 255.0;
-            if w == 0.0 {
-                continue;
-            }
-            let m = &bones[v.j[s] as usize];
-            for c in 0..3 {
-                o[c] += w * (v.p[0] * m[c] + v.p[1] * m[4 + c] + v.p[2] * m[8 + c] + m[12 + c]);
-            }
-        }
-        o
-    }
-
-    /// Every vertex posed (for touches and framing)
-    pub fn posed(&self, bones: &[[f32; 16]]) -> Vec<[f32; 3]> {
-        (0..self.v.len()).map(|i| self.skin(i, bones)).collect()
-    }
-
-    /// The touch surfaces: triangles that hide what is behind them, tagged 0 (body) or the screen (1 inner, 2 outer)
-    pub fn hit_mesh(&self, posed: Vec<[f32; 3]>) -> HitMesh {
-        let mut tris = vec![];
-        for g in &self.groups {
-            let m = &self.mats[g.mat];
-            if !m.occludes() {
-                continue;
-            }
-            for t in self.i[g.start..g.start + g.count].chunks(3) {
-                tris.push(([t[0], t[1], t[2]], m.screen));
-            }
-        }
-        HitMesh { p: posed, uv: self.v.iter().map(|v| v.uv).collect(), tris }
-    }
-
     /// The web page's copy (`/devicemodel/<name>`): "X86M", a u32 header length, the JSON header, then the vertex
     /// bytes, the u32 indices, the joint matrices (f32, frames x joints x 16) and the images, each at a 4-byte aligned
     /// offset the header gives
@@ -888,69 +798,6 @@ impl Model {
     }
 }
 
-/// Posed triangles for tracing a pointer onto the screens
-pub struct HitMesh {
-    pub p: Vec<[f32; 3]>,
-    pub uv: Vec<[f32; 2]>,
-    pub tris: Vec<([u32; 3], u8)>,
-}
-
-/// Where a ray met a screen: the screen (1 inner, 2 outer), the ray's t and the picture point (0..1, y down)
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScreenHit {
-    pub screen: u8,
-    pub t: f32,
-    pub x: f32,
-    pub y: f32,
-}
-
-impl HitMesh {
-    /// The nearest triangle the ray (origin, direction) meets in front of it; with `only`, just that screen's (no
-    /// occlusion). None when the nearest is the body.
-    pub fn trace(&self, o: [f32; 3], d: [f32; 3], only: Option<u8>) -> Option<ScreenHit> {
-        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let mut best: Option<(f32, usize, f32, f32)> = None;
-        for (ti, (t, kind)) in self.tris.iter().enumerate() {
-            if only.is_some_and(|s| s != *kind) {
-                continue;
-            }
-            let (a, b, c) = (self.p[t[0] as usize], self.p[t[1] as usize], self.p[t[2] as usize]);
-            let (e1, e2) = (sub(b, a), sub(c, a));
-            let h = cross(d, e2);
-            let det = dot(e1, h);
-            if det.abs() < 1e-12 {
-                continue;
-            }
-            let f = 1.0 / det;
-            let s = sub(o, a);
-            let u = f * dot(s, h);
-            if !(-1e-4..=1.0001).contains(&u) {
-                continue;
-            }
-            let q = cross(s, e1);
-            let w = f * dot(d, q);
-            if w < -1e-4 || u + w > 1.0001 {
-                continue;
-            }
-            let tt = f * dot(e2, q);
-            if tt > 0.0 && best.is_none_or(|b| tt < b.0) {
-                best = Some((tt, ti, u, w));
-            }
-        }
-        let (t, ti, u, w) = best?;
-        let (tri, kind) = self.tris[ti];
-        if kind == 0 {
-            return None;
-        }
-        let (a, b, c) = (self.uv[tri[0] as usize], self.uv[tri[1] as usize], self.uv[tri[2] as usize]);
-        let s = a[0] + (b[0] - a[0]) * u + (c[0] - a[0]) * w;
-        let tv = a[1] + (b[1] - a[1]) * u + (c[1] - a[1]) * w;
-        Some(ScreenHit { screen: kind, t, x: s, y: 1.0 - tv })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,23 +813,7 @@ mod tests {
         assert!(q[0].abs() < 1e-9 && (q[1] - 1.0).abs() < 1e-9, "{q:?}");
     }
 
-    #[test]
-    fn trace_finds_screen_points() {
-        // one inner-screen quad at z = 0 over [-1, 1]^2, a body triangle in front of its left part
-        let hm = HitMesh {
-            p: vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [-1.0, -1.0, 1.0], [-0.5, -1.0, 1.0], [-1.0, 1.0, 1.0]],
-            uv: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0; 2], [0.0; 2], [0.0; 2]],
-            tris: vec![([0, 1, 2], 1), ([0, 2, 3], 1), ([4, 5, 6], 0)],
-        };
-        let h = hm.trace([0.5, 0.5, 5.0], [0.0, 0.0, -1.0], None).unwrap();
-        assert_eq!(h.screen, 1);
-        assert!((h.x - 0.75).abs() < 1e-5 && (h.y - 0.25).abs() < 1e-5, "{h:?}");
-        assert!(hm.trace([-0.9, 0.0, 5.0], [0.0, 0.0, -1.0], None).is_none());
-        assert!(hm.trace([-0.9, 0.0, 5.0], [0.0, 0.0, -1.0], Some(1)).is_some());
-    }
-
-    /// The real model when this machine has it (extracted from Xcode.xip): screens found, the inner screen on z = 0
-    /// when flat, the right half folded onto the left when closed, the outer screen on the left half's back
+    /// The real model when this machine has it (extracted from Xcode.xip): both screens found, the web page's copy
     #[test]
     fn duo_model_when_present() {
         let p = dir().join(DUO);
@@ -992,25 +823,6 @@ mod tests {
         }
         let m = load(&p).unwrap();
         assert!(m.mats.iter().any(|x| x.screen == 1) && m.mats.iter().any(|x| x.screen == 2));
-        let flat = m.posed(&m.pose(180.0));
-        let closed = m.posed(&m.pose(0.0));
-        let inner: Vec<usize> = (0..m.v.len()).filter(|&i| m.mats[m.v[i].m as usize].screen == 1).collect();
-        for &i in &inner {
-            assert!(flat[i][2].abs() < 3.0, "inner screen off z = 0 when flat: {:?}", flat[i]);
-        }
-        // closed: the right half's inner-screen points lie over the left half (x < 0), above the screen plane
-        let right: Vec<usize> = inner.iter().copied().filter(|&i| m.v[i].p[0] > 400.0).collect();
-        assert!(!right.is_empty());
-        for &i in &right {
-            assert!(closed[i][0] < 0.0 && closed[i][2] > 0.0, "{:?} -> {:?}", m.v[i].p, closed[i]);
-        }
-        let outer: Vec<usize> = (0..m.v.len()).filter(|&i| m.mats[m.v[i].m as usize].screen == 2).collect();
-        assert!(outer.iter().all(|&i| flat[i][0] < 0.0 && flat[i][2] < -50.0));
-        // a ray straight at the flat inner screen's middle of the right half lands at x = 0.75
-        let hm = m.hit_mesh(flat);
-        let h = hm.trace([2853.0 / 4.0, 0.0, 5000.0], [0.0, 0.0, -1.0], None).unwrap();
-        assert_eq!(h.screen, 1);
-        assert!((h.x - 0.75).abs() < 0.01 && (h.y - 0.5).abs() < 0.01, "{h:?}");
         let web = m.web();
         assert_eq!(&web[..4], b"X86M");
         eprintln!(

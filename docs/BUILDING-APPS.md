@@ -60,7 +60,7 @@ the `.app`.
 |---|---|---|---|---|
 | Swift package app (Swift, SwiftUI, Objective-C, C, C++) | `Package.swift` + `xtool.yml` | `xtool dev build`, then the app laid out as Xcode lays it out (Interface Builder files, privacy manifest and `ROOT_RESOURCES` at the bundle root, the app icon by `actool`, resources copied to the root) | none | `x86sim dev setup verify` |
 | Kotlin Multiplatform | an xtool app whose `xtool.env` names `KMP_GRADLE_ROOT` | Gradle, Kotlin/Native's link for `ios_simulator_arm64` (Gradle skips it off a Mac), then the xtool app | Gradle | `tests/dev/kmp_e2e.py` (a Compose Multiplatform counter) |
-| Flutter | `pubspec.yaml` | `x86sim dev build` / `run` (MCP `dev_build` / `dev_run`): a debug build for the simulator with Flutter's simulator engine (JIT), as `flutter run` on a Mac; `x86sim dev flutter build` makes the release device build (`x86sim dev device` builds and installs, `x86sim dev ship` signs for the App Store). Plugins that ship only a podspec build with CocoaPods | `flutter` on PATH (or `FLUTTER`); for device builds `x86sim dev setup flutter` (Flutter's iOS gen_snapshot for Linux); `llvm-strip`, `llvm-otool`, `llvm-install-name-tool`, `llvm-ar` and `rsync` on PATH (`llvm-lipo` too when the SDK has no `lipo`); cocoapods for podspec-only plugins | `tests/dev/flutter_e2e.py` (`tests/dev/fixtures/flutter`), `tests/apps/flutter_demo/build.sh` |
+| Flutter | `pubspec.yaml` | `x86sim dev build` / `run` (MCP `dev_build` / `dev_run`): a debug build for the simulator with Flutter's simulator engine (JIT), as `flutter run` on a Mac; `flutter run -d <phone>` with hot reload and the VM service after `x86sim dev flutter devices`; `x86sim dev flutter build` makes the release device build (`x86sim dev device` builds and installs, `x86sim dev ship` signs for the App Store). Plugins that ship only a podspec build with CocoaPods | `flutter` on PATH (or `FLUTTER`); for device builds `x86sim dev setup flutter` (Flutter's iOS gen_snapshot for Linux); `llvm-strip`, `llvm-otool`, `llvm-install-name-tool`, `llvm-ar` and `rsync` on PATH (`llvm-lipo` too when the SDK has no `lipo`); cocoapods for podspec-only plugins | `tests/dev/flutter_e2e.py` (`tests/dev/fixtures/flutter`), `tests/apps/flutter_demo/build.sh` |
 | Godot 4 | `project.godot` | the Godot editor's headless export for iOS; always a device build (the template's simulator library is x86_64 only), converted for the simulator at install | swiftbuild; the first build downloads Godot's editor and iOS export template (about 1.3 GB, checked against Godot's SHA512-SUMS; `GODOT_VERSION` picks another release) | `tests/dev/shells_e2e.py` |
 | Unity | `ProjectSettings/ProjectVersion.txt` + `Assets/` | the Unity editor's export (IL2CPP, `tools/dev/shells/unity/X86SimBuild.cs`), then the Xcode build for the arm64 simulator (`X86SIM_UNITY_DEVICE=1`: a device build, converted at install, for games whose packages ship device-only iOS plugins) | swiftbuild; the Unity editor for Linux with iOS Build Support and a license (`UNITY_EDITOR` / `UNITY_HOME`) | `tests/dev/shells_e2e.py --only unity` |
 | Capacitor, Ionic | `package.json` with `@capacitor/ios` (or `@capacitor/core` and a `capacitor.config.*`) | `npx cap add/sync ios` writes the Xcode project, then the Xcode build | swiftbuild; node / npm | `tests/dev/shells_e2e.py` |
@@ -136,6 +136,21 @@ Notes per toolchain:
   while the Dart VM compiles it (the first flings of a list), then it keeps up. A release device build installed with
   `app_install` runs but its screen stays black (the engine's Metal drawables are wide-gamut `BGRA10_XR`, which
   x86Sim's Metal-to-Vulkan service does not make over a surface yet); `app_install` says so in its notes.
+- **`flutter run` with hot reload.** `x86sim dev flutter devices` makes every iPhone and iPad a Flutter custom device
+  (in Flutter's `custom_devices.json`: `~/.flutter_custom_devices.json` when there is one, else
+  `$XDG_CONFIG_HOME/custom_devices.json`, else `~/.config/flutter/custom_devices.json`; the file's other entries are
+  kept), turns custom devices on (`flutter config --enable-custom-devices`) and fetches Flutter's iOS engine
+  (`flutter precache --ios`). Then, in the app, as on a Mac with Apple's simulator: `flutter devices` lists the phones
+  that are booted and at their home screen, `flutter run -d <name>` builds the simulator app above with the kernel
+  `flutter run` compiled (its `-t` entry point, `--dart-define`s; `FLAVOR=<flavor>` picks the flavor's native
+  configuration), installs it over the installed one (its data kept, as `flutter run` on a Mac does) and launches it;
+  `r` hot reloads, `R` hot restarts, `print` / `debugPrint` lines show in the terminal, and the Dart VM service and
+  DevTools URLs it prints work from the host as they are (the phone's localhost is the host's: IDE breakpoints,
+  DevTools, `flutter attach`). `q`, or Flutter stopping the run, ends the app. `flutter screenshot -d <name>` and
+  `flutter test integration_test -d <name>` work too. The entries call `x86sim dev flutter hook ...` (ping, build, run,
+  screenshot); run `x86sim dev flutter devices` again after adding or removing phones, and `--remove` to take
+  x86Sim's entries out. Flutter lists them with the platform `linux-arm64`, the only one its custom devices take; the
+  build is the iOS simulator one regardless.
 - **Flutter on a device.** Flutter ships its iOS AOT compiler (`gen_snapshot`) for macOS only: `x86sim dev setup flutter` builds
   the same compiler from the Dart SDK at the revision the `flutter` on PATH pins (`FLUTTER` overrides it; 7 GB of
   Dart SDK and its build tools from googlesource.com in `~/.cache/omarchy-apple-dev/flutter`, about 12 minutes) and
@@ -168,7 +183,7 @@ Notes per toolchain:
   copy of the build for the App Store as `x86sim dev ship` does (the TEST identity without `ASC_KEY_ID`; each
   extension with its own profile; the configuration's `CODE_SIGN_ENTITLEMENTS` unless `ASC_ENTITLEMENTS_PATH` is set),
   validates `build/ios-linux/Runner-store.ipa` offline and uploads it with `--upload`. Device builds are release
-  builds; no hot reload (on the simulator either). A storyboard beyond Flutter's template may use something the Linux `ibtool` does not compile
+  builds, without hot reload (debug builds on the simulator have it: `flutter run` above). A storyboard beyond Flutter's template may use something the Linux `ibtool` does not compile
   yet; extensions that need packages of their own do not build yet.
 - **Linux versions of Xcode's tools.** `ibtool` (nibs and storyboards byte for byte as Apple's ibtool makes
   them where it knows the document's shapes, else the objects and values Apple's ibtool archives for them, iOS and
@@ -183,11 +198,15 @@ Notes per toolchain:
   A catalog with such an image and the program missing fails at once, naming the program and its package. Setup's
   check (hub: Setup → This computer) and `x86sim dev status` ("Asset catalog programs") list what is missing, and
   Setup's Install, or `x86sim aot setup install-missing`, installs it.
-- **App Intents** in Xcode projects: Swift Build runs x86Sim's `appintentsmetadataprocessor` and
-  `appintentsnltrainingprocessor` (core `dev/ship/appintents.rs`, the ones `x86sim dev ship` uses) in place of
-  sweetpad's: Metadata.appintents, ExtractedAppShortcutsMetadata.stringsdata and the App Shortcuts training of every
-  locale the app has (root.ssu.yaml, `<locale>.lproj/nlu.appintents`) as Xcode 27.2 writes them. Apple's own outputs
-  vary in order between runs (Swift hash order); ours are one of those orders. Training needs Xcode's SiriSSUKitModel
+- **App Intents** in Xcode projects: Swift Build runs x86Sim's `appintentsmetadataprocessor`,
+  `appshortcutstringsprocessor` and `appintentsnltrainingprocessor` (core `dev/ship/appintents.rs`, the ones `x86sim
+  dev ship` uses) in place of sweetpad's: Metadata.appintents, ExtractedAppShortcutsMetadata.stringsdata, the check of
+  the App Shortcuts string catalog (AppShortcuts.xcstrings: each translation of a phrase names `${applicationName}`
+  and only AppEntity or AppEnum parameters; Xcode's errors and warnings) and the App Shortcuts training of every
+  locale the app has (root.ssu.yaml, `<locale>.lproj/nlu.appintents`, Base and regional variants too) as Xcode
+  writes them: an app's localized phrases train to archives byte for byte Xcode 27.3's (built at the same time:
+  `SOURCE_DATE_EPOCH`). Apple's own outputs vary in order between runs (Swift hash order); ours are one of those
+  orders. A catalog with plural or device variations is checked by sweetpad's. Training needs Xcode's SiriSSUKitModel
   resources: `x86sim dev setup sdk --xip` keeps them beside the SDK cache, `x86sim ctl xip siri-ssu Xcode.xip` adds
   them to an SDK made before (or `SSU_RESOURCES`). A project whose App Intents the processor refuses builds again
   without them (`LM_SKIP_METADATA_EXTRACTION=YES`).
@@ -204,6 +223,12 @@ Notes per toolchain:
   model no code generation, so `swbuild-events` gives each model in a Sources phase Xcode's default (`project`: an
   internal class) before Swift Build reads it. Needs an installed iOS runtime. Not done: encrypted models
   (`--encrypt`).
+- **Host limits.** Swift Build runs sandboxed script phases (`ENABLE_USER_SCRIPT_SANDBOXING`, on in new Xcode
+  projects) in bubblewrap, which needs unprivileged user namespaces: Ubuntu 23.10 and later restrict them with AppArmor
+  (`kernel.apparmor_restrict_unprivileged_userns=1`), and such a phase then fails with "setting up uid map: Permission
+  denied". A large project also keeps more files open than the usual soft limit of 1024: x86Sim raises the soft limit to
+  the hard one for the builds it runs, so only a hard limit below 65536 still ends in "Too many open files". `x86sim dev
+  status` warns about both on the Swift Build line, with the fix.
 - **macOS programs in script phases** (core `dev/macos.rs`): on a Mac a phase may run a macOS tool it downloaded
   (Firefox's `nimbus-fml`, a SwiftLint binary from a package's artifact bundle) or build one with `swift run`
   (SwiftGen, which uses AppKit and CoreText and builds for no Linux). Every Xcode build runs Swift Build in a
@@ -237,12 +262,14 @@ Notes per toolchain:
 - **Updating x86Sim.** Those files name the x86sim that wrote them; an install made before the toolchain moved into
   x86Sim (or from another checkout) has them pointing elsewhere: `x86sim dev status` shows **Tool files** to update,
   and `x86sim dev setup repair` (the Develop page's Update) rewrites them all and re-registers the SDK. If the
-  actool build cache is gone, repair reuses an SDK copy whose `actool.stamp` matches the sources and Swift runtime.
-  A missing or old stamp means a rebuild, which can fetch Swift packages missing from the local cache.
-- **Switching Swift toolchains.** actool and xtool link the runtime of the Swift toolchain that built them. After
-  `x86sim dev setup swift` installs another one, `x86sim dev status` shows **actool** stale and xtool as built with
-  another toolchain: `x86sim dev setup repair` rebuilds actool and `x86sim dev setup toolchain` rebuilds xtool (also
-  one whose `xtool --version` fails).
+  actool build cache is gone, repair reuses an SDK copy whose `actool.stamp` matches the sources (and the static
+  link). A missing or old stamp means a rebuild, which can fetch Swift packages missing from the local cache.
+- **Switching Swift toolchains.** actool, Carthage and XcodeGen link the Swift runtime statically: they keep running
+  after the toolchain that built them is gone (another `x86sim dev setup swift`, a temporary `X86SIM_DEV_HOME`
+  deleted). actool is about 80 MB; the SDK's platforms share one copy (hard links). Builds from before the static
+  link show **actool** stale in `x86sim dev status` until `x86sim dev setup repair` rebuilds it. xtool links the
+  runtime of the toolchain that built it, copied beside it: after a switch, `x86sim dev status` shows it as built
+  with another toolchain, and `x86sim dev setup toolchain` rebuilds it (also one whose `xtool --version` fails).
 - **File names are case-sensitive on Linux.** A Mac's disk ignores case; this one doesn't. Frameworks a source
   includes in another case (`#include <openssl/evp.h>` from OpenSSL.framework) build: the Xcode build links each
   capitalized framework in the build folder under its lowercase name. What a project's own scripts write in another
@@ -375,7 +402,11 @@ when xtool's build needs system packages, `dev status` prints the command for yo
 of host programs as Setup's check, core `hosttools.rs`).
 xtool needs libimobiledevice 1.4.0 or newer (its `idevice_events_subscribe`). Ubuntu 24.04 and Debian 12 ship 1.3.0:
 `dev status` and `dev setup toolchain` say so before the build starts. There, build libplist, libimobiledevice-glue,
-libusbmuxd and libimobiledevice (their 2.6.0 / 1.3.0 / 2.1.0 / 1.4.0 releases, github.com/libimobiledevice) into
-`/usr/local` with `./autogen.sh --prefix=/usr/local && make && sudo make install`, in that order, then `sudo ldconfig`.
+libusbmuxd, libtatsu and libimobiledevice from github.com/libimobiledevice into `/usr/local`, in that order, each with
+`./autogen.sh --prefix=/usr/local --without-cython && make && sudo make install`, then `sudo ldconfig`. libimobiledevice
+1.4.0 needs libtatsu, which those distributions don't package. Their 2.8.1 / 1.3.3 / 2.1.1 / 1.1.1 / 1.4.0 releases
+build together on Ubuntu 24.04, with `autoconf automake libtool libtool-bin libusb-1.0-0-dev libcurl4-openssl-dev` for
+the build and `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig` so each finds the one before it. xtool also links liblzma
+(`liblzma-dev`: its unxip reads Xcode.xip); `dev status` lists it with the other development files.
 `tools/dev/UPSTREAM.toml` records the omarchy-apple-dev commit the toolchain matches and where each of its files lives
 here, for comparing with upstream by hand.

@@ -16,6 +16,7 @@ x86sim test qa --xctestrun F.xctestrun --only-testing MyAppTests/LoginTests/test
 x86sim test qa --app MyApp.app                          # unit tests hosted in the app (its PlugIns/*.xctest)
 x86sim test qa --test-bundle MyLogicTests.xctest        # logic tests (no host app)
 x86sim test qa --ui-test-runner MyAppUITests-Runner.app --app MyApp.app        # XCUITest
+x86sim test qa --ui-test-runner WebDriverAgentRunner-Runner.app   # a UI-test runner with no app under test
 x86sim test qa --spm MyPackage                          # a Swift package's tests, built here (x86sim dev test --xctest)
 x86sim test qa --xctestrun F.xctestrun --coverage       # code coverage (products built with CLANG_COVERAGE_MAPPING=YES)
 x86sim test qa --xctestrun F.xctestrun --result-bundle R.xcresult   # also an Xcode result bundle
@@ -208,6 +209,49 @@ deliberate failure) and checks every result against Apple's simulator; `tests/ap
 <phone>` does the same for a Swift package with four test targets (selections, skips, known issues, values).
 `tests/xctest-parity` compares everything at once with Apple's own outputs, field by field: xcodebuild's console
 and exit status, the products, every view of the result bundle, CI formatters' output (README.md, INVENTORY.md).
+
+### Appium and WebDriverAgent
+
+Appium's XCUITest driver (and WebdriverIO through it) drives a simulator through
+[WebDriverAgent](https://github.com/appium/WebDriverAgent): a UI-test runner with no app under test (its scheme's
+`TEST_TARGET_NAME` is empty) whose one test serves WebDriver over HTTP from inside the device. It runs on x86Sim as
+Appium starts it on a Mac, with the dev toolchain's `xcodebuild` (Appium passes `-destination id=<UDID>`, as
+`xcodebuild -showdestinations` lists it); checked with WebDriverAgent v16.15.3 on iOS 27.2:
+
+```sh
+git clone --depth 1 --branch v16.15.3 https://github.com/appium/WebDriverAgent && cd WebDriverAgent
+USE_PORT=8100 xcodebuild build-for-testing test-without-building -project WebDriverAgent.xcodeproj \
+  -scheme WebDriverAgentRunner -destination 'platform=iOS Simulator,name=qa' \
+  -derivedDataPath dd IPHONEOS_DEPLOYMENT_TARGET=27.2 GCC_TREAT_WARNINGS_AS_ERRORS=0 COMPILER_INDEX_STORE_ENABLE=NO
+curl http://127.0.0.1:8100/status        # from the host, once the runner prints ServerURLHere->http://127.0.0.1:8100
+```
+
+- The scheme's Run-action environment reaches the runner as Xcode passes it (`shouldUseLaunchSchemeArgsEnv`, each
+  `$(NAME)` from the build settings, else from xcodebuild's own environment): `USE_PORT`, `MJPEG_SERVER_PORT`,
+  `USE_IP`, as Appium sets them. Prebuilt (`usePrebuiltWDA`, `-xctestrun`): the `.xctestrun` `build-for-testing` wrote
+  runs with `test-without-building -xctestrun`, or `x86sim test qa --xctestrun dd/Build/Products/*.xctestrun`.
+- **Networking**: a device has no network of its own; its processes use the host's, as Apple's simulator uses the
+  Mac's. WebDriverAgent listens on the host's port 8100 (and 9100 for its MJPEG stream), so the host reaches it at
+  `http://127.0.0.1:8100` with no forwarding (Appium's `wdaLocalPort`/`wdaBaseUrl` defaults). Two devices need two
+  ports (`USE_PORT`, as for two simulators on a Mac). It binds every interface unless `USE_IP=127.0.0.1` is given.
+- What works (WebDriverAgent 16.15.3, iPhone 17 Pro, iOS 27.2): `/status`, sessions, find by accessibility id,
+  class chain and predicate, element rect and name, tap, page source, screenshots (about 0.2 s as JPEG, 0.5 s as
+  PNG), the MJPEG stream at its 10 frames a second, the Home button.
+- **Launching an app by bundle id** (`XCUIApplication(bundleIdentifier:).launch()`, which a session's `bundleId` and
+  `mobile: launchApp` use) goes the way it does on Apple's simulator: testmanagerd asks SpringBoard to open the app
+  (FrontBoard's `openApplication`, the same service `x86sim launch` uses; no host service takes part), waits up to
+  30 s for SpringBoard's answer, then for the app's automation session and its first idle run loop. A warm launch
+  takes about 3 s, a terminate about 1 s.
+  "Timed out attempting to launch app" (XCTDaemonErrorDomain 5) means SpringBoard did not answer within those 30 s.
+  That happens when the host keeps evicting the phone's file pages (the runtime's dyld cache, the AOT image) from its
+  page cache: a cold Settings launch then reads 1.5-3 GB back from disk, which at a device's default disk cap
+  (`io_max` 40M, `io_iops` 4000, [LIMITS.md](LIMITS.md)) takes 40 s to minutes. Uncapped, the same reads took under a
+  second and the launch 5-12 s. So while a UI test (WebDriverAgent's runner too) runs on a phone, x86Sim raises
+  that phone's disk cap to `X86SIM_IO_TEST_MAX` / `X86SIM_IO_TEST_IOPS` (default 400M / 40000; with it a cold
+  Settings launch took 11-13 s) and puts it back when the run ends or is killed ([LIMITS.md](LIMITS.md#ui-tests)).
+  Should it still happen: `x86sim limits` and `free` show the host's memory; `grep workingset_refault_file
+  /sys/fs/cgroup/.../x86sim-<pid>.scope/memory.stat` growing by hundreds of MB a minute on an idle phone shows the
+  eviction.
 
 ### Several devices at once (shards)
 
@@ -589,6 +633,40 @@ them from a run (review the diff). The shared pieces are in `tests/dev/devrig.py
   20 s; `--full` also builds the Swift modules); `upgrade` (about 3 minutes) makes an omarchy-apple-dev install
   (commit 3de456a, fetched into the home), removes its checkout and runs `x86sim dev setup repair` without network:
   every tool file must then be this x86sim's.
+
+## Other checks of x86Sim itself
+
+Each script's header says what it checks and how to run it. Most need `tools/launcher` built (`cargo build --release`).
+
+Offline (no phone is booted):
+
+- `tests/cli/start-unknown.sh`: a start of a device that doesn't exist is refused (exit 2) on every path and makes
+  no folder.
+- `tests/cli/erase-starting.sh`: erase and clone refuse a phone that is starting, and the boot refuses one being
+  erased (a fake phone and boot process).
+- `tests/cli/aot-translator-key.sh`: `x86sim aot translator` doesn't call an AOT image usable when the installed
+  translator keys its cache another way (needs clang).
+- `tests/cli/limits-boot.sh`: the resource limits on the real boot path ([LIMITS.md](LIMITS.md)): a boot refused at
+  `X86SIM_MAX_DEVICES`, `X86SIM_LIMITS_WAIT`, a device's caps on its systemd scope (needs a systemd user manager).
+- `tests/mcp/test_hold.py`: the devices an MCP session holds (parking, taking back, the hint while others wait) on
+  fake devices and a private queue.
+- `tests/share/loopback.sh`: the share server's access rules over loopback, on a server of its own.
+- `tests/account/account_e2e.py [--offline]`: `x86sim account` (status, Apple's SDK terms, a sign-in with a made-up
+  Apple ID that must fail, `verify-xip`); without `--offline` it needs the network.
+- `tests/metal/test_fb2png_stride.py`: `x86sim ctl fb2png` decodes a frame by its IOSurface stride, not width × 4
+  (needs Pillow and numpy).
+
+On a phone of your own:
+
+- `tests/ax/lookup_e2e.py --phone NAME`: finding things through MCP (`sim_processes`, targets with a role, lists with
+  no cells yet), the phone running at its home screen.
+- `tests/ax/testkit_e2e.py --phone NAME`: the test setup tools (`sim_env`, `screen_compare`, `sim_saved`) on a
+  running phone.
+- `tests/ax/bootwatch_e2e.py --phone NAME`: the boot watchdog, on a phone that is off (stopped at the end).
+- `tests/launch/insert.sh PHONE [BUNDLE_ID]`: an app's own `DYLD_INSERT_LIBRARIES` loads after the device's, as on
+  Apple's simulator (needs the SDKs).
+- `tests/pool/queue_e2e.py POOL`: holders and the queue on a pool of 3 with 2 booted, made under a 2-device limit (its
+  header has the commands; it boots and stops devices, minutes each).
 
 ## The app corpus
 

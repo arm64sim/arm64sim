@@ -84,6 +84,8 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "xcrun", places: &[Place::Bin, Place::Shims("flutter"), Place::Shims("rust")], run: super::xcrun::run },
     Tool { name: "xcrun@carthage", places: &[Place::Shims("carthage")], run: super::xcrun::run_carthage },
     Tool { name: "xcrun@dotnet", places: &[Place::Shims("dotnet")], run: super::xcrun::run_dotnet },
+    Tool { name: "xcrun@build", places: &[], run: super::xcrun::run_build },
+    Tool { name: "dsymutil@build", places: &[], run: super::shims::dsymutil_build },
     // Swift Build's namespace (macos.rs), their wrappers in a dir of that build's only, bound into the namespace:
     // `swift` in script phases (first on their PATH: Swift Build's universal platform), where `swift run` builds the
     // tool for macOS and runs it under Darling, and `swiftc -sdk <MacOSX SDK>` builds for macOS; binfmt_misc's interpreter for macOS executables (macho); its
@@ -101,6 +103,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "strip@lines", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::strip_lines },
     Tool { name: "appintentsmetadataprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::metadata_main },
     Tool { name: "appintentsnltrainingprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::nltraining_main },
+    Tool { name: "appshortcutstringsprocessor", places: &[Place::Shims("apple-tool-lines")], run: xb::helpers::strings_main },
     // Swift Build's ASSETCATALOG_EXEC (swbuild-events sets it): asset symbols as Xcode writes them, the rest sweetpad's
     Tool { name: "actool", places: &[Place::Shims("apple-tool-lines")], run: super::actool::run },
     // embedAndSignAppleFrameworkForXcode of KMP's Xcode script phase (build/kmp.rs; run from Gradle)
@@ -123,6 +126,8 @@ pub const TOOLS: &[Tool] = &[
     // /usr/bin/what for swbuild (bound there by swbuild-events: Swift Build reads coremlc's version with it)
     Tool { name: "what", places: &[], run: super::what::run },
     Tool { name: "xcstringstool", places: &[Place::SdkPlatforms], run: super::xcstrings::run },
+    // Swift Build's "Generate AppExtension plist" for ExtensionKit extensions (Xcode's Developer/usr/bin/exutil)
+    Tool { name: "exutil", places: &[Place::SdkDeveloper], run: super::exutil::run },
 ];
 
 /// sweetpad's `tool` run on `argv` (input ours refuses, `note` said why), when Swift Build is installed: its exit status

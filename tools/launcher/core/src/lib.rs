@@ -25,6 +25,7 @@ pub(crate) fn rename2(from: &std::path::Path, to: &std::path::Path, flags: libc:
 pub mod aar;
 pub mod account;
 pub mod aot;
+pub mod arm64jit;
 pub mod ax;
 /// cancelling a call under way (MCP notifications/cancelled)
 pub mod cachefw;
@@ -59,10 +60,14 @@ pub mod devices;
 pub mod devapp;
 pub mod devdelete;
 pub mod discover;
+/// delta debugging: the smallest failing subset (x86sim flow shrink)
+pub mod ddmin;
 pub mod dyldcache;
 /// a command's failure with its exit status (x86sim ctl)
 pub mod exit;
 pub mod features;
+/// flows: tests as files of steps, run, shrunk (with ddmin) and recorded (x86sim flow)
+pub mod flow;
 pub mod framecheck;
 pub mod gpu;
 pub mod health;
@@ -103,6 +108,10 @@ pub mod record;
 pub mod macho;
 /// Screenshots that point at elements: marks (outlines with refs), one element cropped
 pub mod marks;
+/// MCP resources (x86sim://device/NAME/snapshot, ...) and built-in prompts
+pub mod mcpres;
+/// A folder made the same as another in place, only what differs written (a pool member's reset without reflinks)
+pub mod mirror;
 pub mod mksimdevice;
 // arm64sim: debug stub and profiler for natively run simulator code (an arm64 host has no libarm64jit)
 #[cfg(target_arch = "aarch64")]
@@ -126,6 +135,9 @@ pub mod ring;
 /// Web Inspector: Safari and WKWebView pages over webinspectord (RWI)
 pub mod rwi;
 pub mod repath;
+/// A booted phone's stuck backboardd or SpringBoard restarted through its own launchd (x86sim recover, sim_recover)
+pub mod recover;
+pub mod repos;
 pub mod rtdelete;
 pub mod runtimefetch;
 pub mod rundir;

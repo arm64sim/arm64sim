@@ -56,10 +56,29 @@ mod mcp_targets;
 mod mcp_capture;
 #[path = "hold.rs"]
 mod mcp_hold;
+// ---- flows: flow_run, flow_shrink, flow_record (x86sim flow) ----
+#[path = "flow.rs"]
+pub(crate) mod mcp_flow;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resources_and_prompts_answered() {
+        let init = answer("initialize", &json!({"protocolVersion": "2025-06-18"})).unwrap();
+        assert_eq!(init["capabilities"], json!({"tools": {}, "resources": {}, "prompts": {}}));
+        assert_eq!(init["protocolVersion"], "2025-06-18");
+        assert_eq!(answer("resources/templates/list", &json!({})).unwrap()["resourceTemplates"].as_array().unwrap().len(), 6);
+        assert!(answer("resources/list", &json!({})).unwrap()["resources"][0]["uri"] == "x86sim://devices");
+        assert_eq!(answer("prompts/list", &json!({})).unwrap()["prompts"].as_array().unwrap().len(), 3);
+        let p = answer("prompts/get", &json!({"name": "crash_triage", "arguments": {"app": "com.x", "phone": "qa"}})).unwrap();
+        assert!(p["messages"][0]["content"]["text"].as_str().unwrap().contains("com.x on qa"));
+        assert_eq!(answer("prompts/get", &json!({"name": "crash_triage"})).unwrap_err().0, -32602);
+        assert_eq!(answer("nope/nope", &json!({})).unwrap_err().0, -32601);
+        let r = rpc_reply(json!(7), Err((-32002, "gone".into())));
+        assert_eq!(r, json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32002, "message": "gone"}}));
+    }
 
     #[test]
     fn batch_steps_checked_before_any_runs() {
@@ -132,6 +151,8 @@ fn tools() -> Value {
         {"name": "sim_resume", "description": "Resume a device paused by sim_pause.", "inputSchema": {"type": "object", "properties": {"phone": phone}}},
         {"name": "sim_restart", "description": "Restart a device (stop, then start with its current features and the pre-translated code). Returns at once; poll phones_list.",
          "inputSchema": {"type": "object", "properties": {"phone": phone}}},
+        {"name": "sim_recover", "description": "Bring back a booted device whose backboardd or SpringBoard is stuck (phones_list: hung, unresponsive, backboardd stopped or gone, input not registered) without a reboot: the stuck service is restarted through the device's own launchd (launchctl kickstart -k, as on a Mac; backboardd's restart restarts SpringBoard too, and open apps close). Returns once SpringBoard answers and the input is up (up to wait_s, default 120); other tools on the device wait for it meanwhile. A device that answers is left alone unless service is given. Fails when the device's launchd does not answer: then sim_restart.",
+         "inputSchema": {"type": "object", "properties": {"phone": phone, "service": {"type": "string", "enum": ["auto", "backboardd", "springboard"], "description": "what to restart (default auto: what the checks find stuck)"}, "wait_s": {"type": "integer"}}}},
         {"name": "app_install", "description": "Install an iOS Simulator app (.app bundle built for arm64 iphonesimulator) on a running device, as simctl install: installd installs it and the home screen shows its icon. Returns the bundle id.",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "path": {"type": "string", "description": "the .app directory on this machine"}}, "required": ["path"]}},
         {"name": "app_uninstall", "description": "Uninstall an app from a running device (simctl uninstall).",
@@ -142,7 +163,7 @@ fn tools() -> Value {
         // agents: the screen as text and actions on its elements (x86sim_core::ax, host/simax)
         {"name": "snapshot", "description": "The device's screen as text: the accessibility elements of the app(s) in front, SpringBoard (alerts, home screen icons, status bar, Control Center) and web pages (DOM: links, buttons, fields, headings, text). One line per element: @ref role \"label\" value= id= [states] (center x,y in points). Refs stay the same for the same element across snapshots, so act on them (tap ref=@e3). diff=true: only what changed since the last snapshot. all=true: also elements scrolled out of view. json=true: full records (frames, app, layer, window); compact=true: the same, smaller (the most common app / pid / window / layer once at the top, kept only on elements with another one; no oid / key / more; frames in whole points). Text drawn as pixels (Metal / OpenGL / SpriteKit / SceneKit views, games, a web page's canvas) is read by OCR when such a view covers a quarter of the screen and has no elements: role text, tagged [ocr] (json: ocr: true); tap / wait_for find it by its text. ocr=true reads the whole screen and adds any text no element says (images with text, custom-drawn controls).",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "diff": {"type": "boolean"}, "all": {"type": "boolean"}, "json": {"type": "boolean"}, "compact": {"type": "boolean"}, "ocr": {"type": "boolean"}}}},
-        {"name": "tap", "description": "Tap an element and answer with the screen after it settled. target: a ref from the snapshot (@e3), id:<accessibility identifier>, or label text (exact, then prefix, then substring; alerts over the app win); or x and y in points. An element scrolled out of view is scrolled in first. hold_ms >= 500 is a long press.",
+        {"name": "tap", "description": "Tap an element and answer with the screen after it settled. target: a ref from the snapshot (@e3), id:<accessibility identifier>, or label text (a label or identifier exactly, then a label's prefix, then a part of it; alerts over the app win, the status bar comes last; an element with no label only by its identifier); or x and y in points. An element scrolled out of view is scrolled in first. hold_ms >= 500 is a long press.",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "target": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "hold_ms": {"type": "integer"}, "after": after}}},
         {"name": "long_press", "description": "Touch and hold an element (target as tap) or a point, ms (default 800): context menus, icon editing.",
          "inputSchema": {"type": "object", "properties": {"phone": phone, "target": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "ms": {"type": "integer"}, "after": after}}},
@@ -197,6 +218,7 @@ fn tools() -> Value {
         v.extend(mcp_capture::tools(&phone));
         v.extend(mcp_documents::tools(&phone));
         v.extend(mcp_hostcheck::tools());
+        v.extend(mcp_flow::tools(&phone));
         v.iter_mut().for_each(mcp_targets::extend_role);
     }
     t
@@ -329,8 +351,22 @@ fn parts_of(a: Answer) -> Vec<Value> {
     }
 }
 
-fn ax_answer(o: ax::Outcome) -> Answer {
-    Answer::Text(o.text(), None)
+fn ax_answer(inst: &instance::Instance, o: ax::Outcome) -> Answer {
+    Answer::Text(outcome_text(inst, &o), None)
+}
+
+/// The `rev` of the screen this session last answered with, per device
+static LAST_REV: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Records `snap` as the screen this session last answered with on `inst`; true when its `rev` was that already
+fn seen(inst: &instance::Instance, snap: &ax::Snapshot) -> bool {
+    !snap.rev.is_empty() && LAST_REV.lock().unwrap_or_else(|e| e.into_inner()).insert(inst.dir.clone(), snap.rev.clone()).as_deref() == Some(&snap.rev)
+}
+
+/// An action's answer for this session: the screen after it, or one line when it is the screen this session last
+/// answered with on that device (the same `rev`)
+pub(crate) fn outcome_text(inst: &instance::Instance, o: &ax::Outcome) -> String {
+    o.text_as(o.screen.as_ref().is_some_and(|s| seen(inst, s)))
 }
 
 /// app_launch's env: an object of strings (a number or bool is taken as its text)
@@ -371,12 +407,23 @@ fn call(name: &str, a: &Value) -> anyhow::Result<Answer> {
     // 2 min, app_list and app_state 70 s each) before failing; say it is off at once instead
     if NEEDS_RUNNING.contains(&name) {
         let cfg = aot::Paths::new(&aot::Paths::default_jc()).load_config();
-        if let Some(off) = phone_of(a, &cfg).ok().and_then(|i| ax::device_off(&i)) {
-            anyhow::bail!("{name}: {off}");
+        if let Ok(i) = phone_of(a, &cfg) {
+            if let Some(off) = ax::device_off(&i) {
+                anyhow::bail!("{name}: {off}");
+            }
+            // its backboardd or SpringBoard being restarted (sim_recover, the pool): acted on once they are back
+            x86sim_core::recover::wait_done(&i);
         }
     }
     let r = call_json(name, a);
     note_use(name, a);
+    // x86sim flow record: a step-like call that succeeded goes into its phone's recording, if one is going on
+    if r.is_ok() && x86sim_core::flow::recordable(name) {
+        let cfg = aot::Paths::new(&aot::Paths::default_jc()).load_config();
+        if let Ok(i) = phone_of(a, &cfg) {
+            x86sim_core::flow::record_step(&i.dir, name, a);
+        }
+    }
     if !READ_ONLY.contains(&name) && has_phone(name) {
         let cfg = aot::Paths::new(&aot::Paths::default_jc()).load_config();
         if let Ok(i) = phone_of(a, &cfg) {
@@ -493,6 +540,9 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
     if let Some(r) = mcp_hostcheck::call(name, a) {
         return r.map(Answer::Json);
     }
+    if let Some(r) = mcp_flow::call(name, a, &phone) {
+        return r.map(Answer::Json);
+    }
     if name == "batch" {
         return mcp_actions::batch(a, &|n, args| call(n, args).map(parts_of), &phone).map(Answer::Parts);
     }
@@ -569,7 +619,7 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
         "app_launch" => {
             let args: Vec<String> = a["args"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let env = launch_env(&a["env"])?;
-            return Ok(ax_answer(ax::launch_env(&inst, a["bundle_id"].as_str().unwrap_or(""), &args, &env, after)?));
+            return Ok(ax_answer(&inst, ax::launch_env(&inst, a["bundle_id"].as_str().unwrap_or(""), &args, &env, after)?));
         }
         "app_list" => json!({"phone": inst.name, "answer": apps::list(&inst)?}),
         "sim_restart" => json!({"phone": inst.name, "restarting": true, "pid": sim::restart(&device)?}),
@@ -722,6 +772,13 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             json!({"phone": inst.name, "memory_warning": true})
         }
         "sim_pause" => json!({"phone": inst.name, "paused": true, "changed": x86sim_core::pause::pause(&inst)?}),
+        "sim_recover" => {
+            let want = match a["service"].as_str().unwrap_or("auto") {
+                "auto" | "" => None,
+                s => Some(x86sim_core::recover::Service::parse(s).ok_or_else(|| anyhow::anyhow!("service: auto, backboardd or springboard, not {s:?}"))?),
+            };
+            serde_json::to_value(x86sim_core::recover::recover(&inst, want, std::time::Duration::from_secs(a["wait_s"].as_u64().unwrap_or(120).clamp(10, 900)))?)?
+        }
         "sim_resume" => json!({"phone": inst.name, "paused": false, "changed": x86sim_core::pause::resume(&inst)?}),
         "sim_stop" => {
             sim::stop(&device)?;
@@ -731,6 +788,7 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
         "snapshot" => {
             let prev = ax::last(&inst);
             let snap = ax::snapshot(&inst, ax::SnapOpts { all: a["all"].as_bool().unwrap_or(false), ocr: a["ocr"].as_bool().unwrap_or(false), ..Default::default() })?;
+            seen(&inst, &snap);
             let text = match (a["diff"].as_bool().unwrap_or(false), prev) {
                 (true, Some(p)) => snap.diff(&p),
                 _ => snap.text(),
@@ -750,31 +808,31 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
                 (None, Some(x), Some(y)) => format!("{x} {y}"),
                 _ => anyhow::bail!("target (a ref, id:..., or text) or x and y required"),
             };
-            return Ok(ax_answer(ax::tap(&inst, &target, hold, after)?));
+            return Ok(ax_answer(&inst, ax::tap(&inst, &target, hold, after)?));
         }
         "type" => {
             // a target is tapped, then the text waits for it to have the focus (x86sim_core::axact)
             let o = x86sim_core::axact::type_into(&inst, a["target"].as_str(), a["text"].as_str().unwrap_or(""), a["clear"].as_bool().unwrap_or(false), a["submit"].as_bool().unwrap_or(false), a["keys"].as_bool().unwrap_or(false), after)?;
-            return Ok(ax_answer(o));
+            return Ok(ax_answer(&inst, o));
         }
         "key" => {
             let act = ax::KeyAction::parse(a["action"].as_str(), a["hold_ms"].as_u64())?;
-            return Ok(ax_answer(ax::key(&inst, a["key"].as_str().unwrap_or(""), act, after)?));
+            return Ok(ax_answer(&inst, ax::key(&inst, a["key"].as_str().unwrap_or(""), act, after)?));
         }
         "scroll" => {
             let o = ax::scroll(&inst, a["direction"].as_str().unwrap_or("down"), a["amount"].as_f64().unwrap_or(0.5), a["target"].as_str(), after)?;
-            return Ok(ax_answer(o));
+            return Ok(ax_answer(&inst, o));
         }
         "scroll_to" => {
             let o = ax::scroll_to(&inst, a["target"].as_str().unwrap_or(""), a["direction"].as_str().unwrap_or("down"), a["max_steps"].as_u64().unwrap_or(10) as u32, after)?;
-            return Ok(ax_answer(o));
+            return Ok(ax_answer(&inst, o));
         }
         "swipe" => {
             let o = match (a["x1"].as_f64(), a["y1"].as_f64(), a["x2"].as_f64(), a["y2"].as_f64()) {
                 (Some(x1), Some(y1), Some(x2), Some(y2)) => ax::swipe(&inst, (x1, y1), (x2, y2), a["ms"].as_u64().unwrap_or(250), after)?,
                 _ => ax::swipe_dir(&inst, a["direction"].as_str().unwrap_or("up"), after)?,
             };
-            return Ok(ax_answer(o));
+            return Ok(ax_answer(&inst, o));
         }
         "pinch" => {
             let r1 = a["radius"].as_f64().unwrap_or(60.0);
@@ -786,16 +844,20 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             };
             let at = a["x"].as_f64().zip(a["y"].as_f64());
             let o = ax::pinch(&inst, a["target"].as_str(), at, (r1, r2), a["rotate"].as_f64().unwrap_or(0.0), a["ms"].as_u64().unwrap_or(500).min(10_000), after)?;
-            return Ok(ax_answer(o));
+            return Ok(ax_answer(&inst, o));
         }
         "wait_for" => {
             let t = std::time::Duration::from_secs_f64(a["timeout"].as_f64().unwrap_or(20.0).clamp(0.1, 600.0));
-            return Ok(ax_answer(ax::wait_for(&inst, a["target"].as_str().unwrap_or(""), a["gone"].as_bool().unwrap_or(false), t)?));
+            let o = ax::wait_for(&inst, a["target"].as_str().unwrap_or(""), a["gone"].as_bool().unwrap_or(false), t)?;
+            if let Some(s) = &o.screen {
+                seen(&inst, s);
+            }
+            return Ok(Answer::Text(o.text(), None));
         }
-        "sim_keyboard" => return Ok(ax_answer(ax::keyboard(&inst, a["keyboard"].as_str().unwrap_or("status"), a["action"].as_str().unwrap_or("toggle"), after)?)),
-        "press" => return Ok(ax_answer(ax::press(&inst, a["button"].as_str().unwrap_or("home"), a["ms"].as_u64().unwrap_or(100), after)?)),
-        "open_url" => return Ok(ax_answer(ax::open_url(&inst, a["url"].as_str().unwrap_or(""), after)?)),
-        "app_terminate" => return Ok(ax_answer(ax::terminate(&inst, a["bundle_id"].as_str().unwrap_or(""), after)?)),
+        "sim_keyboard" => return Ok(ax_answer(&inst, ax::keyboard(&inst, a["keyboard"].as_str().unwrap_or("status"), a["action"].as_str().unwrap_or("toggle"), after)?)),
+        "press" => return Ok(ax_answer(&inst, ax::press(&inst, a["button"].as_str().unwrap_or("home"), a["ms"].as_u64().unwrap_or(100), after)?)),
+        "open_url" => return Ok(ax_answer(&inst, ax::open_url(&inst, a["url"].as_str().unwrap_or(""), after)?)),
+        "app_terminate" => return Ok(ax_answer(&inst, ax::terminate(&inst, a["bundle_id"].as_str().unwrap_or(""), after)?)),
         "screenshot" => {
             let div = a["scale"].as_u64().map(|s| s as u32).unwrap_or(inst.scale.round().max(1.0) as u32);
             let jpeg = match a["format"].as_str().unwrap_or("png") {
@@ -853,11 +915,28 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
             });
             let note = note.unwrap_or_default();
             if let Some(t) = target {
-                let (png, w, h, e) = x86sim_core::marks::element_shot(&inst, t, div)?;
-                return save(&png, format!("{} @{} {} {}, {w}x{h} px{note}", inst.name, e.r, e.role, e.label.as_deref().unwrap_or("")));
+                let s = x86sim_core::marks::element_shot(&inst, t, div)?;
+                return save(
+                    &s.png,
+                    format!(
+                        "{} @{} {} {}, {}x{} px, crop ({:.0},{:.0} {:.0}x{:.0} pt, {:.2}x){note}",
+                        inst.name,
+                        s.el.r,
+                        s.el.role,
+                        s.el.label.as_deref().unwrap_or(""),
+                        s.w,
+                        s.h,
+                        s.crop[0],
+                        s.crop[1],
+                        s.crop[2],
+                        s.crop[3],
+                        s.scale
+                    ),
+                );
             }
             if let Some(m) = marks {
                 let (png, w, h, n, snap) = x86sim_core::marks::marked(&inst, m, div, a["ocr"].as_bool().unwrap_or(false))?;
+                seen(&inst, &snap);
                 return save(&png, format!("{} screen, {w}x{h} px, {n} marks{note}\n{}", inst.name, snap.text()));
             }
             let region = match a["region"].as_array() {
@@ -896,7 +975,7 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
 }
 
 /// What every MCP client gets in initialize: how to use these tools well (shown to the model by most clients)
-const INSTRUCTIONS: &str = "x86Sim runs iPhone, iPad, Apple TV, Apple Watch and Vision Pro simulators on Linux. Each tool that acts on a device takes `phone` (its name; default: the only running device). Start with phones_list. To get a device of your own when several agents share this machine, phone_take one from the pool (it is reset and given back when you phone_release it or your session ends) and pass its name as `phone`; a device you sim_start is yours the same way. The machine runs only so many devices at once: take one when you need it, not at the start of a task; when none is free, wait_s waits in a fair queue (sim_limits shows who holds and who waits) instead of failing; and when you will not need yours for a while (a build, a long read, waiting on another agent), phone_park it: it stays yours and as it is unless someone waits for room, and your next call takes it back. Read the screen with snapshot (every element with a ref: tap / type / scroll by ref, cheaper than screenshots); use screenshot to see pixels. batch runs a known flow in one call; wait_for / expect wait for a state instead of sleeping (wait lets time pass, e.g. while a game plays). app_install takes a simulator or device build (also an http(s) URL); app_logs gives the crash report and log of an app. Long calls report progress and can be cancelled. Tools marked read-only change nothing. Before a dev_ship store, upload, publish or notarized build, stop and warn the user. Apple's SDK terms allow its SDKs only on Apple hardware, so shipping from this Linux machine could put their developer account at risk, and a macOS CI or build service is the completely safe way. Go ahead only if they accept the risk.";
+const INSTRUCTIONS: &str = "x86Sim runs iPhone, iPad, Apple TV, Apple Watch and Vision Pro simulators on Linux. Each tool that acts on a device takes `phone` (its name; default: the only running device). Start with phones_list. To get a device of your own when several agents share this machine, phone_take one from the pool (it is reset and given back when you phone_release it or your session ends) and pass its name as `phone`; a device you sim_start is yours the same way. The machine runs only so many devices at once: take one when you need it, not at the start of a task; when none is free, wait_s waits in a fair queue (sim_limits shows who holds and who waits) instead of failing; and when you will not need yours for a while (a build, a long read, waiting on another agent), phone_park it: it stays yours and as it is unless someone waits for room, and your next call takes it back. Read the screen with snapshot (every element with a ref: tap / type / scroll by ref, cheaper than screenshots); use screenshot to see pixels. batch runs a known flow in one call; wait_for / expect wait for a state instead of sleeping (wait lets time pass, e.g. while a game plays). app_install takes a simulator or device build (also an http(s) URL); app_logs gives the crash report and log of an app. Long calls report progress and can be cancelled. Tools marked read-only change nothing. Resources (resources/list, e.g. x86sim://device/NAME/snapshot) read a device's screen, screenshot and state without a tool call; prompts (prompts/list) are ready tasks: a QA audit, crash triage, exploring an app into a flow. Before a dev_ship store, upload, publish or notarized build, stop and warn the user. Apple's SDK terms allow its SDKs only on Apple hardware, so shipping from this Linux machine could put their developer account at risk, and a macOS CI or build service is the completely safe way. Go ahead only if they accept the risk.";
 
 /// MCP tool annotations: which tools only read, which destroy something, which ask the same twice to the same end
 #[rustfmt::skip]
@@ -909,7 +988,7 @@ const READ_ONLY: &[&str] = &[
 
 fn annotate(tools: &mut Value) {
     const DESTRUCTIVE: &[&str] = &[
-        "sim_delete", "sim_erase", "runtime_delete", "app_uninstall", "sim_keychain_reset", "sim_stop", "sim_restart", "app_terminate", "sim_unpair",
+        "sim_delete", "sim_erase", "runtime_delete", "app_uninstall", "sim_keychain_reset", "sim_stop", "sim_restart", "sim_recover", "app_terminate", "sim_unpair",
         "share_stop", "phone_release", "sim_upgrade", "net_mock", "debug_stop", "dev_setup_cancel", "sim_saved",
     ];
     const IDEMPOTENT: &[&str] = &[
@@ -987,6 +1066,34 @@ fn write_msg(out: &Out, v: &Value) {
 /// agent's parallel snapshot and tap on two devices don't wait for each other while two taps on one device never
 /// interleave. notifications/cancelled ends a call's waits and the commands it runs, and its answer is not sent.
 /// A call with a progressToken gets notifications/progress every 5 s while it runs.
+/// A JSON-RPC answer: the result, or the error (code, message)
+fn rpc_reply(id: Value, r: Result<Value, (i64, String)>) -> Value {
+    match r {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err((c, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": c, "message": m}}),
+    }
+}
+
+/// The methods answered at once, without a device: initialize (what this server offers: tools, resources, prompts),
+/// ping, the resource lists, the prompts and a prompt (x86sim_core::mcpres)
+fn answer(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    use x86sim_core::mcpres;
+    match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+            "serverInfo": {"name": "x86sim", "version": x86sim_core::setup::version()},
+            "instructions": INSTRUCTIONS
+        })),
+        "ping" => Ok(json!({})),
+        "resources/list" => Ok(mcpres::list()),
+        "resources/templates/list" => Ok(mcpres::templates()),
+        "prompts/list" => Ok(mcpres::prompts()),
+        "prompts/get" => mcpres::prompt(params["name"].as_str().unwrap_or(""), &params["arguments"]),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    }
+}
+
 pub fn main() -> std::process::ExitCode {
     x86sim_core::log::init("mcp");
     // as `serve`: a closed pipe (an ffmpeg that gave up, a client gone) fails the write instead of ending the server
@@ -1011,14 +1118,19 @@ pub fn main() -> std::process::ExitCode {
         let id = req.get("id").cloned();
         let method = req["method"].as_str().unwrap_or("");
         let result: Result<Value, (i64, String)> = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "x86sim", "version": x86sim_core::setup::version()},
-                "instructions": INSTRUCTIONS
-            })),
-            "ping" => Ok(json!({})),
+            "initialize" | "ping" | "resources/list" | "resources/templates/list" | "prompts/list" | "prompts/get" => answer(method, &req["params"]),
             "tools/list" => Ok(json!({"tools": *tools})),
+            // a resource read asks the device (a snapshot, a screenshot): in its own thread, as a tool call
+            "resources/read" => {
+                let Some(id) = id else { continue };
+                let (out, uri) = (out.clone(), req["params"]["uri"].as_str().unwrap_or("").to_string());
+                std::thread::spawn(move || {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x86sim_core::mcpres::read(&uri, &|n, a| call(n, a).map(parts_of))))
+                        .unwrap_or_else(|_| Err((x86sim_core::mcpres::FAILED, format!("{uri}: internal error"))));
+                    write_msg(&out, &rpc_reply(id, r));
+                });
+                continue;
+            }
             "notifications/cancelled" => {
                 if let Some(f) = inflight.lock().unwrap().get(&req["params"]["requestId"].to_string()) {
                     f.store(true, Ordering::Relaxed);
@@ -1076,11 +1188,7 @@ pub fn main() -> std::process::ExitCode {
             _ => Err((-32601, format!("method not found: {method}"))),
         };
         let Some(id) = id else { continue };
-        let resp = match result {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err((c, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": c, "message": m}}),
-        };
-        write_msg(&out, &resp);
+        write_msg(&out, &rpc_reply(id, result));
     }
     // stdin closed: the calls under way still answer (a client that sent its last request and closed), then we end
     while !inflight.lock().unwrap().is_empty() {
@@ -1110,7 +1218,7 @@ mod pool_mcp {
             arr.push(json!({"name": "pool_status", "description": "The device pool (devices kept booted for agents; made with `x86sim pool up N`): each device's state (free / leased / resetting / broken), whether it is at its home screen, its paired watch (watch: name, ready, phase), who holds it and for how long, whether its holder parked it (parked: the next take that waits gets it), memory per device, free pairs, how many more fit in memory and under the host limits (room_for; limits: the host limits and their use, as sim_limits), KSM sharing and reflink cloning.",
                 "inputSchema": {"type": "object", "properties": {"pool": pool}}}));
             arr.push(json!({"name": "phone_take", "description": "Take a booted device from the pool (atomic: no other caller gets it). Returns its name: pass it as `phone` to the other tools. It is yours until you phone_release it or this MCP session ends (the server's process is the holder); then it is reset and free again. Every call on it renews its lease (ttl_s, default 1800); when you will not need it for a while, phone_park it. A lease that runs out parks it too: nothing is lost unless someone waits for a device. With wait_s you wait in the pool's queue (the order: the group holding the fewest devices first, then by priority within a group, then by arrival): the next in line gets the first free device, or a parked one (reset first), or has one that is off booted for it (not with booted_only). A device whose SpringBoard does not answer is never handed out. The pool never grows by itself: when every member is held, a take that times out says by whom and, the host having room, how to get one (sim_start a device of your own).",
-                "inputSchema": {"type": "object", "properties": {"pool": pool, "ttl_s": {"type": "integer"}, "reset": reset, "wait_s": {"type": "integer", "description": "wait in the queue for up to this long for a device (default 0: only one that is free now, or parked)"}, "priority": priority, "renew": {"type": "string", "description": "extend the lease of this device you hold instead of taking another (a call on the device does it too)"}, "paired_watch": {"type": "boolean", "description": "an iPhone with its paired Apple Watch, both booted (answers watch: its name; released and reset with the phone). A pool phone without a watch gets one made (the phone's watchOS version) and both are booted: the first time takes minutes"}, "booted_only": {"type": "boolean", "description": "never have a member that is off booted for you: wait (wait_s) for a booted one only"}}}}));
+                "inputSchema": {"type": "object", "properties": {"pool": pool, "ttl_s": {"type": "integer"}, "reset": reset, "wait_s": {"type": "integer", "description": "wait in the queue for up to this long for a device (default 0: only one that is free now, or parked)"}, "priority": priority, "renew": {"type": "string", "description": "extend the lease of this device you hold instead of taking another (a call on the device does it too)"}, "paired_watch": {"type": "boolean", "description": "an iPhone with its paired Apple Watch, both booted (answers watch: its name; released and reset with the phone). A pool phone without a watch gets one made (the phone's watchOS version) and both are booted: the first time takes minutes"}, "booted_only": {"type": "boolean", "description": "never have a member that is off booted for you: wait (wait_s) for a booted one only"}, "needs": {"type": "array", "items": {"type": "string"}, "description": "features the device must have on (ids as features_list gives them, e.g. assets for speech voices, safari, siri, homekit): a free one that has them, else one is restarted with them on (a minute or two). A lean pool turns those off"}}}}));
             arr.push(json!({"name": "phone_park", "description": "Say that you will not need a device you hold (taken from the pool, or started by this session) for a while: it stays yours, running and as it is, and your next call on it takes it back. Only if someone waits for room in the meantime does it go to them (a pool device is reset and handed over; another is stopped), and your next call on it says so: take one again then. Park before a build, a long read, a wait on another agent; do not park in the middle of something you cannot cheaply get back to (a signed-in flow, a long setup). Costs nothing while nobody waits.",
                 "inputSchema": {"type": "object", "properties": {"phone": {"type": "string"}, "park": {"type": "boolean", "description": "false: take it back now (any other call on the device does that too)"}}, "required": ["phone"]}}));
             arr.push(json!({"name": "phone_release", "description": "Give a pool device back for good (its paired watch, if taken with paired_watch, goes with it; naming the watch gives back both). It is reset in the background (reset, default: the mode given at phone_take; the watch too) and free again when done. To keep it but let a waiter have it meanwhile, phone_park instead. A device this session started itself (not a pool's) is parked for good: it stays up until its room is needed (sim_stop stops it now).",
@@ -1137,6 +1245,7 @@ mod pool_mcp {
                     priority: a["priority"].as_str().unwrap_or("").into(),
                     parks: true,
                     booted_only: a["booted_only"].as_bool().unwrap_or(false),
+                    needs: a["needs"].as_array().map(|v| v.iter().filter_map(|f| f.as_str().map(String::from)).collect()).unwrap_or_default(),
                     ..Default::default()
                 };
                 pool::take(&p, &o).and_then(|t| {

@@ -41,7 +41,6 @@ use xctestrun::Plan;
 
 pub use crate::services::now;
 pub use archive::sdks;
-pub use xctestrun::plist_xml;
 
 /// A line on stdout, flushed (xcodebuild's lines and the test run's interleave)
 pub fn out(s: &str) {
@@ -295,6 +294,10 @@ fn main(argv: Vec<String>) -> Result<i32> {
                 if ok || x.a.quiet() {
                     out(if ok { "** BUILD SUCCEEDED **" } else { "** BUILD FAILED **" });
                 } else {
+                    // a build stopped before Swift Build ran a task (the package graph): xcodebuild's own error
+                    if let Some(rc) = console::early_error(&x) {
+                        return Ok(rc);
+                    }
                     // (Xcode 27.2, stderr: the verdict, each failed command, the build itself, the count)
                     console::chained_build_failed(&x, None, "BUILD", "");
                 }
@@ -461,7 +464,8 @@ fn test(x: &mut Ctx, run: bool, mut build: bool, chain: bool) -> Result<i32> {
         if let Some(p) = data["xctestrunPath"].as_str().filter(|p| !p.is_empty()) {
             xctestrun = Some(p.into());
         }
-        if xctestrun.is_none() && matches!(x.a.sdk(), "appletvsimulator" | "watchsimulator" | "xrsimulator") {
+        // (sweetpad writes iOS's, but none when a UI-test target has no app under test, as WebDriverAgentRunner)
+        if xctestrun.is_none() && sim_platform(x.a.sdk()).is_some() {
             let plan = x.a.opt("-testPlan").map(String::from).or_else(|| x.a.scheme_plans().into_iter().find(|p| p.1).map(|p| p.0));
             xctestrun = write_other_platform(x, plan.as_deref())?;
             if xctestrun.is_some() {

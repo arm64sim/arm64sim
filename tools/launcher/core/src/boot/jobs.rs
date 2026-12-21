@@ -211,6 +211,10 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // ClockAngel (iOS; angel, on demand, as in Apple's simulator): the alarm and timer alert UI, which liveactivitiesd names
 // as an alarm's content source. Without it an AlarmKit alarm reached "alerting" and its notification was delivered, but
 // no alert appeared.
+// generativeexperiencesd (iOS, visionOS; on demand, pressured exit, no RunAtLoad/KeepAlive; issue #725): owns
+// com.apple.generativeexperiences.ExternalProviderService. Without it, opening Settings -> Siri caused Preferences'
+// GenerativePartnerService to busy-retry the lookup ~1000/s with no backoff (~115% CPU in Preferences, flooding logd).
+// modelmanagerd, modelcatalogd and dasd stay gated behind X86SIM_FM_RELAY below.
 const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.apple.backboardd com.apple.SpringBoard
     com.apple.sleepd com.apple.TextInput.kbd com.apple.FileCoordination com.apple.usernotificationsd
     com.apple.InputUI com.apple.assistantd com.apple.assetsd com.apple.geod com.apple.navd com.apple.Maps.mapssyncd
@@ -233,7 +237,7 @@ const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.appl
     com.apple.shazamd com.apple.backgroundassets.user com.apple.merchantd com.apple.itunescloudd
     com.apple.sensorkitd com.apple.biomed com.apple.WebBookmarks.webbookmarksd com.apple.intelligencecontextd
     com.apple.akd com.apple.appstored com.apple.eligibilityd com.apple.ShortcutsUI com.apple.ClockAngel
-    com.apple.audio.systemsoundserver-simd";
+    com.apple.audio.systemsoundserver-simd com.apple.generativeexperiencesd";
 // eligibilityd (iOS since xctest-parity, as visionOS below): runs at boot until it has written
 // /var/db/eligibilityd/eligibility.plist (KeepAlive PathState), then exits, as in Apple's simulators. Without the file
 // every app's (and hosted test's) os_eligibility read logged "[library] load_eligibility_plist: Failed to open
@@ -244,8 +248,16 @@ const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.appl
 // failed at its lookup (kAFAssistantErrorDomain 221) and the Siri button's overlay closed itself ~0.5 s after it came up,
 // often while the button was still held, so presses looked lost until one came up slowly enough to be seen. With it
 // Siri listens (simaudio's input) until its end-of-speech timeout, as on a standard boot. ~30 MB (jetsam keeps it).
-const UI_SLIM: &str = "com.apple.backboardd com.apple.SpringBoard com.apple.TextInput.kbd com.apple.FileCoordination com.apple.InputUI
-    com.apple.assistantd com.apple.campo com.apple.corespeechd com.apple.sleepd com.apple.eligibilityd";
+// pasted too (#739; on demand, no idle cost until something uses a pasteboard), as on a standard boot and in Apple's
+// simulators: without it every UIPasteboard read on a slim phone (the hub's "Slim") was nil, a string set read back as
+// nil at once, and `x86sim pbpaste` printed nothing after a `pbcopy`.
+// installcoordinationd too, on every platform's slim list (#739; on demand, as in the standard lists): the hub calls Slim
+// "for tests", but without it a slim phone could not install anything, so `x86sim install` and `x86sim test` (which
+// installs the host app and the UI-test runner first) failed at once ("Failed to create IXPlaceholder ...
+// com.apple.installcoordinationd ... lookup error 3"). Apple's simulators have it in every device.
+const UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.SpringBoard com.apple.TextInput.kbd
+    com.apple.FileCoordination com.apple.InputUI com.apple.assistantd com.apple.campo com.apple.corespeechd com.apple.sleepd
+    com.apple.eligibilityd com.apple.pasteboard.pasted";
 const FULL_UI: &str = "com.apple.chronod";
 // FileProvider (Speed 16, on demand: started when Files opens): fileproviderd + the sim2host stand-in (host/fpsim2host) give Files its Browse locations (iCloud Drive, On My iPhone, Recently Deleted). Without them Files only
 // showed Recents. DesktopServicesHelper (Speed 17, on demand): Files lists On My iPhone (the LocalStorage domain, no
@@ -273,7 +285,7 @@ fn ours(platform: &str, hostdir: &str, fm: bool, hid: bool) -> Vec<String> {
     let h = |n: &str| format!("host/{n}/{hostdir}/{n}");
     let mut v = vec![];
     if fm && matches!(platform, "ios" | "xros") {
-        v.extend(["com.apple.modelmanagerd", "com.apple.modelcatalogd", "com.apple.generativeexperiencesd", "com.apple.dasd"].map(String::from));
+        v.extend(["com.apple.modelmanagerd", "com.apple.modelcatalogd", "com.apple.dasd"].map(String::from));
         v.push(format!("com.x86sim.mmhost={}|mach:com.apple.modelmanager.simulator|env:X86SIM_FMRELAY_SOCK=/var/run/x86sim-fmrelay.sock", h("mmhost")));
     }
     v.push(format!("com.x86sim.openurl={}", h("openurl")));
@@ -339,7 +351,8 @@ const TV_UI: &str = "com.apple.installcoordinationd com.apple.backboardd com.app
     com.apple.accountsd com.apple.amsaccountsd com.apple.devicecheckd com.apple.gamed com.apple.linkd
     com.apple.backgroundassets.user com.apple.videosubscriptionsd com.apple.managedconfiguration.profiled
     com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd";
-const TV_UI_SLIM: &str = "com.apple.backboardd com.apple.Pineboard com.apple.TextInput.kbd com.apple.FileCoordination";
+const TV_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.Pineboard com.apple.TextInput.kbd
+    com.apple.FileCoordination";
 // corespotlightd (watchOS, on demand, sdkcov P7): the watch's Spotlight index (com.apple.spotlight.IndexAgent; no
 // searchd on watchOS). Intents keeps donated interactions there: without it INInteraction.delete(with:) /
 // deleteAll failed (IntentsErrorDomain 1904 / 1902) and INRelevantShortcutStore.setRelevantShortcuts with
@@ -377,8 +390,8 @@ const WATCH_UI: &str = "com.apple.installcoordinationd com.apple.backboardd com.
     com.apple.remindd com.apple.mediaremoted com.apple.gamed com.apple.linkd
     com.apple.telephonyutilities.callservicesd com.apple.corespotlightd com.apple.itunescloudd com.apple.shazamd
     com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd";
-const WATCH_UI_SLIM: &str = "com.apple.backboardd com.apple.Carousel com.apple.TextInput.kbd com.apple.FileCoordination
-    com.apple.nanoregistryd com.apple.nanotimekitd";
+const WATCH_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.Carousel com.apple.TextInput.kbd
+    com.apple.FileCoordination com.apple.nanoregistryd com.apple.nanotimekitd";
 // Platforms 2: visionOS. SurfBoard is its SpringBoard; vhmdd (the simulator's virtual head-mounted display,
 // com.apple.vhmdd-sim) and wakeboardd (the hmd presentable / post-process server) put the room on the screen;
 // pointeruid is the look-and-pinch pointer. RealityEnvironment (a LaunchAngel) is the room itself and hosts
@@ -424,9 +437,10 @@ const XR_UI: &str = "com.apple.togetherd com.apple.installcoordinationd com.appl
     com.apple.eligibilityd com.apple.telephonyutilities.callservicesd com.apple.videosubscriptionsd
     com.apple.shazamd com.apple.WebBookmarks.webbookmarksd com.apple.medialibraryd com.apple.backgroundassets.user
     com.apple.itunescloudd com.apple.biomed com.apple.akd com.apple.intelligencecontextd com.apple.ShortcutsUI
-    com.apple.audio.systemsoundserver-simd";
-const XR_UI_SLIM: &str = "com.apple.backboardd com.apple.SurfBoard com.apple.vhmdd com.apple.wakeboardd com.apple.RealityEnvironment
-    com.apple.TextInput.kbd com.apple.FileCoordination";
+    com.apple.audio.systemsoundserver-simd com.apple.generativeexperiencesd";
+// slim: pasted and installcoordinationd as on iOS (#739, UI_SLIM).
+const XR_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.SurfBoard com.apple.vhmdd com.apple.wakeboardd
+    com.apple.RealityEnvironment com.apple.TextInput.kbd com.apple.FileCoordination com.apple.pasteboard.pasted";
 // No fpsim2host on tvOS / watchOS: their FileProvider has no FPSimulatorSupportInterface (no Files app), so it exited 1
 // at every boot. visionOS's has it, and fileproviderd needs the sim2host service there too: without it every sim2host
 // call failed and an app's replicated FileProvider domain could not even be added ("cannotSetXattr" for its
@@ -554,6 +568,26 @@ mod tests {
             assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.ShortcutsUI".into()), "{p}");
         }
         assert!(!list("tvos", "arm64-tvos", "std", false, false).contains(&"com.apple.ShortcutsUI".into()));
+        // #725: Settings -> Siri busy-retries com.apple.generativeexperiences.ExternalProviderService without it
+        for p in ["ios", "xros"] {
+            assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.generativeexperiencesd".into()), "{p}");
+            assert_eq!(list(p, "arm64", "std", true, false).iter().filter(|x| x.as_str() == "com.apple.generativeexperiencesd").count(), 1, "{p}");
+        }
+        // #739: the pasteboard (pasted, on demand) in every profile that runs apps on iOS and visionOS, slim too
+        for p in ["ios", "xros"] {
+            for prof in ["slim", "std", "full"] {
+                let l = list(p, "arm64", prof, false, false);
+                assert_eq!(l.iter().filter(|x| x.as_str() == "com.apple.pasteboard.pasted").count(), 1, "{p} {prof}");
+            }
+        }
+        // #739: app installs (installcoordinationd, on demand) in every profile that runs apps, on every platform: slim
+        // phones are the hub's "for tests", and x86sim test installs the host app first
+        for p in ["ios", "tvos", "watchos", "xros"] {
+            for prof in ["slim", "std", "full"] {
+                let l = list(p, "arm64", prof, false, false);
+                assert_eq!(l.iter().filter(|x| x.as_str() == "com.apple.installcoordinationd").count(), 1, "{p} {prof}");
+            }
+        }
         // system sounds, notification sounds: AudioToolbox's system sound server, on every platform
         for p in ["ios", "tvos", "watchos", "xros"] {
             assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.audio.systemsoundserver-simd".into()), "{p}");
@@ -567,7 +601,9 @@ mod tests {
         std::fs::create_dir_all(&dev).unwrap();
         crate::features::apply_preset(&dev, "lean").unwrap();
         let f = features(&dev);
-        for j in ["com.apple.homed", "com.apple.gamed", "com.apple.managedappdistributiond", "com.apple.PosterBoard", "com.apple.campo"] {
+        // and simslim's idle services (webbookmarksd, mobileassetd, axassetsd: ~140 MB RSS a phone)
+        for j in ["com.apple.homed", "com.apple.gamed", "com.apple.managedappdistributiond", "com.apple.PosterBoard", "com.apple.campo",
+                  "com.apple.WebBookmarks.webbookmarksd", "com.apple.mobileassetd", "com.apple.accessibility.axassetsd"] {
             assert!(f.drop.contains(&j.to_string()), "{j} {:?}", f.drop);
         }
         // assistantd: the keyboard's (dictation availability); searchd: Files' (still on); sharingd, iconservicesagent,
@@ -576,6 +612,13 @@ mod tests {
             assert!(!f.drop.contains(&j.to_string()), "{j}");
         }
         assert_eq!(crate::features::preset_of(&crate::features::load(&dev)).as_deref(), Some("lean"));
+        // pool take --needs: assets back on keeps mobileassetd, which Siri (still off) also lists
+        let needs = vec!["assets".to_string()];
+        assert!(!crate::features::has(&dev, &needs));
+        assert!(crate::features::turn_on(&dev, &needs).unwrap() && !crate::features::turn_on(&dev, &needs).unwrap());
+        assert!(crate::features::has(&dev, &needs) && !features(&dev).drop.iter().any(|j| j == "com.apple.mobileassetd"));
+        assert!(crate::features::check(&["push".into()]).is_err() && crate::features::check(&needs).is_ok());
+        crate::features::apply_preset(&dev, "lean").unwrap();
         // the defaults (full) keep all three
         crate::features::apply_preset(&dev, "full").unwrap();
         assert!(!features(&dev).drop.iter().any(|j| j == "com.apple.homed" || j == "com.apple.gamed" || j == "com.apple.managedappdistributiond"));

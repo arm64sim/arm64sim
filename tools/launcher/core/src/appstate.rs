@@ -338,6 +338,18 @@ fn abort_line(text: &str) -> Option<String> {
     Some(r)
 }
 
+/// The translator's log folders of a phone, newest boot first: libarm64jit's lines of each process, and libsimshim's
+/// (<prefix>/private/var/tmp/x86sim-a64/<exe>.<pid>.log; the last boot's in x86sim-a64.prev). They are not in the
+/// process's stderr, which is the app's console.
+fn translator_dirs(prefix: &std::path::Path) -> [PathBuf; 2] {
+    [prefix.join("private/var/tmp/x86sim-a64"), prefix.join("private/var/tmp/x86sim-a64.prev")]
+}
+
+/// The translator's log of one process of this boot (`exe`: its executable's file name), empty when it has none
+pub fn translator_log(inst: &Instance, exe: &str, pid: i64) -> String {
+    read(&translator_dirs(&dirs(inst).1)[0].join(format!("{exe}.{pid}.log")).to_string_lossy())
+}
+
 /// Why a process of `exe` aborted, newest first by file time: simshim's records in the device's log folder
 /// (data/var/log/x86sim-exit/<exe>.<pid>.log) and the translator's process logs (<prefix>/private/var/tmp/x86sim-a64
 /// and .prev, <exe>.<pid>.log: dyld's halts come before libsimshim is loaded). `pid`: only that process's; else the
@@ -347,7 +359,8 @@ pub fn abort_reason(inst: &Instance, exe: &str, pid: Option<u32>, max_age: Durat
         return None;
     }
     let prefix = dirs(inst).1;
-    let roots = [inst.dir.join("data/var/log/x86sim-exit"), prefix.join("private/var/tmp/x86sim-a64"), prefix.join("private/var/tmp/x86sim-a64.prev")];
+    let [t, prev] = translator_dirs(&prefix);
+    let roots = [inst.dir.join("data/var/log/x86sim-exit"), t, prev];
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = vec![];
     for d in roots {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -563,11 +576,6 @@ fn launched_process(inst: &Instance, pid: u32) -> Option<ProcId> {
         let r = procs.get(&host)?;
         (r.state != 'Z' && r.state != 'X' && ns_pid(host) == pid).then_some(ProcId { pid: host, start: r.start })
     })
-}
-
-/// Is a process with this pid (inside the phone) alive on it
-pub fn alive(inst: &Instance, pid: u32) -> bool {
-    launched_process(inst, pid).is_some_and(ProcId::alive)
 }
 
 /// Why a launch failed, from what launchd logged since (`n0` exit lines before it): "; exit(3) at ..."

@@ -39,6 +39,8 @@ $SIM -o "$O/shimrebind.sim" "$S/shimrebind.c"
 # GitHub issue #231: a stop-the-world GC over many threads, and the library its dyld workers dlopen / dlclose
 $SIM -o "$O/gcsuspend.sim" "$S/gcsuspend.c"
 $SIM -dynamiclib -install_name @rpath/gcsuspend-lib.dylib -o "$O/gcsuspend-lib.dylib" "$S/gcsuspend-lib.c"
+# and darlingserver's interrupt handling: threads suspended while they wait in mach_msg (the handler's stack is kept)
+$SIM -o "$O/intrstack.sim" "$S/intrstack.c"
 # and the incremental GC's reads: thread_get_state of threads that are not suspended
 $SIM -o "$O/getstaterun.sim" "$S/getstaterun.c"
 # and its native fault in dyld_sim's loader scan: images whose mach header is not a valid one (gcsuspend-lib.dylib too)
@@ -49,10 +51,15 @@ $SIM -Wall -o "$O/memshare.sim" "$S/memshare.c"
 $SIM -Wall -o "$O/ringshare.sim" "$S/ringshare.c"
 # GitHub issue #375: the message of a deleted mach port knote's last event is still readable by its receiver
 $SIM -Wall -o "$O/machlate.sim" "$S/machlate.c"
+# GitHub issue #765: a mach port knote (without a buffer, or with its own) waited on by several threads: each message once, with
+# its voucher (a message handled twice cost metalhostd a voucher reference: "Voucher port corruption")
+$SIM -Wall -o "$O/machdup.sim" "$S/machdup.c"
 # and a null-dereference handler that edits the context while a GC suspends and reads the faulting threads
 $SIM -Wall -o "$O/sigctxgc.sim" "$S/sigctxgc.c"
 # hw.cpufrequency answers as on Apple's simulator: ENOENT in an arm64 process, and a length query does not crash
 $SIM -Wall -o "$O/cpufreqprobe.sim" "$S/cpufreqprobe.c"
+# proc_pidinfo's platform and UUID of an arm64 program: its own, not arm64host's (installs failed with platform 1)
+$SIM -Wall -o "$O/procident.sim" "$S/procident.c"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -mcpu=apple-m1 -O1 -o "$O/fp16x.sim" "$S/fp16x.c"
 for k in sim mac; do
   if [ $k = sim ]; then sdk=iphonesimulator; tgt=arm64-apple-ios17.0-simulator; else sdk=macosx; tgt=arm64-apple-macos14.0; fi

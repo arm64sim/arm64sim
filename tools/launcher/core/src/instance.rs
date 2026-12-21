@@ -319,12 +319,23 @@ pub fn wait_launched(inst: &Instance, pid: u32, secs: u64) -> Result<()> {
             if crate::devlife::running(&inst.dir) {
                 return Ok(());
             }
-            let why = crate::boot::failure(&inst.state_dir, since).unwrap_or_else(|| {
-                let log = std::fs::read_to_string(boot_log(inst)).unwrap_or_default();
-                let tail: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
-                tail[tail.len().saturating_sub(3)..].join(" / ")
-            });
-            return Err(crate::exit::fail(1, format!("{} did not start: {}", inst.name, if why.is_empty() { format!("its boot ended (see {})", boot_log(inst).display()) } else { why })));
+            let blog = boot_log(inst);
+            let lsim = inst.state_dir.join("lsim.out");
+            let why = crate::boot::failure_summary(&inst.state_dir, &blog, since);
+            let mut logs: Vec<String> = Vec::new();
+            if blog.is_file() {
+                logs.push(blog.display().to_string());
+            }
+            if lsim.is_file() {
+                logs.push(lsim.display().to_string());
+            }
+            let log_hint = if logs.is_empty() { String::new() } else { format!(" (logs: {})", logs.join(", ")) };
+            let msg = if why.is_empty() {
+                format!("{} did not start: its boot ended{log_hint}", inst.name)
+            } else {
+                format!("{} did not start: {why}{log_hint}", inst.name)
+            };
+            return Err(crate::exit::fail(1, msg));
         }
         if t0.elapsed().as_secs() >= secs {
             return Ok(());
@@ -406,29 +417,6 @@ pub fn load(dir: &Path) -> Instance {
         is_default,
         created: std::fs::metadata(dir).and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
     }
-}
-
-/// Puts phones in a hub sort order ("name" | "newest" | "oldest" | "model": newest model first | "ios": newest iOS
-/// first); ties by name.
-pub fn sort(v: &mut [Instance], by: &str) {
-    let models = crate::sim::model_list();
-    let model_rank = |i: &Instance| models.iter().position(|m| m.1 == i.model_id && m.0 == i.model).or_else(|| models.iter().position(|m| m.1 == i.model_id)).unwrap_or(usize::MAX);
-    // version numbers, whatever the platform ("tvOS 27.2"); a platform's devices together (iOS, tvOS, watchOS)
-    let ios = |i: &Instance| -> (std::cmp::Reverse<usize>, Vec<u32>) {
-        let rank = crate::sim::PLATFORMS.iter().position(|p| *p == i.platform).unwrap_or(0);
-        (std::cmp::Reverse(rank), i.ios.rsplit(' ').next().unwrap_or("").split('.').map(|n| n.parse().unwrap_or(0)).collect())
-    };
-    let name = |a: &Instance, b: &Instance| a.name.to_lowercase().cmp(&b.name.to_lowercase());
-    v.sort_by(|a, b| {
-        match by {
-            "newest" => b.created.cmp(&a.created),
-            "oldest" => a.created.cmp(&b.created),
-            "model" => model_rank(a).cmp(&model_rank(b)),
-            "ios" => ios(b).cmp(&ios(a)),
-            _ => std::cmp::Ordering::Equal,
-        }
-        .then_with(|| name(a, b))
-    });
 }
 
 pub fn list() -> Vec<Instance> {
@@ -604,13 +592,6 @@ pub fn summaries(sample_ms: u64) -> Vec<Summary> {
     summaries_with(sample_ms, true, &|_| true)
 }
 
-/// [`summaries`] of the phones `keep` takes only: their processes' memory is read and their SpringBoard probed, no
-/// other phone's (#294: `x86sim pool status` read every process of all 27 phones on the host, seconds of kernel time,
-/// to report one pool)
-pub fn summaries_where(sample_ms: u64, keep: &dyn Fn(&Instance) -> bool) -> Vec<Summary> {
-    summaries_with(sample_ms, true, keep)
-}
-
 /// [`summaries`] without the SpringBoard probe (`responsive` None, `hung` false): picking a phone, waiting for a
 /// state. With the probe, every MCP call that named no phone waited out the probe timeout on a busy phone.
 pub fn summaries_unprobed(sample_ms: u64) -> Vec<Summary> {
@@ -689,6 +670,8 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
                 None
             } else if bbd == Some(false) {
                 Some("backboardd is not running (the screen and input are dead)".to_string())
+            } else if bbd == Some(true) && crate::health::backboardd_stopped(&s.procs) {
+                Some("backboardd is stopped (SIGSTOP): the screen and input are dead".to_string())
             } else {
                 input
                     .as_ref()
@@ -1503,7 +1486,9 @@ pub fn start_as(inst: &Instance, others: &[Status], wait_s: u64, who: &crate::qu
 
 fn start_one(inst: &Instance, others: &[Status], mtlvk_wait: Option<&Path>) -> Result<u32> {
     let s = load_settings(&inst.dir);
-    let log = std::fs::File::create(boot_log(inst))?;
+    let log_path = boot_log(inst);
+    crate::boot::rotate_log(&log_path);
+    let log = std::fs::File::create(&log_path)?;
     let mut cmd = Command::new("setsid");
     cmd.arg(crate::aot::bin())
         .args(["ctl", "boot"])
@@ -1566,11 +1551,12 @@ pub fn stop(inst: &Instance, st: Option<&Status>) -> Result<()> {
     let other = partner.map(|(p, s)| {
         std::thread::spawn(move || {
             let r = stop_container(&p, Some(&s));
-            stop_gpu_helper(&s.state_dir);
+            stop_gpu_helper(&s.state_dir, &s.prefix);
             r
         })
     });
     let state_dir = st.map(|s| s.state_dir.clone()).unwrap_or_else(|| inst.state_dir.clone());
+    let prefix = st.map(|s| s.prefix.clone()).unwrap_or_else(|| inst.prefix.clone());
     let r = stop_container(inst, st);
     // after the partner's stop: its darlingserver, while still up, counts as a user of the helper it shares
     if let Some(t) = other {
@@ -1578,31 +1564,22 @@ pub fn stop(inst: &Instance, st: Option<&Status>) -> Result<()> {
             tracing::warn!(device = %inst.name, "stopping {}'s paired device: {e:#}", inst.name);
         }
     }
-    stop_gpu_helper(&state_dir);
+    stop_gpu_helper(&state_dir, &prefix);
     stop_gpu_helpers();
     r
 }
 
-/// Ends the mtlvks of all phones' state dirs that no running container uses, sparing one started in the last 2 min (a
-/// boot starts mtlvk before its container, whose darlingserver is what names the socket).
+/// Ends the mtlvks of all phones' state dirs that no phone uses (crate::boot::mtlvk::users: a booting phone counts
+/// before its darlingserver names the socket, so a helper is not spared for its age). It spared every helper younger
+/// than 2 min, which then outlived its phones when they stopped within 2 min of its start.
 pub fn stop_gpu_helpers() {
     for i in list() {
-        for (pid, sock) in crate::gpu::helpers_in(&i.state_dir) {
-            if proc_age_s(pid).is_some_and(|a| a >= 120.0) {
-                stop_one_gpu_helper(&sock.with_extension("pid"));
-            }
+        for (_, sock) in crate::gpu::helpers_in(&i.state_dir) {
+            let base = sock.with_extension("");
+            let _l = crate::boot::mtlvk::lock(&base);
+            crate::boot::mtlvk::stop(&base, None);
         }
     }
-}
-
-/// Seconds since a process started (/proc/<pid>/stat field 22, in clock ticks since boot).
-fn proc_age_s(pid: u32) -> Option<f64> {
-    let stat = read(&format!("/proc/{pid}/stat"));
-    let start: f64 = stat.rsplit(')').next()?.split_whitespace().nth(19)?.parse().ok()?;
-    let up: f64 = read("/proc/uptime").split_whitespace().next()?.parse().ok()?;
-    // SAFETY: plain libc call.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-    Some(up - start / hz)
 }
 
 /// Stop, then start with the same GPU helper (it stays up across the restart).
@@ -1616,17 +1593,10 @@ pub fn restart(inst: &Instance, st: Option<&Status>, others: &[Status]) -> Resul
     start(inst, others)
 }
 
-/// Ends the mtlvks a boot started in `state_dir` (one per GPU it was booted on) that no running container uses
-/// (`stop_one_gpu_helper`).
-pub fn stop_gpu_helper(state_dir: &Path) {
-    for pidfile in crate::gpu::pidfiles_in(state_dir) {
-        stop_one_gpu_helper(&pidfile);
-    }
-}
-
-/// Ends the mtlvk of `pidfile` (<state>/mtlvk<key>.pid) if no phone renders through it (crate::boot::mtlvk)
-fn stop_one_gpu_helper(pidfile: &Path) {
-    crate::boot::mtlvk::stop(&pidfile.with_extension(""), None);
+/// Ends the mtlvks a boot started in `state_dir` (one per GPU it was booted on) and the one it shared, each unless
+/// another phone uses it (crate::boot::mtlvk::stop_all). `prefix`: the stopped phone's, whose boot does not count.
+pub fn stop_gpu_helper(state_dir: &Path, prefix: &Path) {
+    crate::boot::mtlvk::stop_all(state_dir, Some(prefix));
 }
 
 /// Stops a phone's container only (the dirs the running boot really uses, from its status).

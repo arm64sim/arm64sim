@@ -31,7 +31,7 @@ design, see [ARCHITECTURE.md](ARCHITECTURE.md), which also has the map of all do
 ## Layout
 
 ```
-cli/        x86sim front end (a link to the x86sim binary); cli/libexec: repos.sh (cli/libexec/arm64: the features
+cli/        x86sim front end (a link to the x86sim binary); cli/libexec/arm64: the features
             list, placement tables and shipped pre-translate training); cli/lib: configuration and device types
 host/       simulator-side code (Mach-O, run inside Darling): simhost (x86_64), arm64host, and arm64 builds under
             host/<name>/arm64 (iOS), arm64-tvos, arm64-watchos, arm64-xros of simfb, indigohid, simhid, simaudio, simax (the
@@ -97,10 +97,10 @@ phone) from the hub's Setup page; see [docs/RELEASE.md](RELEASE.md). From source
 4. **Build the Linux pieces:**
    ```sh
    make mtlvk                            # Metal on Vulkan
-   linux/arm64jit/install.sh             # the arm64 JIT, installed into Darling
+   cli/x86sim build arm64jit             # the arm64 JIT, installed into Darling
    ```
    In a git worktree without `external/darling` checked out, point the build at the main checkout's Darling build:
-   `X86SIM_DARLING_BUILD=<main checkout>/external/darling/build linux/arm64jit/install.sh` (arm64host takes Darling's
+   `X86SIM_DARLING_BUILD=<main checkout>/external/darling/build cli/x86sim build arm64jit` (arm64host takes Darling's
    headers from the tree that build dir was configured from).
    The dev tools' wrappers (`~/.local/share/x86sim-dev/{bin,shims}`, the SDK bundle's, `xcode-select -p`'s) belong to
    the x86sim they run: an installed one, or the checkout they point at. Another checkout's x86sim (a worktree's)
@@ -110,7 +110,7 @@ phone) from the hub's Setup page; see [docs/RELEASE.md](RELEASE.md). From source
    copy needs `DARLING_ROOTLESS=1`:
    ```sh
    cp -a "$X86SIM_PREFIX" ~/scratch/jit/prefix
-   X86SIM_PREFIX=~/scratch/jit/prefix ARM64JIT_BUILD=~/scratch/jit/build linux/arm64jit/install.sh
+   X86SIM_PREFIX=~/scratch/jit/prefix ARM64JIT_BUILD=~/scratch/jit/build cli/x86sim build arm64jit
    X86SIM_PREFIX=~/scratch/jit/prefix DARLING_ROOTLESS=1 A64_DEVICE=var/device-a64-<test phone> A64_KEEP=1 x86sim ctl boot
    ```
    Stop it with `x86sim ctl boot --stop` (same environment) and remove the copy afterwards.
@@ -185,10 +185,6 @@ in system processes reach them this way:
   one-argument methods).
 - `X86SIM_STATEDUMP=<guest dir>` keeps the job's state-capture handlers; creating `<dir>/req` writes them to
   `<dir>/<pid>.<n>` (simshim.c has the details).
-- The diagnostic shims for `X86SIM_INSERT` (`host/simshim/diag`) pick their processes by name: `X86SIM_ATTRDIAG`
-  (getattrlist calls; without it the names in the device's `data/oslog.filter`), `X86SIM_CACHEDIAG` (dyld shared-cache
-  lookups by CFBundle's paths, default `com.apple.WebKit.WebContent`), `X86SIM_NILDICT` (dictionaries given a nil
-  object, default `Spotlight`); logs in the device's `var/log/`.
 
 ### FoundationModels through a Mac
 
@@ -200,8 +196,9 @@ the relay builds its Mac end into `~/Library/Caches/x86sim-fmrelay/` and runs it
 model. The Mac's `modelmanagerd` must offer `com.apple.modelmanager.simulator` (where Xcode's simulators get the model:
 `launchctl print system/com.apple.modelmanagerd` lists it under endpoints); no SIP or security change is involved.
 
-The device then runs `modelmanagerd`, `modelcatalogd`, `generativeexperiencesd` and `dasd` as Apple's simulator does,
-and `host/mmhost` in place of the Mac's service, which hands each connection to `x86sim ctl fmrelay`; that one
+The device then runs `modelmanagerd`, `modelcatalogd` and `dasd` (alongside `generativeexperiencesd`, which is loaded
+on demand in standard boots so Settings → Siri's `ExternalProviderService` lookup does not spin) as Apple's simulator
+does, and `host/mmhost` in place of the Mac's service, which hands each connection to `x86sim ctl fmrelay`; that one
 replays it to the Mac's `modelmanagerd` message for message (`host/mmhost/xpcwire.h`). The model reads available about
 a minute after boot (on Apple's simulator too: `generativeexperiencesd`'s boot task decides it). If the Mac can't be
 reached the model stays `modelNotReady`, as on a Mac without the service. Off (the default), none of this runs.
@@ -246,7 +243,9 @@ and `WatchSimulator.sdk`, from Xcode or made by `x86sim dev setup sdks --runtime
 the iOS one. Xcode's WatchSimulator.sdk has no IOKit, IOSurface, Metal or SystemConfiguration (private on watchOS),
 which our binaries need: use the substitute for watchOS.
 
-`cargo install apple-codesign` for signing either way. Metal shaders (`xcrun metal` / `metallib`, the probe library and
+rcodesign for signing either way (`x86sim dev setup toolchain` puts it in ~/.local/bin, or `cargo install
+apple-codesign`); build/linux-bin's codesign, xcrun, plutil and dsymutil run this checkout's x86sim, so build
+tools/launcher first. Metal shaders (`xcrun metal` / `metallib`, the probe library and
 sdkcov's Core Image kernels) compile with Apple's own Metal toolchain, a public download like the runtimes: `x86sim
 dev setup metal [BUILD]` (about 840 MB from Apple, resumed when interrupted, 380 MB kept in
 `~/.local/share/omarchy-apple-dev/metal/metal-<build>/`; `x86sim dev status` shows it). It runs under
@@ -306,7 +305,7 @@ does. Setting one by hand breaks what sets it or does nothing useful. User setti
   `X86SIM_KMP_INIT`, `X86SIM_KMP_XCODE` (Gradle inside an Xcode build phase).
 - **Overrides for x86Sim's developers** (a rebuilt or moved piece): `X86SIM_IDEAGENT` (the ideagent binary `x86sim
   test` uses for the IDE session), `X86SIM_DARLING_ROOT` (the Darling tree a prefix is healed from, default
-  `darling-prefix/libexec/darling`), `X86SIM_SDKS` (the SDK dir `build/linux-swiftc.sh` and `host/simswt/build.sh`
+  `$X86SIM_PREFIX/libexec/darling`), `X86SIM_SDKS` (the SDK dir `build/linux-swiftc.sh` and `host/simswt/build.sh`
   use), `X86SIM_WEB_TOOLS` (`build/web.sh`'s pinned Tailwind, default `~/.cache/x86sim/web-tools`).
 - **Tests, harnesses and fixtures**: `X86SIM_BIN` (the x86sim the repo's tests run), `MTLVK_BIN`
   (`tests/metal/run-probe-a64.sh`'s own), `X86SIM_LIMITS_DIR`, `X86SIM_LIMITS_PROC`, `X86SIM_LIMITS_SCAN`,

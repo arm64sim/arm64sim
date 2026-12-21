@@ -116,14 +116,14 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 |---|---|---|---|
 | `app` | string | always | the app (bundle id) whose process draws it |
 | `container` | string | optional |  |
-| `covered` | boolean | optional | under another app's window (iPadOS windowed apps / Stage Manager): not visible, a touch there hits that window |
+| `covered` | boolean | optional | out of a finger's reach (XCUITest: not hittable): UIKit's hit test at its point finds another view of its app in front of it (an overlay, a sheet that is not modal), or it is under another app's window (iPadOS windowed apps / Stage Manager). A touch at its point lands on what covers it |
 | `empty` | boolean | optional | a table / collection view on screen that shows no cell (yet): its rows are usually still loading |
 | `enabled` | boolean | optional |  |
 | `focused` | boolean | optional |  |
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
-| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip), else the app's accessibilityActivationPoint when it set one (a slider's thumb), where VoiceOver and XCUITest touch, else the centre of the part that shows when a list around it cuts it (a row half scrolled past the list's edge) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -170,6 +170,7 @@ What an action (tap, type, scroll ...) answers: `--json` on the command line
 | `diff` | string | optional |  |
 | `schema` | 1 | always | the layout version of this JSON |
 | `screen` | Snapshot | optional | the screen after it settled (None when the action asked for none) |
+| `settle` | Settled | optional | how the wait for a still screen before `screen` ended (None when the action asked for no screen) |
 
 `El`
 
@@ -179,14 +180,14 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 |---|---|---|---|
 | `app` | string | always | the app (bundle id) whose process draws it |
 | `container` | string | optional |  |
-| `covered` | boolean | optional | under another app's window (iPadOS windowed apps / Stage Manager): not visible, a touch there hits that window |
+| `covered` | boolean | optional | out of a finger's reach (XCUITest: not hittable): UIKit's hit test at its point finds another view of its app in front of it (an overlay, a sheet that is not modal), or it is under another app's window (iPadOS windowed apps / Stage Manager). A touch at its point lands on what covers it |
 | `empty` | boolean | optional | a table / collection view on screen that shows no cell (yet): its rows are usually still loading |
 | `enabled` | boolean | optional |  |
 | `focused` | boolean | optional |  |
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
-| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip), else the app's accessibilityActivationPoint when it set one (a slider's thumb), where VoiceOver and XCUITest touch, else the centre of the part that shows when a list around it cuts it (a row half scrolled past the list's edge) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -218,6 +219,16 @@ What OCR did for a snapshot
 | `ms` | integer | always | how long reading the frame took (also when the answer came from the cache of that frame) |
 | `screen` | boolean | optional | the whole screen was read (snapshot ocr=true), else only views with no elements |
 | `views` | [string] | optional | the views read: class and frame |
+
+`Settled`
+
+How a wait for a still screen ended (settle, settle_since; an action's `settle`)
+
+| field | type | present | meaning |
+|---|---|---|---|
+| `moved` | boolean | always | the screen moved during the wait (more than a text caret, the clock or a spinner: ring::Sample) |
+| `ms` | integer | always | how long the wait took (an action's: until its screen was read) |
+| `still` | boolean | always | false: it was still moving when the wait ran out (a video, a game, an endless animation) |
 
 `Snapshot`
 
@@ -265,14 +276,14 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 |---|---|---|---|
 | `app` | string | always | the app (bundle id) whose process draws it |
 | `container` | string | optional |  |
-| `covered` | boolean | optional | under another app's window (iPadOS windowed apps / Stage Manager): not visible, a touch there hits that window |
+| `covered` | boolean | optional | out of a finger's reach (XCUITest: not hittable): UIKit's hit test at its point finds another view of its app in front of it (an overlay, a sheet that is not modal), or it is under another app's window (iPadOS windowed apps / Stage Manager). A touch at its point lands on what covers it |
 | `empty` | boolean | optional | a table / collection view on screen that shows no cell (yet): its rows are usually still loading |
 | `enabled` | boolean | optional |  |
 | `focused` | boolean | optional |  |
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
-| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip), else the app's accessibilityActivationPoint when it set one (a slider's thumb), where VoiceOver and XCUITest touch, else the centre of the part that shows when a list around it cuts it (a row half scrolled past the list's edge) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -304,14 +315,14 @@ One element on screen. Frames are in screen points (UIKit's, of the current inte
 | `actions` | [string] | always | the accessibility actions it takes (ax-action) |
 | `app` | string | always | the app (bundle id) whose process draws it |
 | `container` | string | optional |  |
-| `covered` | boolean | optional | under another app's window (iPadOS windowed apps / Stage Manager): not visible, a touch there hits that window |
+| `covered` | boolean | optional | out of a finger's reach (XCUITest: not hittable): UIKit's hit test at its point finds another view of its app in front of it (an overlay, a sheet that is not modal), or it is under another app's window (iPadOS windowed apps / Stage Manager). A touch at its point lands on what covers it |
 | `empty` | boolean | optional | a table / collection view on screen that shows no cell (yet): its rows are usually still loading |
 | `enabled` | boolean | optional |  |
 | `focused` | boolean | optional |  |
 | `frame` | [number × 4] | always | x, y, width, height |
 | `frame_url` | string | optional | web content of an iframe: the frame's URL |
 | `hint` | string | optional |  |
-| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip) |
+| `hit` | [number × 2] | optional | where a finger goes when that is not the frame's centre: a row-wide switch's UISwitch (a SwiftUI Toggle in a Form, whose label a touch does not flip), else the app's accessibilityActivationPoint when it set one (a slider's thumb), where VoiceOver and XCUITest touch, else the centre of the part that shows when a list around it cuts it (a row half scrolled past the list's edge) |
 | `href` | string | optional |  |
 | `id` | string | optional |  |
 | `key` | string | optional | what stays the same while the object behind it may not (simax): a table / collection cell's index path ("<list>:<section>.<row>/<role><n>"), a DOM node's identity ("dom:<document tag>.<n>"); refs follow it |
@@ -795,6 +806,85 @@ One request (URLSession) or connection (other stacks)
 | `pending` | boolean | optional | still in flight |
 | `pid` | integer | always |  |
 | `schema` | 1 | always | the layout version of this JSON |
+<!-- /fields -->
+
+### flow-run
+
+<!-- fields flow-run -->
+`flow-run`
+
+`x86sim flow run --json`, MCP flow_run: how a flow ran, step by step
+
+| field | type | present | meaning |
+|---|---|---|---|
+| `failure` | Failure | optional |  |
+| `flow` | string | always | the flow's name (its file's, without one) |
+| `ms` | integer | always |  |
+| `ok` | boolean | always | every step ran and passed |
+| `phone` | string | always |  |
+| `schema` | 1 | always | the layout version of this JSON |
+| `setup` | [StepResult] | always |  |
+| `steps` | [StepResult] | always | the steps run (a shrink trial: only its subset), then those skipped after a failure |
+
+`Failure`
+
+Why a run failed: the step and the kind of failure ([`Failure::same`] tells a shrink trial's failure from another)
+
+| field | type | present | meaning |
+|---|---|---|---|
+| `error` | string | always |  |
+| `kind` | string | always | expect (a check that failed), timeout (waited for something that did not come), not-found (nothing matched a target), crash (the setup's app crashed: a new crash record), setup (the setup failed), invalid (a step the tools do not take; nothing ran), error (anything else) |
+| `step` | integer | always | the failing step's number in the flow file (0: the setup or the flow itself) |
+| `tool` | string | always |  |
+
+`StepResult`
+
+A step's (or a setup step's) result
+
+| field | type | present | meaning |
+|---|---|---|---|
+| `error` | string | optional |  |
+| `ms` | integer | always |  |
+| `n` | integer | always | the step's number in the flow file, from 1 (a shrink trial keeps the file's numbers); 0 for a setup step |
+| `output` | string | optional | the first line of its answer |
+| `screen` | string | optional | the screen as text when it failed |
+| `status` | string | always | passed, failed, or skipped (not run: an earlier step failed) |
+| `step` | string | always | the step in one line (`tap "General"`), or its `name` |
+<!-- /fields -->
+
+### flow-shrink
+
+<!-- fields flow-shrink -->
+`flow-shrink`
+
+`x86sim flow shrink --json`, MCP flow_shrink: the smallest sub-flow found that still fails
+
+| field | type | present | meaning |
+|---|---|---|---|
+| `cached` | integer | always | sub-flows answered from the cache instead of run again |
+| `check` | string | optional | the command that decided instead (exit 0: still fails) |
+| `failure` | Failure | optional | the failure every trial had to end with (the whole flow's); none with a check command |
+| `flow` | string | always |  |
+| `kept` | [integer] | always | the kept steps' numbers in the flow file |
+| `minimal` | boolean | always | 1-minimal: removing any one kept step makes the failure go. False: the try limit came first |
+| `ms` | integer | always |  |
+| `out` | string | optional | the file the shrunk flow was written to |
+| `phone` | string | always |  |
+| `schema` | 1 | always | the layout version of this JSON |
+| `steps_after` | integer | always |  |
+| `steps_before` | integer | always |  |
+| `tries` | integer | always | runs of a sub-flow (the first run of the whole flow not counted) |
+
+`Failure`
+
+Why a run failed: the step and the kind of failure ([`Failure::same`] tells a shrink trial's failure from another)
+
+| field | type | present | meaning |
+|---|---|---|---|
+| `error` | string | always |  |
+| `kind` | string | always | expect (a check that failed), timeout (waited for something that did not come), not-found (nothing matched a target), crash (the setup's app crashed: a new crash record), setup (the setup failed), invalid (a step the tools do not take; nothing ran), error (anything else) |
+| `step` | integer | always | the failing step's number in the flow file (0: the setup or the flow itself) |
+| `tool` | string | always |  |
 <!-- /fields -->
 
 ## Devices and the host
@@ -1500,6 +1590,7 @@ One that waits, as `x86sim limits` shows it
 | `cost_mb` | number | always |  |
 | `free` | integer | always |  |
 | `free_pairs` | integer | always | members whose phone and paired watch are both free and ready (phone_take paired_watch) |
+| `freeze_idle` | boolean | always | free members are frozen until taken (`pool up --freeze on\|off`) |
 | `ksm` | Ksm | always |  |
 | `limits` | Status | optional | the host limits and their use (crate::limits::status) |
 | `mem_available_mb` | number | always |  |
@@ -1573,6 +1664,7 @@ A device someone holds, as `x86sim limits` shows it
 | field | type | present | meaning |
 |---|---|---|---|
 | `expires_in_ms` | integer or null | always | the time left on the lease |
+| `frozen` | boolean | always | free and frozen until a take (the pool's freeze_idle): no CPU, its memory kept, thawed at once when taken |
 | `holder` | string or null | always |  |
 | `holder_pid` | integer or null | always |  |
 | `hung` | boolean | always | running but its SpringBoard does not answer (it is restarted when free) |
@@ -1673,6 +1765,7 @@ One that waits, as `x86sim limits` shows it
 |---|---|---|---|
 | `expires` | integer | always | when the lease ends (unix seconds) |
 | `id` | string | always |  |
+| `needs` | [string] | optional | the features asked for (--needs), all on |
 | `path` | string | always |  |
 | `phone` | string | always | the phone's name (as x86sim / MCP tools take it) |
 | `reset` | string | always |  |
@@ -1775,7 +1868,7 @@ One that waits, as `x86sim limits` shows it
 | `detail` | string | always |  |
 | `fix` | string | always | what to do (empty when nothing); `x86sim dev setup <piece>` when x86Sim can do it |
 | `id` | string | always | swift, xtool, packages, sdk, actool, programs, tools, sysroot, device, cocoapods, rust, swiftbuild, metal, carthage, xcodegen, tuist, lldb, xcresulttool |
-| `state` | string | always | ok, missing, stale (installed, but not the pinned version), warn (optional / partly there) |
+| `state` | string | always | ok, missing, stale (installed, but not the pinned version, or it no longer runs), warn (optional / partly there) |
 | `title` | string | always |  |
 <!-- /fields -->
 

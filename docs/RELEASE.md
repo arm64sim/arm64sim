@@ -16,7 +16,7 @@ runtime from Apple, pre-translates it and creates the first device.
 |---|---|---|---|
 | Packages | clang/LLVM (recent: our Darling fork builds with clang 23; `-fno-objc-constant-literals`), cmake, ninja, bison, flex, FUSE, libcap, Darling's `-dev` list, boost headers, Rust stable, Python 3, curl, openssl | yes (package manager) | distro names differ |
 | Darling | `make darling-install`: ~26k ninja targets, installed to `darling-prefix/`, then `bin/darling` chowned root + setuid (`tools/debug/dinstall.sh`) | **yes**: setuid root | the install prefix is **compiled into** the binaries (`darling` execs `$PREFIX/bin/darlingserver`, darlingserver overlays `$PREFIX/libexec/darling`, mldr loads `$PREFIX/libexec/usr/lib/dyld`) |
-| arm64jit | `linux/arm64jit/install.sh`: libarm64jit.so, a64hugecopy and host/arm64host (built with Darling's in-tree ld64 and Darling's own SDK) copied into the prefix | no | no |
+| arm64jit | `x86sim build arm64jit` (core `arm64jit.rs`): libarm64jit.so, a64hugecopy and host/arm64host (built with Darling's in-tree ld64 and Darling's own SDK) copied into the prefix | no | no |
 | mtlvk | `make mtlvk` (Rust, Vulkan through the loader) | no | needs the user's Vulkan driver at run time |
 | Launcher | `cargo build --release` in tools/launcher (one program, x86sim: its hub `x86sim serve` has the page built in; the page: build/web.sh, committed) | no | no |
 | iOS runtime | `x86sim runtime fetch 24B8117`: Apple catalogue + gdmf, 8 GB download (curl, resumable), `ipsw fw aea` decrypt, the Apple Archive reader (core aar.rs), `7z x -snld`, symlink repair. ~45 GB free during, ~30 GB after | no | Apple content: per machine, never redistributed |
@@ -165,10 +165,12 @@ it stays in the sidebar afterwards. The same steps from a terminal: `x86sim.AppI
 2. **Darling**: ready (userns) or Install/Update (system, one password).
 3. **Get iOS**: Download iOS 27.2 (the existing fetch with progress, Cancel, Resume — curl `-C -`, tested), or
    "use this folder" to link a runtime already on disk (a checkout's `runtimes/ios-27.2-24B8117-arm64`; relative link).
-4. **Pre-translate**: starts by itself as soon as iOS and Darling are ready. Afterwards the hub keeps every
-   installed version's image up to date on its own (at start, after a device stops, when versions change, every
-   30 min, while a hub page is open), niced and while devices run; stopping a run pauses it until the hub restarts
-   (Pre-translate > Options > Automatic off, or `X86SIM_NO_AUTO_AOT=1`: no automatic pass).
+4. **Pre-translate**: starts by itself as soon as iOS and Darling are ready. It needs no phone: before the first
+   one it builds the image's system part; once there is one, the device set with `x86sim aot config device`, else the
+   version's first device, adds its apps and feature choices (a saved device that is gone is never passed, #766).
+   Afterwards the hub keeps every installed version's image up to date on its own (at start, after a device stops,
+   when versions change, every 30 min, while a hub page is open), niced and while devices run; stopping a run pauses
+   it until the hub restarts (Pre-translate > Options > Automatic off, or `X86SIM_NO_AUTO_AOT=1`: no automatic pass).
 5. **First phone**: the Add device dialog; then Done.
 
 ## 5. Updates and versioning

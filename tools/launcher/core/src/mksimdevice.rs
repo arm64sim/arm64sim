@@ -140,6 +140,15 @@ pub fn load_dict(path: &Path) -> Result<Dictionary> {
     Value::from_file(path).with_context(|| format!("reading {}", path.display()))?.into_dictionary().with_context(|| format!("{} is not a dictionary", path.display()))
 }
 
+/// The runtime (its RuntimeRoot) offers `feature` (profile.plist: supportedFeatures or, for the device types that ask
+/// for it, supportedFeaturesConditionalOnDeviceType)
+fn runtime_feature(runtime: &Path, feature: &str) -> bool {
+    let Some(p) = realpath(runtime).parent().and_then(|r| read_dict(&r.join("profile.plist"))) else { return false };
+    ["supportedFeatures", "supportedFeaturesConditionalOnDeviceType"]
+        .iter()
+        .any(|k| p.get(*k).and_then(Value::as_dictionary).and_then(|d| d.get(feature)).is_some_and(truthy))
+}
+
 fn dict<const N: usize>(kv: [(&str, Value); N]) -> Dictionary {
     kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
@@ -497,10 +506,11 @@ pub fn udid(dev: &Path) -> String {
 /// uuid5(NAMESPACE_URL, name), upper case
 pub fn uuid5_url(name: &[u8]) -> String {
     const URL_NS: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8];
-    let mut h = sha1_smol::Sha1::new();
+    use sha1::Digest;
+    let mut h = sha1::Sha1::new();
     h.update(&URL_NS);
     h.update(name);
-    let mut b: [u8; 16] = h.digest().bytes()[..16].try_into().unwrap_or_default();
+    let mut b: [u8; 16] = h.finalize()[..16].try_into().unwrap_or_default();
     b[6] = (b[6] & 0x0f) | 0x50;
     b[8] = (b[8] & 0x3f) | 0x80;
     let x: String = b.iter().map(|v| format!("{v:02X}")).collect();
@@ -1014,6 +1024,15 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
         ("LS_ENABLE_BUNDLE_LOCALIZATION_CACHING", "1".into()),
     ] {
         sim.put(k, v);
+    }
+    // x86Sim fidelity: on Apple's Simulator an app on an iPhone sees the external (TVOut / CarPlay) display's
+    // properties file under both names, <data>/Library/Application Support/Simulator/extended_display.plist (it need
+    // not exist; a probe app read them on Apple's iOS 26.5 Simulator). Given for CarPlay-capable device types: every
+    // iPhone (and iPod touch) device type declares com.apple.carplay, and the runtime's profile.plist offers it.
+    if platform == Platform::Ios && (dt.model.starts_with("iPhone") || dt.model.starts_with("iPod")) && runtime_feature(&runtime, "com.apple.carplay") {
+        let p = format!("{home}/Library/Application Support/Simulator/extended_display.plist");
+        sim.put("IPHONE_TVOUT_EXTENDED_PROPERTIES", p.clone());
+        sim.put("SIMULATOR_EXTENDED_DISPLAY_PROPERTIES", p);
     }
     if iosurfaced.is_none() {
         sim.put("IOSURFACE_REMOTE_EMULATED", "1".into());

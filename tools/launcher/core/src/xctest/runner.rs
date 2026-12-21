@@ -407,7 +407,7 @@ pub struct Runner<'c> {
     pub rtroot: PathBuf,
     pub phone: String,
     pub work: PathBuf,
-    _activity: Option<std::fs::File>,
+    activity: Option<std::fs::File>,
     pub profraw: PathBuf,
     pub out: PathBuf,
     d: crate::simctl::Dev,
@@ -464,7 +464,7 @@ impl<'c> Runner<'c> {
             rt,
             phone,
             profraw: work.join("profraw"),
-            _activity: super::hold_services(&data),
+            activity: super::hold_services(&data),
             data,
             work,
             out,
@@ -1024,6 +1024,17 @@ impl<'c> Runner<'c> {
         None
     }
 
+    /// Where a crashed test process's translator dump is: its output, then the translator's log of that process (the
+    /// dump is there, not in the output: the last one counts)
+    fn crash_text(&self, log: &Path, exe: Option<&str>, pid: Option<i64>) -> String {
+        let mut t = super::writer::read_text(log).unwrap_or_default();
+        if let (Some(e), Some(p)) = (exe, pid) {
+            t.push('\n');
+            t.push_str(&crate::appstate::translator_log(&crate::instance::load(&self.dev), &file_name(e), p));
+        }
+        t
+    }
+
     /// What Xcode's spindump of a test past its allowance holds, as near as x86Sim has it: the translator's sampler for
     /// 2 s (a test asleep has no samples: "No samples", as Xcode's)
     fn spindump(&self, pid: i64, out: &Path) {
@@ -1184,10 +1195,15 @@ impl<'c> Runner<'c> {
                 let host_local = self.local(&t.s("TestHostPath").unwrap_or_default());
                 let mut tapp = PathBuf::new();
                 let mut tpath = String::new();
+                // a UI-test target may have no app under test (Xcode's with an empty TEST_TARGET_NAME): its tests
+                // launch apps by bundle id
+                let target = t.s("UITargetAppPath").filter(|p| kind == "ui" && !p.is_empty());
                 if kind == "ui" {
                     anyhow::ensure!(self.dev.join("LaunchDaemons/com.apple.testmanagerd.plist").exists(),
                         "UI tests need testmanagerd, which this device was not booted with: turn on its xctest feature (x86sim aot --device {} features set xctest on, or MCP feature_set id=xctest) and restart it", self.phone);
-                    tapp = self.local(&t.s("UITargetAppPath").unwrap_or_default());
+                }
+                if let Some(p) = &target {
+                    tapp = self.local(p);
                     let (b, p) = self.install(&tapp)?;
                     tbid = Some(b);
                     tpath = p;
@@ -1206,7 +1222,7 @@ impl<'c> Runner<'c> {
                 let baseline = self.baseline(&bundle);
                 let mut shown = Env::new();
                 let mut targs = vec![];
-                if kind == "ui" {
+                if target.is_some() {
                     // the environment Xcode launches the app under test with, then the scheme's
                     tenv = config::xcode_app_env(&dv(std::path::absolute(&tapp)?.parent().unwrap_or(Path::new("/"))), &self.a.scheme_env()).into_iter().collect();
                     for (k, v) in t.env("UITargetAppEnvironmentVariables") {
@@ -1272,7 +1288,7 @@ impl<'c> Runner<'c> {
                 }
                 let ins = self.install_times.lock().unwrap().get(&crate::devlife::realpath(&host_local)).map(|x| vec![x.0, x.1]);
                 let mut l = Launch { time: t_launch, duration: super::now() - t_launch, path: host_local.display().to_string(), bid: Some(b.clone()), env, pid, args, install: ins, target: None };
-                if kind == "ui" {
+                if target.is_some() {
                     parser.ui_bid = tbid.clone();
                     let tins = self.install_times.lock().unwrap().get(&crate::devlife::realpath(&tapp)).map(|x| vec![x.0, x.1]);
                     l.target = Some(LaunchTarget { path: tapp.display().to_string(), bid: tb.clone(), install: tins, env: shown });
@@ -1364,7 +1380,7 @@ impl<'c> Runner<'c> {
                     // the ones left (run_relaunching)
                     let cur = parser.tests.iter().find(|x| x.result == "running").map(|c| format!("{}.{}", c.short_class(), c.swift_name()));
                     let hung = parser.hung.clone();
-                    let site = if hung.is_some() { None } else { symbols::crash_site(&log, main_exe.as_deref(), &self.sym) };
+                    let site = if hung.is_some() { None } else { symbols::crash_site(&self.crash_text(&log, main_exe.as_deref(), pid), main_exe.as_deref(), &self.sym) };
                     let why = match (&hung, &cur) {
                         (Some(h), Some(_)) => format!("Test exceeded execution time allowance of {h}"),
                         (_, Some(w)) => format!("Crash: {} at {}", res.process.as_deref().unwrap_or("xctest"), site.unwrap_or(w.clone())),
@@ -1535,7 +1551,7 @@ impl<'c> Runner<'c> {
             let di = self.device_info();
             let proc_ = res.process.clone().unwrap_or("xctest".into());
             let os = symbols::ips_os(&self.plat, &di.version, &di.build);
-            if let Some(ips) = symbols::crash_ips(&log, &proc_, pid, main_exe.as_deref(), &self.rtroot, &os, &di.code, &self.sym) {
+            if let Some(ips) = symbols::crash_ips(&self.crash_text(&log, main_exe.as_deref(), pid), &proc_, pid, main_exe.as_deref(), &self.rtroot, &os, &di.code, &self.sym) {
                 let x = &mut tests[k];
                 let d = self.out.join("attachments").join(format!("{}.{}", x.short_class(), x.name));
                 let _ = std::fs::create_dir_all(&d);
@@ -2115,9 +2131,29 @@ impl<'c> Runner<'c> {
             s.error = Some(e);
             return Ok(s);
         }
+        // If `x86sim test` runs right after `x86sim start`, wait for the booting phone to reach its home screen instead
+        // of failing immediately in `simctl install` with "Unable to lookup in current state: Shutdown".
+        let inst = crate::instance::load(&self.dev);
+        let mut mon = crate::instance::Monitor::default();
+        if let Some(s) = mon.poll_boot(&inst) {
+            if s.phase == crate::instance::Phase::Starting || (s.phase == crate::instance::Phase::Running && !s.home) || crate::bootwatch::restarted_recently(&self.dev) {
+                let wait_s = std::env::var("X86SIM_BOOT_TIMEOUT").ok().and_then(|v| v.parse::<f64>().ok()).map(|s| s.max(1.0) as u64).unwrap_or(300);
+                self.say(&format!("x86sim test: waiting for {} to finish booting...", self.phone));
+                crate::pool::wait_home(&inst.id, wait_s, &mut |m| self.say(m))?;
+            } else if s.phase == crate::instance::Phase::Off {
+                anyhow::bail!("{} is not booted (start it with `x86sim start {}`)", self.phone, self.phone);
+            }
+        }
         self.captures = self.a.capture_on_failure.as_deref().and_then(|d| Captures::new(d, &self.dev, &self.phone)).map(Mutex::new);
         // (VoiceOver automation is testmanagerd's: UI tests only)
         let ui = targets.iter().any(|t| t.kind() == "ui");
+        // a UI test's app launches have testmanagerd's 30 s: the phone's disk cap is lifted while this run holds
+        // the phone's test lock (X86SIM_IO_TEST_MAX, core boot::container::lift_io)
+        if ui && self.activity.is_some() {
+            if let Some((rate, iops)) = crate::boot::container::lift_io(&self.dev, &super::work_root(&self.data)) {
+                self.say(&format!("x86sim test: {}'s disk cap is {rate} / {iops} IOPS while the UI tests run", self.phone));
+            }
+        }
         let vo_before = ui && crate::axreset::enabled(&self.dev);
         let mut results = vec![];
         for t in &targets {
