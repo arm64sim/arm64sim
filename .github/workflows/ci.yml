@@ -65,7 +65,8 @@ jobs:
           key: web-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/launcher/web/Cargo.lock', 'tools/launcher/web/rust-toolchain.toml', 'build/web.sh') }}
       - run: build/web.sh --check
   core-tests:
-    # Arm64Sim: the core crate's unit tests (cargo test -p x86sim-core) on both machines
+    # Arm64Sim: the core crate's unit tests (cargo test -p x86sim-core) on both machines; x86Sim's own core-tests job
+    # (x86-64 only: the dev tools' goldens, the json:: schema checks, the unit tests) is this one's x86-64 half
     if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
     strategy:
       fail-fast: false
@@ -95,7 +96,7 @@ jobs:
           X86SIM_SCRATCH: ${{ runner.temp }}/x86sim
         run: |
           mkdir -p "$X86SIM_SCRATCH"
-          cd tools/launcher && cargo test -p x86sim-core
+          cd tools/launcher && cargo test -p x86sim-core --locked
   hub-tests:
     # Arm64Sim: the hub in a headless browser (tests/hub-web, docs/TESTING.md): behaviour (run.mjs), accessibility
     # (a11y.mjs) and device frames (frames.mjs), against the release x86sim with fake devices, on both machines.
@@ -171,21 +172,3 @@ jobs:
           clang++ --version
           tests/arm64/fastdispatch/run.sh
           tests/arm64/liveprofile/run.sh
-  core-tests:
-    # cargo test -p x86sim-core: the dev tools' byte-for-byte goldens (tests/dev/fixtures), the json:: schema checks
-    # (docs/schema) and the core's unit tests. No submodules, SDKs or phone: tests that need them skip.
-    if: github.event.action != 'labeled' || github.event.label.name == 'appimage'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust (as the release build)
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            tools/launcher/target
-          key: core-tests-${{ runner.os }}-${{ hashFiles('tools/launcher/Cargo.lock') }}
-      - run: cd tools/launcher && cargo test -p x86sim-core --locked
