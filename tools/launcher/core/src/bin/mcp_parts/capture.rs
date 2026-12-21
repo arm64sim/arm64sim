@@ -15,11 +15,8 @@ pub fn tools(phone: &Value) -> Vec<Value> {
                "fps": {"type": "number", "description": "ring_start: frames kept a second (default 8)"}}}})]
 }
 
-/// Some(json) for sim_capture, None for other tools
-pub fn call(name: &str, a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::Instance>) -> Option<anyhow::Result<Value>> {
-    if name != "sim_capture" {
-        return None;
-    }
+/// A call of one of its tools (mod.rs FAMILIES asks it for no other)
+pub fn call(a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::Instance>) -> Option<anyhow::Result<Value>> {
     Some((|| -> anyhow::Result<Value> {
         let inst = phone()?;
         let s = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(String::from);
@@ -30,7 +27,7 @@ pub fn call(name: &str, a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::
             "ring_status" => json::value(&capture::ring_status(&inst)),
             "capture" => {
                 let dir = s("out").map(std::path::PathBuf::from).unwrap_or_else(|| {
-                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let t = x86sim_core::now_s();
                     x86sim_core::aot::scratch().join("captures").join(format!("{}-{t}", inst.name.replace(['/', ' '], "_")))
                 });
                 let o = capture::BundleOpts { app: s("bundle_id"), label: s("label"), note: s("note"), secs: a["secs"].as_f64(), ..Default::default() };

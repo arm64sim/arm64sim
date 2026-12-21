@@ -31,6 +31,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub mod actool;
+pub mod bplist;
 pub mod build;
 pub mod convert;
 pub mod coremlc;
@@ -46,9 +47,11 @@ pub mod momc;
 pub mod nosdk;
 pub mod pbxproj;
 pub mod pins;
+pub mod platform;
 pub mod plistbuddy;
 pub mod project;
 pub mod py;
+pub mod pypath;
 pub mod pyplist;
 pub mod what;
 pub mod setup;
@@ -64,6 +67,8 @@ pub mod xcproj;
 pub mod xcrun;
 pub mod xcstrings;
 pub mod xmltree;
+#[cfg(test)]
+pub(crate) mod testutil;
 
 pub use project::{Kind, Project};
 pub use setup::job::{cancel_job, job, start_job, tail_bytes};
@@ -223,13 +228,18 @@ pub fn command(prog: impl AsRef<std::ffi::OsStr>) -> Command {
 /// A program on env()'s PATH
 pub fn which(cmd: &str) -> Option<PathBuf> {
     let path = env().into_iter().find(|(k, _)| k == "PATH").map(|(_, v)| v).unwrap_or_default();
-    std::env::split_paths(&path).map(|d| d.join(cmd)).find(|p| p.is_file())
+    crate::fsx::which_in(path.as_ref(), cmd)
 }
 
 /// A program's stdout when it succeeds (env())
 pub(crate) fn output(prog: &Path, args: &[&str]) -> Option<String> {
-    let o = command(prog).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
+    stdout(command(prog).args(args))
+}
+
+/// C's stdout when it succeeds (no stdin, stderr dropped)
+pub(crate) fn stdout(c: &mut Command) -> Option<String> {
+    let o = c.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 /// Runs C, its output as it is: an error unless it succeeded

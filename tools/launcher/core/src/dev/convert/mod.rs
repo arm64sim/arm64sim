@@ -26,8 +26,8 @@ mod plan;
 
 use super::pbxproj::{self, Pbxproj};
 use super::py::{repr_list, repr_opt, repr_str};
-pub(crate) use super::xcbuild::path::relpath;
-use super::xcbuild::path::{abspath, basename, dirname, join, normpath, quote};
+pub(crate) use super::pypath::relpath;
+use super::pypath::{abspath, basename, dirname, join, normpath, quote};
 use crate::exit::fail;
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
@@ -829,7 +829,7 @@ impl Generator {
     fn write_bundle_plist(&self, target: &str, plist: Option<&Dictionary>, extension: bool) -> Result<Option<String>> {
         let Some(d) = plist else { return Ok(None) };
         let name = if extension { format!("{target}-Info.plist") } else { "Info.plist".into() };
-        self.write(&name, &plist_xml(d)?)?;
+        super::pyplist::write_xml(Path::new(&join(&self.out_dir, &name)), &Value::Dictionary(d.clone()))?;
         Ok(Some(name))
     }
 
@@ -919,31 +919,12 @@ impl Generator {
             self.say(Line::Err(format!("adapter is outside {}; no .bsp written there", self.proj_dir)));
         } else if !exists(&p) {
             mkdirs(dirname(&p))?;
-            let mut r = String::new();
-            super::xcbuild::py_json(&serde_json::Value::String(rel), None, 0, &mut r);
+            let r = super::py::json(&rel, None);
             let t = format!("{{\n    \"name\": \"xtool\",\n    \"version\": \"1.0\",\n    \"bspVersion\": \"2.2.0\",\n    \"languages\": [\n        \"c\",\n        \"cpp\",\n        \"objective-c\",\n        \"objective-cpp\",\n        \"swift\"\n    ],\n    \"argv\": [\n        \"/usr/bin/env\",\n        \"xtool\",\n        \"dev\",\n        \"build-server\",\n        \"--package-path\",\n        {r}\n    ]\n}}\n");
             std::fs::write(&p, t).with_context(|| p.clone())?;
         }
         Ok(())
     }
-}
-
-/// A plist as Python's plistlib writes it: XML, keys sorted, only & < > escaped, a newline at the end
-pub fn plist_xml(d: &Dictionary) -> Result<String> {
-    fn sorted(v: &Value) -> Value {
-        match v {
-            Value::Dictionary(d) => {
-                let mut keys: Vec<&String> = d.keys().collect();
-                keys.sort();
-                Value::Dictionary(keys.into_iter().map(|k| (k.clone(), sorted(&d[k]))).collect())
-            }
-            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
-            v => v.clone(),
-        }
-    }
-    let mut b = vec![];
-    sorted(&Value::Dictionary(d.clone())).to_writer_xml(&mut b)?;
-    Ok(String::from_utf8(b)?.replace("&apos;", "'").replace("&quot;", "\"") + "\n")
 }
 
 #[cfg(test)]

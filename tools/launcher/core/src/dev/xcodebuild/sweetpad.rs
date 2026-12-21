@@ -2,7 +2,7 @@
 //! build stream (Xcode's lines held back for the log, diagnostics kept), the retries the stand-in makes, `settings
 //! show`, `scheme list`.
 use super::args::Args;
-use super::{die, helpers, py_json, say, Ctx};
+use super::{die, helpers, say, Ctx};
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use regex_lite::Regex;
@@ -230,7 +230,7 @@ pub fn passthrough(x: &Ctx) -> Result<Vec<String>> {
     // sweetpad's: the first plugin named wins
     if !out.iter().any(|s| key(s) == "OTHER_SWIFT_FLAGS") {
         let oam = sdk_bundle()?.join("OpenAppleMacrosServer");
-        let plugin = match crate::dev::xcrun::command_v(&oam.to_string_lossy()) {
+        let plugin = match crate::fsx::which(&oam.to_string_lossy()) {
             Some(_) => format!("-load-plugin-executable {}#SwiftUIMacros ", oam.display()),
             None => String::new(),
         };
@@ -340,7 +340,7 @@ pub fn run(x: &mut Ctx, cmd: &[&str], extra: &[String], stream: bool) -> Result<
     let mut child = cmd.args(&full).envs(env).stdout(w.try_clone()?).stderr(w).spawn().with_context(|| sp.display().to_string())?;
     // the Command keeps the pipe's write ends: without this the read below never ends
     drop(cmd);
-    x.last = super::LastBuild { started: Some(super::now()), events: Some(events), ..Default::default() };
+    x.last = super::LastBuild { started: Some(crate::now()), events: Some(events), ..Default::default() };
     let (mut result, mut diags): (Option<J>, Vec<String>) = (None, vec![]);
     let mut glue = false;
     // Xcode's layout of the build description step: a blank line after "CreateBuildDescription", and the first task
@@ -386,7 +386,7 @@ pub fn run(x: &mut Ctx, cmd: &[&str], extra: &[String], stream: bool) -> Result<
                     _ => {}
                 }
                 let mut d = ev;
-                d["time"] = json!(super::now()); // (when: the issue's Timestamp)
+                d["time"] = json!(crate::now()); // (when: the issue's Timestamp)
                 x.last.diagnostics.push(d);
                 if stream {
                     show(x, &msg);
@@ -398,7 +398,7 @@ pub fn run(x: &mut Ctx, cmd: &[&str], extra: &[String], stream: bool) -> Result<
         }
     }
     let status = child.wait()?;
-    x.last.ended = Some(super::now());
+    x.last.ended = Some(crate::now());
     let res = result.unwrap_or(J::Null);
     let ok = res["ok"].as_bool().unwrap_or(false) && status.success();
     if !res.is_null() && !ok {
@@ -711,7 +711,7 @@ pub fn show_build_settings(x: &Ctx) -> Result<i32> {
             build_settings: &'a IndexMap<String, J>,
         }
         let rows: Vec<Row> = out.iter().map(|(t, st)| Row { action, target: t, build_settings: st }).collect();
-        super::out(&py_json(&rows, 2));
+        super::out(&crate::dev::py::json(&rows, Some(2)));
     } else {
         for (t, st) in &out {
             super::out(&format!("Build settings for action {action} and target {t}:"));
@@ -756,7 +756,7 @@ pub fn list_project(x: &Ctx) -> Result<i32> {
             body.extend([("targets", json!(targets)), ("configurations", json!(configs))]);
         }
         let top: IndexMap<&str, IndexMap<&str, J>> = IndexMap::from([(kind.word(), body)]);
-        super::out(&py_json(&top, 2));
+        super::out(&crate::dev::py::json(&top, Some(2)));
         return Ok(0);
     }
     if kind == super::args::Kind::Project {

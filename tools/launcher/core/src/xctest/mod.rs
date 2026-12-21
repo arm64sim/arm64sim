@@ -149,42 +149,6 @@ pub fn scratch(sub: &str) -> PathBuf {
     crate::aot::scratch().join("xctest").join(sub)
 }
 
-/// A float as Python's repr writes it (what Xcode's typed values and the parity goldens were made from): the shortest
-/// round-trip digits, fixed between 1e-4 and 1e16, else "1e-05" / "1.5e+16"
-pub fn py_float(x: f64) -> String {
-    if x.is_nan() {
-        return "nan".into();
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { "inf" } else { "-inf" }.into();
-    }
-    if x == 0.0 {
-        return if x.is_sign_negative() { "-0.0" } else { "0.0" }.into();
-    }
-    // the shortest digits that round-trip; on a decimal tie between two of them, the even one (as Python's repr):
-    // the correctly rounded number of that many digits
-    let short = format!("{:e}", x.abs());
-    let n = short.split('e').next().unwrap_or("").chars().filter(char::is_ascii_digit).count().max(1);
-    let exact = format!("{:.*e}", n - 1, x.abs());
-    let e = if exact.parse::<f64>() == Ok(x.abs()) { exact } else { short };
-    let (m, exp) = e.split_once('e').unwrap_or((&e, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let digits: String = m.chars().filter(|c| *c != '.').collect();
-    let sign = if x < 0.0 { "-" } else { "" };
-    if (-4..16).contains(&exp) {
-        let s = if exp < 0 {
-            format!("0.{}{digits}", "0".repeat((-exp - 1) as usize))
-        } else if digits.len() as i32 > exp + 1 {
-            format!("{}.{}", &digits[..exp as usize + 1], &digits[exp as usize + 1..])
-        } else {
-            format!("{digits}{}.0", "0".repeat((exp + 1) as usize - digits.len()))
-        };
-        return format!("{sign}{s}");
-    }
-    let m = if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
-    format!("{sign}{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
-}
-
 /// Python's sum() of floats (Neumaier's compensated sum, as CPython 3.12+ adds them)
 pub fn fsum(xs: impl IntoIterator<Item = f64>) -> f64 {
     let (mut f, mut c) = (0.0f64, 0.0f64);
@@ -250,24 +214,15 @@ pub fn url_part(s: &str) -> String {
 /// sdks/swift-*, then PATH
 pub fn llvm_tool(name: &str) -> Option<PathBuf> {
     let mut c = vec![];
-    if let Some(sw) = which("swift") {
+    if let Some(sw) = crate::fsx::which("swift") {
         c.push(crate::devlife::realpath(&sw).with_file_name(name));
     }
     let sdks = crate::aot::repo_root().join("sdks");
     let mut sw: Vec<PathBuf> = std::fs::read_dir(&sdks).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| file_name(p).starts_with("swift-")).collect();
     sw.sort();
     c.extend(sw.into_iter().rev().map(|d| d.join("usr/bin").join(name)));
-    c.extend(which(name));
-    c.into_iter().find(|p| is_exe(p))
-}
-
-pub fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|p| is_exe(p)))
-}
-
-fn is_exe(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    c.extend(crate::fsx::which(name));
+    c.into_iter().find(|p| crate::fsx::is_exe(p))
 }
 
 /// {linkage name: Xcode's name for it} (swift-demangle --simplified); names it leaves alone stay as they are
@@ -322,12 +277,11 @@ pub fn py_str(v: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         serde_json::Value::Null => "None".into(),
-        serde_json::Value::Number(n) => n.as_i64().map(|i| i.to_string()).unwrap_or_else(|| py_float(n.as_f64().unwrap_or(0.0))),
+        serde_json::Value::Number(n) => n.as_i64().map(|i| i.to_string()).unwrap_or_else(|| crate::dev::py::repr_f64(n.as_f64().unwrap_or(0.0))),
         v => v.to_string(),
     }
 }
 
-pub use crate::services::now;
 
 /// A name made safe for a file: each run of characters outside [A-Za-z0-9._-] one "_"
 pub fn safe_name(s: &str) -> String {
@@ -364,25 +318,6 @@ pub(crate) fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn floats_as_python() {
-        for (x, s) in [
-            (0.1, "0.1"),
-            (12.0, "12.0"),
-            (1e-5, "1e-05"),
-            (0.0001, "0.0001"),
-            (1.5e16, "1.5e+16"),
-            (123456.789, "123456.789"),
-            (-2.5, "-2.5"),
-            (1e16, "1e+16"),
-            (0.000123, "0.000123"),
-            (0.0009164810180664062, "0.0009164810180664062"),
-            (0.031000137329101562, "0.031000137329101562"),
-        ] {
-            assert_eq!(py_float(x), s);
-        }
-    }
 
     #[test]
     fn quoting() {

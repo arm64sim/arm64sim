@@ -1,28 +1,16 @@
 //! archive, -exportArchive, -create-xcframework, and what the Darwin SDK bundle answers (-version, -showsdks).
-use super::args::{glob, sim_platform};
-use super::{die, out, py_json, say, sweetpad, Ctx};
+use super::args::glob;
+use super::{die, out, say, sweetpad, Ctx};
+use crate::dev::platform::sim_dir;
 use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// (Xcode version, build) of the SDK bundle's version.plist, else xtool's cache's
-pub fn xcode_version() -> (String, String) {
-    let mut cands: Vec<PathBuf> = sweetpad::sdk_bundle().map(|b| vec![b.join("version.plist")]).unwrap_or_default();
-    cands.extend(glob(crate::dev::home().join(".cache/xtool/darwin-*.xtoolsdk.version.plist")));
-    for v in cands {
-        if let Ok(d) = plist::from_file::<_, Dictionary>(&v) {
-            let g = |k: &str, dflt: &str| d.get(k).and_then(Value::as_string).unwrap_or(dflt).to_string();
-            return (g("CFBundleShortVersionString", "27.0"), g("ProductBuildVersion", "27A0"));
-        }
-    }
-    ("27.0".into(), "27A266a".into())
-}
-
 /// The SDK's version as Xcode names .xctestrun files (iPhoneSimulator27.2.sdk -> 27.2)
 pub fn sdk_version(sdk: &str) -> String {
-    let vs: Vec<String> = sim_platform(sdk)
+    let vs: Vec<String> = sim_dir(sdk)
         .and_then(|plat| {
             let d = crate::dev::sdks_dir(&sweetpad::sdk_bundle().ok()?, plat);
             Some(
@@ -38,7 +26,7 @@ pub fn sdk_version(sdk: &str) -> String {
             )
         })
         .unwrap_or_default();
-    vs.into_iter().max_by_key(|v| crate::devices::vkey(v)).unwrap_or_else(|| xcode_version().0)
+    vs.into_iter().max_by_key(|v| crate::devices::vkey(v)).unwrap_or_else(|| crate::dev::ship::stamp::xcode_or_default().0)
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -58,17 +46,8 @@ pub struct Sdk {
 pub fn sdks() -> Vec<Sdk> {
     let Ok(b) = sweetpad::sdk_bundle() else { return vec![] };
     let mut found = vec![];
-    for (plat, title, sdk) in [
-        ("iPhoneOS", "iOS", "iphoneos"),
-        ("iPhoneSimulator", "Simulator - iOS", "iphonesimulator"),
-        ("AppleTVOS", "tvOS", "appletvos"),
-        ("AppleTVSimulator", "Simulator - tvOS", "appletvsimulator"),
-        ("WatchOS", "watchOS", "watchos"),
-        ("WatchSimulator", "Simulator - watchOS", "watchsimulator"),
-        ("XROS", "visionOS", "xros"),
-        ("XRSimulator", "Simulator - visionOS", "xrsimulator"),
-        ("MacOSX", "macOS", "macosx"),
-    ] {
+    for p in &crate::dev::platform::ALL {
+        let (plat, title, sdk) = (p.dir, p.title(), p.sdk);
         let pp = crate::dev::platform_dir(&b, plat);
         for s in glob(pp.join(format!("Developer/SDKs/{plat}*.sdk"))) {
             let n = s.file_name().unwrap().to_string_lossy();
@@ -94,7 +73,7 @@ pub fn sdks() -> Vec<Sdk> {
 pub fn show_sdks(json: bool) -> Result<()> {
     sweetpad::sdk_bundle()?;
     if json {
-        out(&py_json(&sdks(), 2));
+        out(&crate::dev::py::json(&sdks(), Some(2)));
     } else {
         print!("{}", sdks_text());
     }
@@ -172,7 +151,7 @@ pub fn version_and_sdks() -> String {
     if sweetpad::sdk_bundle().is_err() {
         return "\n".into();
     }
-    let (v, b) = xcode_version();
+    let (v, b) = crate::dev::ship::stamp::xcode_or_default();
     format!("Xcode {v}\nBuild version {b}\n\n{}", sdks_text())
 }
 
@@ -180,17 +159,6 @@ pub fn version_and_sdks() -> String {
 
 fn rmtree(p: &Path) {
     let _ = std::fs::remove_dir_all(p);
-}
-
-/// `cp -a SRC DST` (shutil.copytree with links kept; DST/. merges into an existing folder)
-fn copy_tree(src: &Path, dst: &Path, merge: bool) -> Result<()> {
-    let s = if merge { src.join(".") } else { src.to_path_buf() };
-    if merge {
-        std::fs::create_dir_all(dst)?;
-    }
-    let ok = Command::new("cp").arg("-a").arg(&s).arg(dst).status()?.success();
-    anyhow::ensure!(ok, "copying {} to {}", src.display(), dst.display());
-    Ok(())
 }
 
 pub fn archive(x: &mut Ctx) -> Result<i32> {
@@ -216,7 +184,7 @@ pub fn archive(x: &mut Ctx) -> Result<i32> {
             rmtree(&path);
             std::fs::create_dir_all(super::args::parent_abs(&path))?;
             if std::fs::rename(&m, &path).is_err() {
-                copy_tree(&m, &path, false)?;
+                crate::fsx::copy_tree(&m, &path, Default::default())?;
                 rmtree(&m);
             }
             rmtree(&out_dir);
@@ -254,7 +222,7 @@ fn framework_archive(x: &Ctx, path: &Path) -> Result<bool> {
         let dst = path.join("Products/Library/Frameworks");
         std::fs::create_dir_all(&dst)?;
         for f in glob(products.join("*.framework")) {
-            copy_tree(&f, &dst.join(f.file_name().unwrap()), true)?;
+            crate::fsx::copy_tree(&f, &dst.join(f.file_name().unwrap()), Default::default())?;
         }
     }
     let info: Dictionary = [
@@ -403,14 +371,14 @@ pub fn create_xcframework(argv: &[String]) -> Result<i32> {
         let dest = out_path.join(&ident);
         std::fs::create_dir_all(&dest)?;
         let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        copy_tree(&src, &dest.join(&name), false)?;
+        crate::fsx::copy_tree(&src, &dest.join(&name), Default::default())?;
         let bin = if rel_bin.is_empty() { name.clone() } else { format!("{name}/{rel_bin}") };
         let mut lib = json!({"LibraryIdentifier": ident, "LibraryPath": name, "SupportedArchitectures": arch_list, "SupportedPlatform": plat, "BinaryPath": bin});
         if let Some(v) = variant {
             lib["SupportedPlatformVariant"] = v.into();
         }
         if let Some(h) = &it.headers {
-            copy_tree(h, &dest.join("Headers"), false)?;
+            crate::fsx::copy_tree(h, &dest.join("Headers"), Default::default())?;
             lib["HeadersPath"] = "Headers".into();
         }
         for sym in &it.symbols {
@@ -423,7 +391,7 @@ pub fn create_xcframework(argv: &[String]) -> Result<i32> {
                 return die(&format!("{s}: debug symbols must be a .dSYM or a .bcsymbolmap"), 64);
             };
             std::fs::create_dir_all(dest.join(sub))?;
-            copy_tree(sym, &dest.join(sub).join(sym.file_name().unwrap()), false)?;
+            crate::fsx::copy_tree(sym, &dest.join(sub).join(sym.file_name().unwrap()), Default::default())?;
             if lib.get(key).is_none() {
                 lib[key] = sub.into();
             }

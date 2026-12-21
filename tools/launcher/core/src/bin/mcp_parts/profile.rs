@@ -24,11 +24,8 @@ pub fn tools(phone: &Value) -> Vec<Value> {
     ]
 }
 
-/// Some(result) for the profile_* tools, None for other tools.
+/// A call of one of its tools (mod.rs FAMILIES asks it for no other)
 pub fn call(name: &str, a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::Instance>) -> Option<anyhow::Result<(String, Option<Value>)>> {
-    if !name.starts_with("profile_") {
-        return None;
-    }
     Some((|| {
         let inst = phone()?;
         let mut g = SESSIONS.lock().unwrap();
@@ -59,7 +56,7 @@ pub fn call(name: &str, a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::
                 let ms = s.started.elapsed().as_millis() as u64;
                 let (path, summary, p) = profile::report(&raw, Some(&rt), fmt, out.as_deref(), top)?;
                 let n: usize = p.threads.iter().map(|t| t.samples.len()).sum();
-                let v = json!({"file": path, "raw": raw, "samples": n, "duration_ms": ms, "complete": p.complete});
+                let v = json!({"file": path, "raw": raw, "samples": n, "duration_ms": ms, "complete": p.complete, "warning": p.warning});
                 Ok((format!("{summary}\nprofile: {}\n", path.display()), Some(v)))
             }
             _ => anyhow::bail!("unknown tool {name}"),
