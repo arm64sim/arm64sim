@@ -128,6 +128,7 @@ commit = "b75f0c762ddb07d46299d2c25745475ddb51b64c"
 url = "https://github.com/{arch_repo}/releases/download/swift-{version}-{arch_build}/swift-frontend-{version}-{arch}-linux.tar.xz"
 arch_names = { repo = { x86_64 = "x86sim/swift", aarch64 = "arm64sim/swift" }, build = { x86_64 = "x86sim1", aarch64 = "arm64sim1" } }
 sha256.x86_64 = "419ee7d96a2739c9e59206125c3b29e1679e2d72d49c7582eae9edba27984308"
+sha256.aarch64 = "a7831358f3ae0c7ae0a35a94d6751b15e22cfb11da94f111cf4e0c458fb6235a"
 
 # Ubuntu 24.04's libxml2 and the ICU it links, for the Swift toolchain's lldb (core swiftlldb.rs): swift.org's Ubuntu
 # 24.04 build links libxml2.so.2, which distributions with libxml2 2.14+ no longer have (libxml2.so.16). Ubuntu 26.04
