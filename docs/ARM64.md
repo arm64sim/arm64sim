@@ -205,6 +205,14 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
   code with the address keys off (probe `pauth`: `pacia` changes the pointer, a wrong modifier's `autia` / `blraa`
   ends in SIGSEGV; on Apple both leave the pointer as it was). Matched return-address signing is unaffected. The fix
   would be mldr's `maybe_disable_ptrauth` for every simulator process, not only arm64e.
+- `_dyld_get_image_header(0)` is libsimshim, not the main executable (x86Sim's probe `procident` fails natively on it:
+  its UUID check compares the process's UUID, which is right, with image 0's). On a Mac image 0 is always the program,
+  and code that finds its own executable that way (crash reporters) gets the wrong image here.
+- darlingserver dies under x86Sim's probe `intrstack` (threads suspended while they wait in `mach_msg`, as
+  JavaScriptCore's collector does), and every process of the phone with it. x86Sim's fix (darlingserver fdf1029,
+  "keep the handler's stack while the interrupted call waits again") is merged on its `x86sim` branch but not yet
+  pinned by x86Sim; with it merged, `intrstack` passes natively. It comes with the sync that takes x86Sim's next
+  darlingserver pin.
 - No dyld atlas (compact image info) in `TASK_DYLD_INFO`'s struct: on a Mac the host dyld keeps one for every
   simulator process, and x86Sim's translator writes it (2a606550). Without it CoreSymbolication finds no owner for an
   address in the shared cache (probe `cssymself`: `malloc` has none; the program's own images are found), so stack
