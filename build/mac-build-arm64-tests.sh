@@ -78,5 +78,7 @@ $SIM -Wall -o "$O/daccaps.sim" "$S/daccaps.c"
 $SIM -Wall -o "$O/axprefs.sim" "$S/axprefs.c"
 # a process's own dyld_all_image_infos starts with its main executable (lldb, task_info readers)
 $SIM -Wall -o "$O/dyldinfo.sim" "$S/dyldinfo.c"
+# CoreSymbolication symbolicates its own process and returns (Kotlin/Native stack traces froze in task_suspend)
+$SIM -Wall -o "$O/cssymself.sim" "$S/cssymself.c"
 rm -f "$O"/*.o
 ls -l "$O"
