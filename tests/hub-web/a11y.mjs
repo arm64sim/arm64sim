@@ -416,7 +416,7 @@ if (process.arch === "arm64") {
   await go("/#/aot", "document.body.innerText.includes('Translator outdated')");
   ok(await ev("document.querySelector('#aot-head')?.textContent === 'Translator outdated'"), "aot: an outdated translator is the page's state");
   ok(await ev("[...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Start' && b.disabled) && [...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Redo all' && b.disabled)"), "aot: no run offered while the translator can't use the image");
-  ok((await tree()).some((n) => /install\.sh/.test(n.desc + " " + n.name)), "aot: the fix is read to assistive technology (a tooltip, not on screen)");
+  ok((await tree()).some((n) => /x86sim build arm64jit/.test(n.desc + " " + n.name)), "aot: the fix is read to assistive technology (a tooltip, not on screen)");
 }
 // dialogs and menus (owner, 1280)
 await go("/#/", "document.body.innerText.includes('Add device')");
