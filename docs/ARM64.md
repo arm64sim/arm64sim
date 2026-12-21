@@ -208,11 +208,6 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
 - `_dyld_get_image_header(0)` is libsimshim, not the main executable (x86Sim's probe `procident` fails natively on it:
   its UUID check compares the process's UUID, which is right, with image 0's). On a Mac image 0 is always the program,
   and code that finds its own executable that way (crash reporters) gets the wrong image here.
-- darlingserver dies under x86Sim's probe `intrstack` (threads suspended while they wait in `mach_msg`, as
-  JavaScriptCore's collector does), and every process of the phone with it. x86Sim's fix (darlingserver fdf1029,
-  "keep the handler's stack while the interrupted call waits again") is merged on its `x86sim` branch but not yet
-  pinned by x86Sim; with it merged, `intrstack` passes natively. It comes with the sync that takes x86Sim's next
-  darlingserver pin.
 - No dyld atlas (compact image info) in `TASK_DYLD_INFO`'s struct: on a Mac the host dyld keeps one for every
   simulator process, and x86Sim's translator writes it (2a606550). Without it CoreSymbolication finds no owner for an
   address in the shared cache (probe `cssymself`: `malloc` has none; the program's own images are found), so stack
@@ -297,7 +292,10 @@ To take an update:
    git merge main`.
 2. Submodules: in each changed one, merge into `arm64sim` the commit x86Sim's tree pins (its `external/darling`, and
    Darling's own pointers), then commit the new pointers. Not the tip of x86Sim's `x86sim` branch: it may have
-   commits x86Sim hasn't taken yet.
+   commits x86Sim hasn't taken yet. The fork's darlingserver also has x86Sim's
+   fdf1029 (interrupts keep the handler's stack; darlingserver died under the probe `intrstack` natively), merged
+   ahead of x86Sim's pin, with its test harness fixed (a18489b); the sync that takes x86Sim's pin of it merges it
+   again.
 3. **arm64jit parity (every sync):** go through x86Sim's new commits to libarm64jit since the last review
    (`git log --format='%h %s' <reviewed>..upstream/main -- linux/arm64jit`, `<reviewed>` from "arm64jit parity"
    below) and read each diff. libarm64jit does more than translate: a fix to what the guest sees (a syscall or Mach
