@@ -183,7 +183,7 @@ process that starts under the new key on any phone writes its relocated copy (`.
 index (`.map.idx`, 0.6 GB) under the layout's lock, in that phone's scope and its I/O cap; about 4.1 GB in all,
 whatever the app's size, and the new `.map` (1.7 GB) lands in the page cache. Every process that starts under the new
 key meanwhile waits for that lock: the copy took 8 s once and 71 s another time (a daemon built it in a phone held to
-`X86SIM_IO_MAX` 40M, docs/LIMITS.md), and an app launched then took 101 s. Processes already running keep the old
+`X86SIM_IO_MAX` 40M, the default until #728, docs/LIMITS.md), and an app launched then took 101 s. Processes already running keep the old
 `.map` mapped (deleted) until they exit: right after an install, 59 of a phone's processes were on the old one (236 MB
 PSS) and 4 on the new. Installing the same app again rewrites it too: installd gives it a new container, and the
 container's UUID is in its placement row. Uninstalls and erases (`x86sim uninstall|erase`, a pool's `apps` reset) queue
@@ -452,7 +452,15 @@ The simulator resolves names through the host's mDNSResponder socket (`/var/run/
 Resolve, so apps on one device can advertise and connect; and, as the Mac's daemon does for Apple's simulator, Browse,
 Resolve, QueryRecord and GetAddrInfo of `.local` also ask the host's network by multicast DNS (services/mdnsnet.rs:
 port 5353 shared with avahi, a TTL cache of every record heard), so a phone finds the host's and the LAN's services
-(an Expo Metro's `_expo._tcp`). The phone's own registrations are not advertised to the LAN.
+(an Expo Metro's `_expo._tcp`). The other way, as the Mac's daemon announces what Apple's simulator registers, a
+registration (not a local-only one) is announced on that socket (RFC 6762/6763: probed, renamed on a conflict, queries
+answered, goodbyes when its app ends or the phone stops) as PTR, SRV, TXT and the host name `<host>-<phone>.local.`
+(the boot passes the phone's name; each phone probes its own, so phones on one host never share it) with the addresses
+multicast goes out from. Darling makes no network namespace, so an app's listener is on the host's address and port,
+in userns and system mode alike. `X86SIM_MDNS_ANNOUNCE`: `auto` (default; off on WSL 2 without mirrored networking,
+whose LAN neither hears its multicast nor reaches its ports), `1`, `0`. The responder drops the packets it sent itself
+when the multicast loop brings them back, so a phone neither finds its own services twice nor conflicts with itself;
+another phone on the host is a peer like any on the LAN.
 Network state (what a Mac's configd publishes) comes from core `mksimdevice.rs` (the Linux default-route
 interface as Setup:/State: keys), loaded by `host/netconfig` into a second `configd_sim` registered as
 `com.apple.SystemConfiguration.configd` (`com.x86sim.host-configd`), which the simulator's configd_sim mirrors

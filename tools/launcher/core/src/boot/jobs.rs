@@ -33,6 +33,11 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // check posts "availability changed", the keyboard dock (mic key) re-checks, and the app's main thread spins at 100%
 // from the first text field tap, so InputUI's keyboard arbiter times the app out and no keyboard appears.
 // assetsd (on demand): the photo library; without it Photos throws in its library view's viewDidLoad.
+// photos.ImageConversionService + photos.VideoConversionService (iOS, on demand, with assetsd: feature "photos"):
+// MediaConversionService's converters, which a Mac's simulator starts on demand. Without them a photo picked in the
+// photo picker could not be handed over in its compatible form (HEIC -> JPEG): PhotosFileProvider's conversion lookup
+// failed (error 3) and PhotosPickerItem.loadTransferable / NSItemProvider failed (TransferableSupportError 0), where
+// Apple's iOS 27.2 simulator loads the photo's data (sdkcov func:_PhotosUI_SwiftUI.input-photos-picker-transferable).
 // geod + navd (Speed 15, on demand): Maps' GeoServices and navigation services. Without them Maps retried both lookups
 // without backoff (~85% CPU backgrounded); Speed 14 no-op patched the retry instead, which turned the features off.
 // mapssyncd (on demand): Maps' synced places (com.apple.Maps.MapsSync.store, a Core Data store over XPC). Without it
@@ -118,6 +123,11 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // runs in it; without it analyze() failed 4099 (com.apple.mediaanalysisd.service.public), Apple's reads the text.
 // siriactionsd on visionOS too (on demand, sdkcov P7): com.apple.siri.VoiceShortcuts.xpc; without it
 // INVoiceShortcutCenter.getAllVoiceShortcuts answered IntentsErrorDomain 7001, Apple's visionOS simulator 0 shortcuts.
+// watchOS too (on demand, #735; the runtime ships the same job): INAppIntent serializes an App Intent's parameters
+// through it, so without it a control's intent reference was nil. The app aborted building a ControlWidgetButton
+// ("Can't create CHSIntentReference from P28PlayIntent: nilError", WidgetKit ControlAction.swift; Apple's watchOS 27.2
+// simulator builds it: func:WidgetKit.p28-configurations-controls-builders), and chronod and the widget extension
+// drew a placed control as a grey placeholder.
 // translationd (iOS, on demand, sdkcov P7): LanguageAvailability / TranslationSession; without it supportedLanguages
 // stayed empty for 15 s, Apple's lists 47.
 // callservicesd (iOS, watchOS, visionOS), UsageTrackingAgent, ScreenTimeAgent (iOS; on demand, sdkcov P3): CallKit's
@@ -126,10 +136,11 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // DeviceActivityCenter.startMonitoring and STWebHistory.fetchAllHistory 4099, where Apple's iOS 27.2 simulator takes the
 // calls, answers unauthorized and 0 URLs (P3_Services.swift, P3_Family.swift); on watchOS / visionOS callservicesd
 // refuses both calls as Apple's does (incoming error 0, transaction unentitled 1).
-// managedconfiguration.profiled (iOS, tvOS; on demand): ManagedConfiguration's restrictions. Without it ATTrackingManager's
-// trackingAuthorizationStatus was restricted (1: MC's check-in with com.apple.managedconfiguration.profiled.public failed,
-// "No XPC connection in Simulator"), where Apple's simulator answers notDetermined (0); on tvOS too (sdkcov P4 data:
-// func:AppTrackingTransparency.not-determined-on-fresh-install, Apple's tvOS 27.2 simulator 0).
+// managedconfiguration.profiled (iOS, tvOS, visionOS; on demand): ManagedConfiguration's restrictions. Without it
+// ATTrackingManager's trackingAuthorizationStatus was restricted (1: MC's check-in with
+// com.apple.managedconfiguration.profiled.public failed, "No XPC connection in Simulator"), where Apple's simulator
+// answers notDetermined (0); on tvOS too (sdkcov P4 data: func:AppTrackingTransparency.not-determined-on-fresh-install,
+// Apple's tvOS 27.2 simulator 0); on visionOS too (#732, Apple's visionOS 27.2 simulator 0).
 // videosubscriptionsd (iOS, tvOS, visionOS; on demand, sdkcov P9): VideoSubscriberAccount's daemon
 // (com.apple.VideoSubscriberAccount.videosubscriptionsd), in Apple's simulators. Without it VSUserAccountManager's
 // updateUserAccount failed at lookup (NSCocoaErrorDomain 4099), where Apple's simulator connects (4097).
@@ -158,10 +169,11 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // simulator answers .developerTokenRequestFailed and MPErrorDomain 2 (P27_Services.swift func:MusicKit.p27-requests).
 // sensorkitd (iOS, on demand, sdkcov P27): SensorKit's reader/writer service. Without it SRSensorReader.fetchDevices failed
 // NSCocoaErrorDomain 4099, where Apple answers SRErrorDomain 1 (no authorization) (func:SensorKit.p27-sensors-readers).
-// biomed (iOS and visionOS, on demand, sdkcov P28): Biome's daemon, also CascadeSets' com.apple.cascade.SetChangeRelayService. Without it
-// AppIntents' RelevantEntities.updateEntities failed com.apple.CascadeSets.Set 3, where Apple's 27.2 simulator takes them
-// (P28_Intents.swift func:AppIntents.p28-shortcuts-schemas). Mach services only (no RunAtLoad / KeepAlive, pressured exit);
-// idle it costs ~100 MB RSS (44 MB anonymous) and no CPU.
+// biomed (all four platforms, on demand, sdkcov P28): Biome's daemon, also CascadeSets'
+// com.apple.cascade.SetChangeRelayService. Without it AppIntents' RelevantEntities.updateEntities failed
+// com.apple.CascadeSets.Set 3, where Apple's 27.2 simulators take them (P28_Intents.swift
+// func:AppIntents.p28-shortcuts-schemas; watchOS and tvOS since #734: their runtimes ship the same job). Mach services
+// only (no RunAtLoad / KeepAlive, pressured exit); idle it costs ~100 MB RSS (44 MB anonymous) and no CPU.
 // webbookmarksd (iOS, on demand, sdkcov P27; on visionOS since r24, below): SafariServices asks it for a Safari
 // extension's state. Without it SFSafariExtensionManager.stateOfExtension(withIdentifier:) never answered, where Apple's
 // 27.2 simulator answers SFErrorDomain 1 (no such extension) (P27_Services.swift
@@ -217,7 +229,8 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // modelmanagerd, modelcatalogd and dasd stay gated behind X86SIM_FM_RELAY below.
 const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.apple.backboardd com.apple.SpringBoard
     com.apple.sleepd com.apple.TextInput.kbd com.apple.FileCoordination com.apple.usernotificationsd
-    com.apple.InputUI com.apple.assistantd com.apple.assetsd com.apple.geod com.apple.navd com.apple.Maps.mapssyncd
+    com.apple.InputUI com.apple.assistantd com.apple.assetsd com.apple.photos.ImageConversionService
+    com.apple.photos.VideoConversionService com.apple.geod com.apple.navd com.apple.Maps.mapssyncd
     com.apple.campo com.apple.FileProvider com.apple.DesktopServicesHelper com.apple.revisiond com.apple.PosterBoard
     com.apple.financed com.apple.passd com.apple.finhealthd com.apple.healthd com.apple.healthappd
     com.apple.medialibraryd com.apple.StatusKitAgent com.apple.mobileassetd com.apple.assetsubscriptiond
@@ -350,7 +363,7 @@ const TV_UI: &str = "com.apple.installcoordinationd com.apple.backboardd com.app
     com.apple.GameController.gamecontrollerd com.apple.assetsd com.apple.ctkd com.apple.syncdefaultsd
     com.apple.accountsd com.apple.amsaccountsd com.apple.devicecheckd com.apple.gamed com.apple.linkd
     com.apple.backgroundassets.user com.apple.videosubscriptionsd com.apple.managedconfiguration.profiled
-    com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd";
+    com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd com.apple.biomed";
 const TV_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.Pineboard com.apple.TextInput.kbd
     com.apple.FileCoordination";
 // corespotlightd (watchOS, on demand, sdkcov P7): the watch's Spotlight index (com.apple.spotlight.IndexAgent; no
@@ -373,8 +386,12 @@ const TV_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd co
 // visionOS also: locationd (feature "location": CLLocationManager.locationServicesEnabled() was false, Apple's true),
 // FileProvider (on demand: NSFileProviderManager answered NSCocoaErrorDomain 4099, no fileproviderd; Apple's
 // NSFileProviderErrorDomain -2001) and devicemanagementclient.managedappsd (on demand: ManagedApp's configuration stream
-// yielded nil at once for lack of it; Apple's yields nothing for an unmanaged app). With these ATTrackingManager's
-// status read notDetermined (0) as on Apple's, not restricted (1).
+// yielded nil at once for lack of it; Apple's yields nothing for an unmanaged app). ATTrackingManager's status needs
+// managedconfiguration.profiled (iOS above, #732).
+// gizmoappd (RunAtLoad + KeepAlive as the runtime ships it; every watch, paired or not, as Apple's watchOS 27.2 simulator
+// runs it on an unpaired watch too): WatchKit's app server. Every WatchKit app's SPExtensionConnection connects to it at
+// launch; without it the lookup failed and WatchKit fell back to a "suspended launch", retrying at each launch (sdkcov:
+// 42 failed lookups in one run). ~33 MB RSS (2 MB anonymous) under the JIT. Until then it ran only on a paired watch.
 // itunescloudd (on demand, pressured exit): watchOS MusicKit asks its cloud service status monitor
 // (com.apple.itunescloudd.xpc) for the Apple Music privacy acknowledgement before anything else; without it
 // MusicSubscription.current failed .permissionDenied (ICError -7010, no listener endpoint) where Apple's watchOS 27.2
@@ -389,7 +406,8 @@ const WATCH_UI: &str = "com.apple.installcoordinationd com.apple.backboardd com.
     com.apple.amsaccountsd com.apple.watchgesturesd com.apple.devicecheckd com.apple.contactsd com.apple.calaccessd
     com.apple.remindd com.apple.mediaremoted com.apple.gamed com.apple.linkd
     com.apple.telephonyutilities.callservicesd com.apple.corespotlightd com.apple.itunescloudd com.apple.shazamd
-    com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd";
+    com.apple.akd com.apple.intelligencecontextd com.apple.audio.systemsoundserver-simd com.apple.biomed
+    com.apple.siriactionsd com.apple.gizmoappd";
 const WATCH_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.Carousel com.apple.TextInput.kbd
     com.apple.FileCoordination com.apple.nanoregistryd com.apple.nanotimekitd";
 // Platforms 2: visionOS. SurfBoard is its SpringBoard; vhmdd (the simulator's virtual head-mounted display,
@@ -429,8 +447,8 @@ const XR_UI: &str = "com.apple.togetherd com.apple.installcoordinationd com.appl
     com.apple.midiserver-sim com.apple.pasteboard.pasted com.apple.wcd com.apple.voiced
     com.apple.accessibility.axassetsd com.apple.ctkd com.apple.syncdefaultsd com.apple.accountsd
     com.apple.amsaccountsd com.apple.locationd com.apple.FileProvider com.apple.revisiond
-    com.apple.devicemanagementclient.managedappsd com.apple.GameController.gamecontrollerd
-    com.apple.LocalAuthenticationUIService com.apple.devicecheckd
+    com.apple.devicemanagementclient.managedappsd com.apple.managedconfiguration.profiled
+    com.apple.GameController.gamecontrollerd com.apple.LocalAuthenticationUIService com.apple.devicecheckd
     com.apple.AuthenticationServicesCore.AuthenticationServicesAgent com.apple.contactsd com.apple.calaccessd
     com.apple.remindd com.apple.assetsd com.apple.mediaremoted com.apple.gamed com.apple.gamesaved com.apple.linkd
     com.apple.mediaanalysisd com.apple.mediaanalysisd.service com.apple.siriactionsd com.apple.managedassetsd
@@ -588,9 +606,22 @@ mod tests {
                 assert_eq!(l.iter().filter(|x| x.as_str() == "com.apple.installcoordinationd").count(), 1, "{p} {prof}");
             }
         }
-        // system sounds, notification sounds: AudioToolbox's system sound server, on every platform
+        // on every platform: system sounds, notification sounds (AudioToolbox's system sound server); #734: AppIntents'
+        // relevant entities (CascadeSets' relay in biomed)
         for p in ["ios", "tvos", "watchos", "xros"] {
-            assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.audio.systemsoundserver-simd".into()), "{p}");
+            for j in ["com.apple.audio.systemsoundserver-simd", "com.apple.biomed"] {
+                assert!(list(p, "arm64", "std", false, false).contains(&j.into()), "{p} {j}");
+            }
+        }
+        // every watch runs WatchKit's app server, paired or not, as Apple's
+        assert!(list("watchos", "arm64-watchos", "std", false, false).contains(&"com.apple.gizmoappd".into()));
+        // #735: App Intents' parameters (INAppIntent, control widgets' intent references) go through siriactionsd
+        for p in ["ios", "watchos", "xros"] {
+            assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.siriactionsd".into()), "{p}");
+        }
+        // #732: App Tracking Transparency reads restricted without ManagedConfiguration's profiled
+        for p in ["ios", "tvos", "xros"] {
+            assert!(list(p, "arm64", "std", false, false).contains(&"com.apple.managedconfiguration.profiled".into()), "{p}");
         }
     }
 

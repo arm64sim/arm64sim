@@ -130,6 +130,8 @@ this repo the commits it pins.
 - `158034132ee` dzn: VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2
 - `0f25e274ec5` dzn: keep the driver's compiled pipeline states on disk
 - `64f3f9ddd02` dzn: dualSrcBlend, one dual-source attachment
+- `75bcd63db6a` dzn: key a variant's stencil masks on its dynamic stencil test and ops
+- `e5b20b439e1` dzn: VK_KHR_shader_quad_control and VK_KHR_shader_maximal_reconvergence
 
 ### Others (one commit each)
 - darling-iokitd `6484b92` IOKit: IOProviderClass matching, IOServiceGetMatchingService, EGL default display for IOSurface
@@ -167,7 +169,7 @@ After `.gitmodules` changes in an existing checkout run `git submodule sync --re
 darling's `src/external/dynarmic` (not built: `WITH_DYNARMIC`) and `xcbuild` (its `add_subdirectory` is commented out),
 the Swift overlays' sources (`swift-foundation`, `swift-cmark`, `swift-crypto`, `swift-log`, `swift-runtime-headers`,
 `OpenSwiftUI`, `OpenAttributeGraph`, `OpenCombine`, `OpenCoreGraphics`, `OpenObservation`, `OpenRenderBox`,
-`swift-system`) and darling-swift's AssetKit vendor dir, `Quesa` (QuickDraw 3D, built only for `DARLING_PPC`), darling-metal's `deps/indium` (Metal is off), darling-nghttp2's `third-party`
+`swift-system`, `swift-argument-parser`) and darling-swift's AssetKit vendor dir, `Quesa` (QuickDraw 3D, built only for `DARLING_PPC`), darling-metal's `deps/indium` (Metal is off), darling-nghttp2's `third-party`
 (only `lib/` is built), and dynarmic's `catch`, `biscuit`, `oaknut` and zydis's own `zycore` (tests off; x86-64 only).
 
 `build/darling-options.sh` gives Darling's CMake options (the Makefile and the release build use it). Nothing in
@@ -318,6 +320,49 @@ results page). Points to know:
   layered or multisampled pass's fetching draw through the loop is now unordered within the draw (METAL.md).
   `SEMANTICS_VERSION` 2470. mtlvk's `fetch_form` follows the new capabilities.
 
+### Darling upstream sync 2026-12-21
+
+darling and twelve of its forks merged their upstreams' default branches (merge commits, `--no-ff`): darling (393
+commits, darlinghq `3f451effd`), darling-xnu (26), darlingserver (16), darling-libkqueue (4), darling-cocotron (163),
+darling-metal (37), darling-libxpc (9), darling-swift (65), darling-corefoundation (3), darling-foundation (24),
+darling-dyld (4), darling-libplatform (1) and darling-sqlite (1). metal2vulkan, dynarmic and the toolchain's
+llvm-project are not part of it. Checked by Darling's release build, x86sim's CI AppImage of the stack, and an iPhone
+18 Pro (iOS 27.2, WSL 2) against main's CI AppImage with only the Darling tree swapped: the same boot time to the home
+screen (main 38.0 / 40.0 / 42.1 s, the merge 37.8 / 40.0 / 40.0 s), Settings scrolls, an app installs and launches,
+#765's cold-Metal-cache launch draws with no trap 5 of 5, a WebGL page draws, and tests/arm64's hello, rawsvc,
+deadname, machlate and machdup (knote and own), tests/ax's lookup_e2e and testkit_e2e and tests/launch/insert.sh pass.
+Points to know:
+- One way: the launcher now makes a prefix's var (and tmp) a link to private/var, as on macOS, also in an existing
+  prefix. An older x86Sim refuses such a prefix ("not an initialized Darling prefix"): a phone booted with this Darling
+  needs its prefix made again before an older x86Sim boots it.
+- Prefixes take the modes of the image's directories. A Darling tree installed with group-writable directories (an
+  install under umask 002) makes prefixes whose LaunchDaemons launchctl refuses ("dubious permissions"): a
+  `darling shell` container then loads no job and times out waiting for shellspawn. The release build and CI install
+  with 755.
+- darling-swift: the QuartzCore, Accelerate and simd overlays are built from source only with the Swift toolchain;
+  without it (x86Sim's build) the prebuilt ones are installed again, which the other prebuilt overlays load.
+- darlingserver: x86sim/darlingserver#9 (the interrupt handler's stack), merged before but not pinned until now, comes
+  with this pin; its microthread host tests build again.
+- Shared anonymous memory: upstream backs `mmap(MAP_SHARED|MAP_ANON)` with a memfd that libsystem_kernel registers
+  with darlingserver (`register_shared_memory`), and forked tasks inherit the registrations. Taken, on our shared-entry
+  design: the memfd joins darlingserver's inode table, so a memory entry of such memory (MTLSimDriver's MTLBuffers)
+  shares it without a copy and remap. It is created sealable and sealed `F_SEAL_SHRINK` like our own memfds (mtlvk's
+  udmabuf import). Upstream's `unregister_shared_memory`, an RPC on every munmap, `MAP_FIXED` mmap and mseal, is not
+  taken: arm64jit sends nearly every guest mmap and free through those, and our lookups already check for stale ranges
+  and prune them in the background.
+- Not taken from upstream: named entries of a shared file mapping sharing the file (darlingserver 4953d8e; our
+  descriptor table is keyed by memfd inode, so file mappings keep their snapshot), posix_spawn returning after the
+  child's check-in (darling-xnu 571d1a8b, written against upstream's posix_spawn; ours is kept) and upstream's
+  workloop table behind `kqueue_workloop_ctl` (ours accepts it; the workloops are our kevent_qos.c emulation).
+- `mk_timer_arm_leeway` (Mach trap 95) keeps ours: upstream's reads its arguments in another order than XNU's
+  `(name, flags, expire_time, leeway)`.
+- Upstream's Sandbox policy (`sandbox_policy.c`: extension tokens, the applied-profile state) replaces our two answers;
+  `sandbox_passthrough_access` (call 12), which cfprefsd needs, is added to it.
+- libkqueue keeps the descriptors behind a kqueue in Darling's internal range (>= 1000, close-on-exec), ours too
+  (sigtap, EVFILT_SOCK, the vnode watches).
+- New upstream submodules: tinyusdz (ModelIO's USD reader; built) and swift-argument-parser (only with the Swift
+  toolchain; not fetched, build/submodules.sh). openpam stays at `ae37321`.
+
 ### metal2vulkan iDroid series and upstream sync 2026-12-21
 
 x86sim/metal2vulkan's `x86sim` took two merges (pin 247155721 -> e863e8072):
@@ -337,6 +382,63 @@ x86sim/metal2vulkan's `x86sim` took two merges (pin 247155721 -> e863e8072):
 dynarmic's `x86sim` took #15 at the same time (pin 8c809afd0 -> 7943ef156): `A64::Jit::DropLiveTranslations` and
 `ResetSharedLockInChild`, used by iDroid's ikernel; additions only, nothing the simulator calls changes. Mesa's
 `x86sim` took #5, Dozen's `dualSrcBlend` (above).
+
+### metal2vulkan upstream sync 2026-12-21, second merge
+
+x86sim/metal2vulkan#11 merged steelbrain's `master` at 97e6de68f (38 commits, pin e863e8072 -> 48fdd0aee): the
+32-bit float shader blend (upstream's PR 115), vertex stage caches keyed on stepped attributes, attachment reads that
+check every attachment of their image, discards of a whole level from the undefined layout, and BGR10_XR_sRGB refused
+again with the sRGB transfer gone from every sample site. Points to know:
+- Upstream's float shader blend and nearest-sampler offsets are its reviewed versions of patches we carried
+  (eepytofu's, iDroid#1587); ours gave way to them. Our per-shape extended-range decode stays, without the sRGB
+  transfer. Upstream's discards apply only where the pass's render area covers its reach (our render-area hint).
+- On top: PR 115's check of colours a draw reads in place refused our extended-range in-shader blends
+  (`FetchedAttachment`); it now leaves a colour not held as its own format as before.
+- `SEMANTICS_VERSION` 2492, `ARTIFACT_FORMAT_VERSION` 640, `RUNTIME_VERSION` 2636 (above both sides). The runtime's
+  disk cache keys lowerings and render records on the first two, so each phone's first run after the update lowers
+  its pipelines again: a record of the old versions is a miss and is removed, and the old lowerings go
+  (an iPhone 18 Pro's cache went from 230 lowerings and 163 records to 127 and 88 at its first boot, no error).
+- Checked by the workspace's fmt, clippy, docs and suites, the runtime's device tests (RTX 5090, RADV, lavapipe)
+  against e863e8072, `mtlvk --floor` / `selftest` / `selftest-compute` on Dozen and lavapipe, and an iPhone 18 Pro on
+  WSL 2 / Dozen against main's CI AppImage with only mtlvk swapped (boot time and Settings-scroll frame rate the same,
+  #765's cold-cache launch, WebGL).
+
+### Other forks' upstream sync 2026-12-21
+
+The forks outside the Darling and metal2vulkan trees, brought up to their upstreams:
+- Fast-forwarded (no commits of ours): `xbyak` `master` (herumi, 14 commits, `4efdccf26bc0`), `fmt` `main` (fmtlib, 12,
+  `0dc52999e668`), `Catch2` `devel` (catchorg, 1, `a249cd6dbc9a`), `biscuit` `main` (lioncash, 2, `b4bb89a324f7`),
+  `darwin-tools-linux-llvm` `main` (xtool-org, 1, `4ba804b8c77c`) and `iDroid` `main` (tiann, 34, `409148180bd8`).
+- Merged (`--no-ff`): `llvm-project` `xtool` took xtool-org's `xtool` at `9d5585fbf052` (444 commits; merge
+  `70ade89a4fae`). Our one commit there, `97e187f63532` (lld: support Apple platforms), was Kabir Oberai's first
+  version of upstream's `[lld][Darwin] Support Apple platforms`: the merged tree is upstream's.
+- dynarmic (x86sim/dynarmic#16, pin `7943ef156` -> `a5fb17ab1`) pins the new xbyak, fmt, Catch2 and biscuit heads.
+  Its submodules point at the upstreams, not at these forks (darlinghq/dynarmic's `.gitmodules` names the forks), and
+  its pins were far behind them: xbyak v7.33.2 -> v7.48+ (359 commits), fmt 11.1.4 -> 12.2.0+ (742), Catch2 v3.8.0
+  -> v3.16.1+ (295), biscuit 71 (RISC-V only, not built). xbyak (libarm64jit's emitter) and fmt (assert and log
+  messages) reach the phone; Catch2 is dynarmic's tests only. xbyak's `Cpu` detects the features dynarmic uses as
+  before, so `key.rs`' copy of those conditions still matches, and the translation caches keep their key
+  (`kCodegenVersion` unchanged): none of xbyak's encoding fixes is a form dynarmic emits.
+
+Checked by dynarmic's A64 tests and unicorn fuzzers with CPU feature detection on and off (the same results as the
+old pins, assertion for assertion, with the fuzzers' seed and order fixed), `tests/arm64` (fastmem, frint,
+fastdispatch, liveprofile), and an iPhone 18 Pro (iOS 27.2, WSL 2) against main's CI AppImage with only libarm64jit
+swapped, both built the same way (Ubuntu 24.04, clang 23): the same boot time to the home screen with empty
+translation caches (main 51.5 / 46.9 / 46.9 s, the new pins 46.3 / 46.4 / 47.3 s, alternating), Settings scrolls,
+an app installs and launches, #765's cold-Metal-cache launch of opentennis draws with no trap, a WebGL page draws.
+
+Points to know:
+- Nothing pins the iDroid, darwin-tools-linux-llvm or llvm-project branches. iDroid's `x86sim` branch (the retail
+  iPhone gitlink, x86sim `t3/retail-iphone`, parked) was left as it is. `x86sim dev` installs xtool
+  (`tools/dev/pins.toml`), which downloads our `v1.2.0-x86sim.1` toolset release of darwin-tools-linux-llvm, a tag
+  on no branch. That tag and `v1.1.0-x86sim.*` pin llvm-project commits (`71b333ea`, `2a0358b3`: arm64_32 chained
+  fixups in lld, the overflow-index check) that are on no branch of x86sim/llvm-project and that GitHub no longer
+  serves. A new toolset release on upstream's LLVM (its `lld -r`) needs those lld changes written again (the check:
+  `tests/dev/watchos-chained-fixups`), then a tag, a release build, xtool's `darwinToolsVersion` and the
+  `sdk_stamp` in pins.toml.
+- A libarm64jit built on CachyOS doesn't run on a CPU without AVX-512: `-static-libstdc++` links CachyOS's
+  `libstdc++.a`, which is built for x86-64-v4 (`launchd_sim killed by signal 4`). Build it for another machine in
+  Ubuntu 24.04, as CI does.
 
 ### metal2vulkan fetch order 2026-12-14
 

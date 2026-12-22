@@ -106,9 +106,9 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 libarm64jit is more than a translator: it answers some of what the guest sees (system calls, Mach traps, dyld and
 the shared region, signals) and adds features (crash records, a debugger, a profiler). Each of those needs the same on
-the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = cdabccc0** (the whole of
+the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = bc63ea8c** (the whole of
 libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e218c and a264b09e; then 736eebb5 and
-1443b6b8; then 8ec3d964; then 953bf735; then 5508985e and cf2658a7; then 0b4214c0, 664721ce, 8eaa6de8, 2a606550, 42948ef7, 9326d561, f917261b and d188bbb3); "Keeping up with x86Sim" step 3 moves it.
+1443b6b8; then 8ec3d964; then 953bf735; then 5508985e and cf2658a7; then 0b4214c0, 664721ce, 8eaa6de8, 2a606550, 42948ef7, 9326d561, f917261b and d188bbb3; none from there to bc63ea8c); "Keeping up with x86Sim" step 3 moves it.
 
 | libarm64jit | Native | Where |
 |---|---|---|
@@ -292,10 +292,7 @@ To take an update:
    git merge main`.
 2. Submodules: in each changed one, merge into `arm64sim` the commit x86Sim's tree pins (its `external/darling`, and
    Darling's own pointers), then commit the new pointers. Not the tip of x86Sim's `x86sim` branch: it may have
-   commits x86Sim hasn't taken yet. The fork's darlingserver also has x86Sim's
-   fdf1029 (interrupts keep the handler's stack; darlingserver died under the probe `intrstack` natively), merged
-   ahead of x86Sim's pin, with its test harness fixed (a18489b); the sync that takes x86Sim's pin of it merges it
-   again.
+   commits x86Sim hasn't taken yet.
 3. **arm64jit parity (every sync):** go through x86Sim's new commits to libarm64jit since the last review
    (`git log --format='%h %s' <reviewed>..upstream/main -- linux/arm64jit`, `<reviewed>` from "arm64jit parity"
    below) and read each diff. libarm64jit does more than translate: a fix to what the guest sees (a syscall or Mach
