@@ -4,7 +4,7 @@
 // 1 (macOS) it named a new app's data container after its bundle id instead of a UUID and every install failed
 // (INVALID_CONTAINER_OBJECT); logd keys a process's log records by the UUID.
 #include <libproc.h>
-#include <mach-o/dyld.h>
+#include <mach-o/ldsyms.h>
 #include <mach-o/loader.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,7 +29,9 @@ int main(void)
 	printf("platform rc=%d value=%u\n", n, platform);
 	fail |= n != (int)sizeof(platform) || platform != PLATFORM_IOSSIMULATOR;
 
-	const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+	// the program's own header: image 0 is the first inserted library where there are any (Apple's dyld too:
+	// DyldAPIs.cpp normalizeImageIndex puts the program first only for old x86_64 macOS programs)
+	const struct mach_header_64* mh = &_mh_execute_header;
 	const uint8_t* own = NULL;
 	const struct load_command* lc = (const struct load_command*)(mh + 1);
 	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command*)((const char*)lc + lc->cmdsize))

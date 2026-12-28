@@ -50,7 +50,7 @@ int main(int argc, char** argv)
 	const int have = injected(), proxy = !strcmp(basename(argv[0]), "xpcproxy_sim");
 	printf("%s: injected library %s\n", proxy ? "xpcproxy_sim" : argc > 1 ? "its program" : "start", have < 0 ? "not asked for" : have ? "loaded" : "not loaded");
 	if (proxy)
-		return have != 0 ? 1 : become(argv[1], "program", self);
+		return have == 1 ? 1 : become(argv[1], "program", self);  // (natively mldr holds the variable under another name: -1)
 	if (argc > 1)
 	{
 		unlink(argv[2]);

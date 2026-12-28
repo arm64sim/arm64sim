@@ -101,5 +101,7 @@ $SIM -Wall -o "$O/axprefs.sim" "$S/axprefs.c"
 $SIM -Wall -o "$O/dyldinfo.sim" "$S/dyldinfo.c"
 # CoreSymbolication symbolicates its own process and returns (Kotlin/Native stack traces froze in task_suspend)
 $SIM -Wall -o "$O/cssymself.sim" "$S/cssymself.c"
+# suspending a thread that waits in sem_wait or __ulock_wait doesn't end its wait with EINTR
+$SIM -Wall -o "$O/waitsuspend.sim" "$S/waitsuspend.c"
 rm -f "$O"/*.o
 ls -l "$O"

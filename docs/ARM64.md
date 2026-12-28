@@ -52,6 +52,9 @@ MacBook Pro M1 Pro, Fedora Asahi (kernel 7.3, 16 KB pages), Mesa 26.2.8 (Honeykr
 
 ## Checked and not a gap
 
+- `_dyld_get_image_header(0)` is libsimshim, the first inserted library, not the program. Apple's dyld does the same: it
+  puts the program at 0 only for x86_64 macOS programs built for macOS before 12 (dyld-1378, `DyldAPIs.cpp`
+  `normalizeImageIndex`). The probe `procident` took image 0 for the program; it reads `_mh_execute_header` now.
 - Reads of the hardware counter. All 35 in iOS 27.2's shared cache are accounted for. WTF's ApproximateTime (JavaScriptCore,
   25) calibrates the counter against mach time and scales it by `CNTFRQ_EL0`, so it agrees with `mach_absolute_time` on
   any counter frequency. VFX's 10 read the counter only when the commpage's `USER_TIMEBASE` asks for it, and Darling
@@ -136,9 +139,9 @@ libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e
 | `dyld_shared_cache_file_path()` is the cache's path, not NULL (x86Sim 7ef859be, x86sim#946: CloudKit's cloudd ended at every start on iOS 26.5) | Same: opening a `dyld_sim_shared_cache_*` file remembers its ID for `fsgetpath` | darling-xnu `openat.c` `remember_shared_cache` (probe `cachepath`) |
 | CoreAudio's entries redirected to libsimaudio by the translator, from a table the shim hands over with `svc #0xffe8` (`audio.cpp`) | The fork's libsimaudio keeps `__interpose` tuples, made from the same `entries.h`; dyld does it. Natively that `svc` would be a Linux call, and there would be no sound | `host/simaudio/simaudio.c`, `build/mac-build-arm64-shims.sh` |
 | `x86sim clock`: a slowed clock for the whole device (`X86SIM_A64_CLOCK`) | **Differs** (Known gaps): refused | core `clock.rs`, `mksimdevice.rs` |
-| A signal's handler runs although its thread waits in a system call (x86Sim 94760330, 750b3ece, e594b221, ca5977ee) | Same without any work: Linux delivers it to the native thread. **Differs** for `sem_wait` and `__ulock_wait` under `SA_RESTART` (Known gaps) | (none; probes `sigblock`, `sigpause`, `sigjmp`) |
+| A signal's handler runs although its thread waits in a system call (x86Sim 94760330, 750b3ece, e594b221, ca5977ee) | Same without any work: Linux delivers it to the native thread. `sem_wait` and `__ulock_wait` answer EINTR under `SA_RESTART` too, as on XNU, but not for the signals Darling suspends threads with (a 64-bit `__ulock_wait` is still restarted: Linux's `futex_waitv` always is) | darling-xnu `ulock_wait.c`, `sem_wait.c`; mldr `elfcalls.c` `sem_wait_interruptible` (probes `sigblock`, `waitsuspend`, `sigpause`, `sigjmp`) |
 | `__ulock_wait2` waits until its deadline (x86Sim 0dec97eb); freeing out-of-line data takes no neighbour with it (3a2f5305); key destructors in XNU's order (66374382) | Same without any work: one clock, Darling's own frees and libpthread | (none; probes `clockprobe`, `oolfree`, `tsdorder`) |
-| xpcproxy_sim runs without the injected libraries (x86Sim e9aa53b4; `X86SIM_A64_PROXY_INSERT`) | **Not done** (Known gaps) | (none; probe `proxyinsert`) |
+| xpcproxy_sim runs without the injected libraries (x86Sim e9aa53b4; `X86SIM_A64_PROXY_INSERT`) | Same: the variable goes under its `X86SIM_A64_GENV_` name there, which the job's program gets back; a boot to the home screen takes 12% less CPU (95.6 to 83.8 s on an M1 Pro) | mldr `hold_injected` (probe `proxyinsert`) |
 | The process's image list starts with its main executable (libarm64jit's copy of `dyld_all_image_infos`) | Same, in Darling's dyld's own list: lldb finds the program, `task_info(TASK_DYLD_INFO)` readers too | Darling dyld `dyld2.cpp` `useSimulatorDyld` (probe `dyldinfo`) |
 | An app held for lldb or stopped at a breakpoint can still be ended, suspended or reinstalled (libarm64jit's stub is inside the process: Darling's signal handlers still run) | Same: the stub lets a stopped thread run Darling's handler and stops it again where it comes back | core `native/gdbstub.rs` (`park`); check `tests/arm64/debughold.sh` |
 
@@ -162,7 +165,7 @@ guest program. It gets a check script instead, `tests/arm64/<name>.sh PHONE`, wi
 and exit status, checked both ways in the same way (`debughold.sh`). native.sh runs only the `.sim` probes.
 
 `tests/arm64/native.sh PHONE [PROBE...]` runs every probe on an iOS phone and compares each exit status with the native
-result. Three are known gaps ("Known gaps": `procident`, `proxyinsert`, `sigblock`). Every other one passes, except for results that are the hardware's or another platform's (native.sh expects them): `hello` exits 7 on purpose; `icstress` gets
+result. Every one passes, except for results that are the hardware's or another platform's (native.sh expects them): `hello` exits 7 on purpose; `icstress` gets
 SIGILL for `ic iallu`, which EL0 may not run (a device does the same); its `-tvos`, `-watchos` and `-xros` builds need
 that platform's phone; `memshare`'s 4 KB `MAP_FIXED` fails on 16 KB pages, as on a Mac; `stackovf` dies of SIGBUS at
 the guard page; `threadstack`'s sizes are 12 KB above what it asks, Apple's `PTHREAD_T_OFFSET` (libpthread keeps the
@@ -211,15 +214,6 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
   code with the address keys off (probe `pauth`: `pacia` changes the pointer, a wrong modifier's `autia` / `blraa`
   ends in SIGSEGV; on Apple both leave the pointer as it was). Matched return-address signing is unaffected. The fix
   would be mldr's `maybe_disable_ptrauth` for every simulator process, not only arm64e.
-- `_dyld_get_image_header(0)` is libsimshim, not the main executable (x86Sim's probe `procident` fails natively on it:
-  its UUID check compares the process's UUID, which is right, with image 0's). On a Mac image 0 is always the program,
-  and code that finds its own executable that way (crash reporters) gets the wrong image here.
-- xpcproxy_sim, which launchd_sim starts every job as, loads the device's injected libraries (probe `proxyinsert`): the
-  job is right, its start costs more CPU than on x86-64. The fix would be mldr hiding `DYLD_INSERT_LIBRARIES` from dyld
-  there and putting it back before main.
-- `sem_wait` and an untimed `__ulock_wait` go on waiting after a handler with `SA_RESTART`, where XNU answers EINTR
-  (probe `sigblock`, 2 lines): Linux restarts the futex. Making them answer EINTR would also show programs the signals
-  Darling suspends threads with, which XNU never does.
 - `x86sim clock` can't slow a phone: native code reads the hardware's counter. The command says so.
 - No retail devices (docs/RETAIL.md): the fork neither builds nor ships that part on arm64, and it isn't tried there.
 - No dyld atlas (compact image info) in `TASK_DYLD_INFO`'s struct: on a Mac the host dyld keeps one for every
