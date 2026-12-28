@@ -84,7 +84,7 @@ polling) goes by the end, `ts` + the duration (`end_ts` in the page's entries; a
 
 For stacks that do not use URLSession (Flutter's dart:io, gRPC, raw sockets), libsimshim interposes `getaddrinfo`
 (address -> the host name looked up, the last 128), `connect` (TCP to IPv4 / IPv6) and `close`. At `close`, or at
-exit for sockets still open, it reads Linux `TCP_INFO` with a Linux system call (`svc #0xfffe`: guest fds are Linux
+exit for sockets still open, it reads Linux `TCP_INFO` with a Linux system call (`svc #0xffe9`: guest fds are Linux
 fds) for the bytes sent and received, and writes
 
 ```

@@ -15,18 +15,20 @@
 
 extern int __ulock_wait(uint32_t op, void* addr, uint64_t value, uint32_t timeout_us);
 extern int __ulock_wake(uint32_t op, void* addr, uint64_t value);
-enum { ROUNDS = 300, COMPARE_AND_WAIT = 1 };
+enum { ROUNDS = 300, COMPARE_AND_WAIT = 1, COMPARE_AND_WAIT64 = 5 };
 
 static sem_t* sem;
-static uint32_t word;
+static uint64_t word;
 static _Atomic int waiting, ended, eintr;
+
+static uint32_t op(uintptr_t k) { return k > 2 ? COMPARE_AND_WAIT64 : COMPARE_AND_WAIT; }
 
 static void* waiter(void* which)
 {
 	int r;
 	waiting = 1;
 	if (which)
-		while (word == 0 && (r = __ulock_wait(COMPARE_AND_WAIT, &word, 0, which == (void*)2 ? 60000000 : 0)) < 0 && errno == EINTR)
+		while (word == 0 && (r = __ulock_wait(op((uintptr_t)which), &word, 0, (uintptr_t)which % 2 ? 0 : 60000000)) < 0 && errno == EINTR)
 			eintr++;
 	else
 		while ((r = sem_wait(sem)) < 0 && errno == EINTR)
@@ -37,7 +39,7 @@ static void* waiter(void* which)
 
 int main(void)
 {
-	static const char* const names[] = { "sem_wait", "__ulock_wait", "__ulock_wait, 60 s" };
+	static const char* const names[] = { "sem_wait", "__ulock_wait", "__ulock_wait, 60 s", "__ulock_wait, 64 bits", "__ulock_wait, 64 bits, 60 s" };
 	int bad = 0;
 	char name[32];
 	snprintf(name, sizeof(name), "/ws%d", getpid());
@@ -45,7 +47,7 @@ int main(void)
 	if (sem == SEM_FAILED)
 		return perror("sem_open"), 1;
 	sem_unlink(name);
-	for (uintptr_t k = 0; k < 3; k++)
+	for (uintptr_t k = 0; k < 5; k++)
 	{
 		pthread_t t;
 		int early, failed = 0;
@@ -63,7 +65,7 @@ int main(void)
 		}
 		early = ended;
 		if (k)
-			word = 1, __ulock_wake(COMPARE_AND_WAIT, &word, 0);
+			word = 1, __ulock_wake(op(k), &word, 0);
 		else
 			sem_post(sem);
 		pthread_join(t, NULL);

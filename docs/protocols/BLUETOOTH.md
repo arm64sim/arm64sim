@@ -33,7 +33,7 @@ status.json         clients, what they scan for, connections and subscriptions n
 ```
 
 The launcher writes each file under a temporary name and renames it. The job looks at the folder through a Linux
-inotify watch (Darling processes can make Linux system calls: `svc #0xfffe`), or every 0.5 s when the user has no
+inotify watch (Darling processes can make Linux system calls: `svc #0xffe9` with the arm64 Linux numbers), or every 0.5 s when the user has no
 inotify instance left (`fs.inotify.max_user_instances`, 128 by default).
 
 ## A peripheral

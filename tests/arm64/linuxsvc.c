@@ -1,6 +1,6 @@
 // tests/arm64/linuxsvc.c (arm64sim): a Linux system call made from a simulator program's own code with "svc #imm",
-// imm other than 0x80, as x86Sim's guest shims make theirs (host/simfb, simshim, openurl, fseventsd: "svc #0xffe9";
-// host/bluetoothsim: "svc #0xfffe"; x8 = the arm64 Linux number). An arm64 Linux kernel runs the instruction as it
+// imm other than 0x80, as x86Sim's guest shims make theirs (host/simfb, simshim, openurl, fseventsd,
+// bluetoothsim: "svc #0xffe9"; x8 = the arm64 Linux number). An arm64 Linux kernel runs the instruction as it
 // is, and libarm64jit maps the number on x86-64. Natively, mldr's seccomp filter turns every svc in the simulator's
 // code range into SIGSYS, so that a Darwin "svc #0x80" gets XNU's answer (x86sim#264), and Darling's handler makes
 // the Linux call. It must make it as the caller would have: the result in x0, every other register kept, and with

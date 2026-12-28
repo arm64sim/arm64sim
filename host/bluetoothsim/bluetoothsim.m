@@ -37,7 +37,7 @@
 //   commands/*.json   one-shot requests from x86sim bluetooth notify: {peripheral, characteristic, value (hex)}
 //   log.jsonl         what apps did (scan, connect, read, write, subscribe, notify, disconnect), one JSON line each
 //   status.json       clients, connections and subscriptions now
-// A Linux inotify watch on the directory (Darling processes make Linux syscalls directly: openurl's "svc #0xfffe")
+// A Linux inotify watch on the directory (Darling processes make Linux syscalls directly: openurl's "svc #0xffe9")
 // picks up changes at once; a peripheral file removed while connected disconnects it (313), one added while a client
 // scans is discovered, a pending connection to it completes.
 #import <Foundation/Foundation.h>
@@ -1227,11 +1227,13 @@ static void reload(void)
 	writeStatus();
 }
 
+// a Linux system call, x8 = the arm64 Linux number (as in openurl: "svc #0xffe9" runs as it is on an arm64 Linux host,
+// libarm64jit maps the number on an x86_64 one)
 static long linux_syscall3(long n, long a, long b, long c)
 {
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
 	register long x8 __asm__("x8") = n;
-	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+	__asm__ volatile("svc #0xffe9" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
 	return x0;
 }
 
@@ -1242,7 +1244,7 @@ static void* watch(void* arg)
 	long ifd = (long) arg;
 	char buf[4096];
 	for (;;) {
-		long n = linux_syscall3(0 /* read: a Linux descriptor, not one Darling's read() knows */, ifd, (long) buf, sizeof buf);
+		long n = linux_syscall3(63 /* read: a Linux descriptor, not one Darling's read() knows */, ifd, (long) buf, sizeof buf);
 		if (n == -4 /* EINTR */)
 			continue;
 		if (n <= 0) {
@@ -1265,7 +1267,7 @@ static BOOL addWatch(long ifd, NSString* path)
 	char fdpath[64];
 	snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fd);
 	// IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
-	long w = linux_syscall3(254 /* inotify_add_watch */, ifd, (long) fdpath, 0x8 | 0x40 | 0x80 | 0x100 | 0x200);
+	long w = linux_syscall3(27 /* inotify_add_watch */, ifd, (long) fdpath, 0x8 | 0x40 | 0x80 | 0x100 | 0x200);
 	if (w < 0)
 		LOG("inotify on %s (%s) failed: %ld", path.UTF8String, fdpath, w);
 	// (fd stays open: the watch was added through its /proc path, as host/openurl does)
@@ -1329,7 +1331,7 @@ int main(void)
 		peripherals = [NSMutableDictionary dictionary];
 		transactions = [NSMutableDictionary dictionary];
 		dispatch_sync(q, ^{ reload(); });
-		long ifd = linux_syscall3(294 /* inotify_init1 */, 02000000 /* IN_CLOEXEC */, 0, 0);
+		long ifd = linux_syscall3(26 /* inotify_init1 */, 02000000 /* IN_CLOEXEC */, 0, 0);
 		BOOL watched = ifd >= 0 && addWatch(ifd, dir) && addWatch(ifd, [dir stringByAppendingPathComponent:@"peripherals"]) &&
 			addWatch(ifd, [dir stringByAppendingPathComponent:@"commands"]);
 		if (watched) {

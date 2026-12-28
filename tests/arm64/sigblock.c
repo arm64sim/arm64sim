@@ -54,6 +54,8 @@ static int c_sem_wait(void) { char n[32]; snprintf(n, sizeof n, "/sb%d", getpid(
 static int c_fcntl(void) { struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET }; int fd = open(lockpath, O_RDWR); return fcntl(fd, F_SETLKW, &l); }
 static int c_flock(void) { int fd = open(lockpath, O_RDWR); return flock(fd, LOCK_EX); }
 static int c_ulock(void) { static uint32_t v = 1; int r = __ulock_wait(1, &v, 1, 0); return r; }
+static int c_ulock64(void) { static uint64_t v = 1; return __ulock_wait(5 /* UL_COMPARE_AND_WAIT64 */, &v, 1, 0); }
+static int c_ulock64_timed(void) { static uint64_t v = 1; return __ulock_wait(5, &v, 1, 6000000); }
 static int c_mach_msg(void) {
     mach_port_t p; struct { mach_msg_header_t h; char b[256]; } m; mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p);
     write(out, "x", 1); mach_msg(&m.h, MACH_RCV_MSG, 0, sizeof m, p, 0, 0); return 0;
@@ -73,7 +75,8 @@ static const struct { const char *name; int (*call)(void); int ready; char xnu[3
     {"read", c_read, 0, "Eb"}, {"write", c_write, 1, "Eb"}, {"recv", c_recv, 0, "Eb"}, {"accept", c_accept, 0, "Eb"}, {"select", c_select, 0, "EE"},
     {"pselect", c_pselect, 0, "EE"}, {"poll", c_poll, 0, "EE"}, {"kevent", c_kevent, 0, "EE"}, {"wait4", c_wait4, 1, "Eb"},
     {"nanosleep", c_nanosleep, 0, "EE"}, {"sem_wait", c_sem_wait, 1, "EE"}, {"fcntl-lock", c_fcntl, 0, "Eb"}, {"flock", c_flock, 0, "Eb"},
-    {"ulock_wait", c_ulock, 0, "EE"}, {"mach_msg", c_mach_msg, 1, "bb"}, {"mach_msg-timeout", c_mach_timed, 1, "bb"},
+    {"ulock_wait", c_ulock, 0, "EE"}, {"ulock_wait64", c_ulock64, 0, "EE"}, {"ulock_wait64-6s", c_ulock64_timed, 0, "EE"},
+    {"mach_msg", c_mach_msg, 1, "bb"}, {"mach_msg-timeout", c_mach_timed, 1, "bb"},
     {"semaphore_wait", c_semaphore, 1, "rr"}, {"cond_wait", c_cond, 0, "rr"}, {"mutex_lock", c_mutex, 1, "bb"},
 };
 
