@@ -1,7 +1,7 @@
 # x86Sim repositories
 
 Everything lives in the GitHub organization **`x86sim`**. This repo (`x86sim/x86sim`, public) holds our own
-code; Darling, dynarmic and metal2vulkan are git submodules under `external/`. Only the repos we change are
+code; Darling, dynarmic, metal2vulkan and iDroid are git submodules under `external/`. Only the repos we change are
 **public GitHub forks** in the organization (`darlinghq/*`, `azahar-emu/dynarmic`, `steelbrain/metal2vulkan`, ...);
 every other submodule is fetched straight from its upstream. Our work is on branch **`x86sim`**; the upstream default
 branch (`main`/`master`) is mirrored unchanged. In the local checkouts, `origin` =
@@ -21,8 +21,9 @@ the x86sim fork (SSH for the ones in the first part of the table, HTTPS for the 
 | `external/darling/src/external/libunwind` | git@github.com:x86sim/darling-libunwind.git | darlinghq/darling-libunwind (`main`) | `a91da1a0` |
 | `external/darling/src/external/objc4` | git@github.com:x86sim/darling-objc4.git | darlinghq/darling-objc4 (`master`) | `1a12df76` |
 | `external/darling/src/external/sqlite` | git@github.com:x86sim/darling-sqlite.git | darlinghq/darling-sqlite (`master`) | `3472e256` |
-| `external/metal2vulkan` | git@github.com:x86sim/metal2vulkan.git | steelbrain/metal2vulkan (`master`) | `32621de6` |
+| `external/metal2vulkan` | git@github.com:x86sim/metal2vulkan.git | steelbrain/metal2vulkan (`master`) | `036d8369` |
 | `external/dynarmic` | git@github.com:x86sim/dynarmic.git | azahar-emu/dynarmic | - |
+| `external/idroid` | git@github.com:x86sim/iDroid.git | tiann/iDroid (`main`) | `d88e53e` |
 | `external/darling/src/external/foundation` | https://github.com/x86sim/darling-foundation.git | darlinghq/darling-foundation (`master`) | - |
 | `external/darling/src/external/corefoundation` | https://github.com/x86sim/darling-corefoundation.git | darlinghq/darling-corefoundation (`master`) | - |
 | `external/darling/src/external/swift` | https://github.com/x86sim/darling-swift.git | darlinghq/darling-swift (`master`) | - |
@@ -42,6 +43,13 @@ merge commits, which only the fork has. darling's `src/external/dynarmic` is not
 2026-12-11*). AssetKit carries our actool 27.2 parity work (tvOS brand assets, Icon Composer, color spaces, ...);
 darling-swift can build it as a private catalog writer (`DARLING_ASSETKIT`, off in x86Sim's builds: nothing uses it),
 and `tools/dev/actool` (`x86sim dev`'s actool) takes it by SwiftPM at the commit in its `Package.swift`.
+
+iDroid (`external/idroid`, GPL-3.0) is the stand-in for XNU that retail devices run Apple's unmodified device
+firmware on — iOS, iPadOS, macOS (MacBook Air M1), watchOS, tvOS and HomeView ([RETAIL.md](RETAIL.md)). Its `x86sim`
+branch ports `ikernel` to x86-64 hosts: guest code runs under `external/dynarmic` (`kernel/jit.cpp`, built in with
+`-DIDROID_DYNARMIC`; `kernel/jit_fp16.cpp` comes from `linux/arm64jit/fp16.cpp`), `--jit-cache` saves translations,
+and `gdbstub.cpp` / `avc.cpp` / `jetsam.h` support LLDB, hardware video decoding and jetsam. iDroid's own
+contribution rules (DCO sign-off, its clean-room policy) apply to changes sent to tiann/iDroid, not to this branch.
 
 metal2vulkan is dual-licensed GPL-2.0-or-later OR LGPL-3.0-or-later; LICENSE files are kept.
 
@@ -63,7 +71,21 @@ releases, which that xtool branch downloads) with its `llvm-project`, and dynarm
 `fmt`, `mcl`, `oaknut`, `robin-map`, `xbyak`, `zycore-c`, `zydis`): darlinghq/dynarmic is a fork of ours and its
 `.gitmodules` still names those x86sim copies, so upstream Darling's recursive clone needs them.
 
-One fork is not a submodule: **`mesa`** (`git@github.com:x86sim/mesa.git`, default branch `x86sim`), Mesa's
+Two more forks are not submodules. **`swift`** (swiftlang/swift): its `x86sim` branch is swift.org's release tag plus
+x86Sim's commits, and its workflow publishes the `swift-frontend` that `x86sim dev` installs (`[swift_frontend]` in
+`tools/dev/pins.toml`, release `swift-<version>-x86sim<N>`); it follows swift.org's releases, not `main`.
+**`omarchy-apple-dev`** (joshuaswarren/omarchy-apple-dev) is archived: it held the toolchain's work before
+`x86sim dev` took it over (`tools/dev/UPSTREAM.toml` records the upstream commit it was last compared with).
+
+**`reims-vgpu`** (steelbrain/reims-vgpu) is kept as it is upstream, without changes of ours, so that the source of what the
+AppImage ships stays available: `build/retail.sh` builds from upstream at the commit in iDroid's `gpu/sources.lock` and
+takes the guest's Metal driver from an iDroid release. When either moves, sync the fork and tag the new commit in it
+(`x86sim-<date>` for what we build, `idroid-<version>` for the release's).
+
+Two forks are not submodules. **`vrooom`** (`git@github.com:x86sim/vrooom.git`, default branch `x86sim`; upstream
+`https://github.com/google/vrooom.git`, `main`) is the CPU Vulkan driver behind the GPU setting `vrooom`
+([METAL.md](METAL.md#gpu-selection)): `build/vrooom.sh` fetches the commit it pins, so a change there takes effect here
+when `VROOOM_COMMIT` moves. The other is **`mesa`** (`git@github.com:x86sim/mesa.git`, default branch `x86sim`), Mesa's
 Dozen driver (Vulkan on Direct3D 12, `src/microsoft/vulkan`), the only GPU Vulkan driver under WSL 2 (#362). Mesa's
 upstream is on freedesktop's GitLab (`https://gitlab.freedesktop.org/mesa/mesa.git`), which GitHub cannot fork, so the
 repository is a plain one: `main` mirrors upstream's `main` unchanged and `x86sim` holds our Dozen commits on top of
@@ -363,6 +385,178 @@ Points to know:
 - New upstream submodules: tinyusdz (ModelIO's USD reader; built) and swift-argument-parser (only with the Swift
   toolchain; not fetched, build/submodules.sh). openpam stays at `ae37321`.
 
+### Darling upstream sync 2026-12-25
+
+darling and fourteen of its forks merged their upstreams' default branches (merge commits, `--no-ff`, branches
+`t3/upstream-2026-12-25`): darling (2979 commits, darlinghq `214cda2bf`), darling-xnu (142), darlingserver (84),
+darling-libkqueue (35), darling-cocotron (582), darling-foundation (486), darling-swift (377), darling-corefoundation
+(144), darling-metal (140), darling-dyld (32), darling-libxpc (26), darling-objc4 (9), darling-iokitd (5),
+darling-sqlite (4) and darling-libplatform (2). darling-libpthread, darling-libunwind, darling-nghttp2 and xcbuild had
+nothing new. The sync of 2026-12-23 (`t3/upstream-sync-2026-12-23`) had never been merged into `x86sim`; each fork
+merged it first. darling-xnu#33 and darlingserver#18 (with #19), merged into `x86sim` meanwhile, come with this pin.
+Points to know:
+- Upstream now has its own versions of much that x86Sim does. Where both exist ours is kept and upstream's second copy
+  is not taken: getattrlist/setattrlist, fsgetpath and openbyid_np (not upstream's `id_paths`, noted on every stat, nor
+  `fsgetpath_ext`), access_extended, persona, memorystatus_control, madvise, the workqueue (workq_kernreturn.c),
+  PF_ROUTE sockets (ours: route.c, rtnetlink.c; upstream's go through darlingserver, route_socket.c), the interface
+  property ioctls (SIOCGIFFUNCTIONALTYPE, ...), libkqueue's EVFILT_SOCK (ours: socket.c; not upstream's sock.c nor
+  xnu's `_tcp_state_4libkqueue`) and EVFILT_VNODE (ours under DARLING; upstream's shared inotify instance is the
+  `!DARLING` code, and the hooks platform.c and knote.c call for it are stubs for ours). darlingserver keeps upstream's
+  route-socket calls, which nothing calls.
+- Still not taken: `unregister_shared_memory` (see 2026-12-21), nor its new xnu side (`forget_shared_memory`,
+  `__darling_note_shared_memory`).
+- Taken from upstream: F_SETCONFINED/F_GETCONFINED (were accepted and ignored), LOCAL_PEERCRED, NECP descriptors and
+  the `com.apple.netsrc` control through darlingserver (NECP was ENOSYS), SO_NWRITE, the strict open flags
+  (O_NOFOLLOW_ANY, O_RESOLVE_BENEATH, AT_SYMLINK_NOFOLLOW_ANY; our dataless retry stays on the plain path), EV_EOF of
+  EVFILT_WRITE after SHUT_WR, the sandbox passthrough check (call 12), `kern.iossupportversion`, `kern.num_taskthreads`
+  and the workqueue limits, `net.inet.udp.maxdgram` (moved into our sysctl_net.c), the main thread's QoS in
+  bsdthread_register (upstream's code replaces ours, which did the same), darlingserver's `_rerunRequested` (replaces
+  our reschedule of any pending call in `doneWorking`; the claim in `Server::scheduleThread()` stays) and its
+  `unlimitedThreads` work queue (combined with our inline owner wakeup).
+- New upstream submodules: astc-encoder (libate), darling-highway, darling-libjxl and darling-skcms, by absolute URL.
+
+Checked by darlingserver's host tests (`tests/run-host.sh`: 28 of 29; `voucher_ledger` does not build on either branch),
+libkqueue's `test/run-dup-close-host.sh`, and x86sim CI's AppImage of the stack on an iPhone 17 Pro (iOS 27.2, WSL 2):
+home screen after 23.4 s, the 59 tests/arm64 programs (only hello, icreach, procident, shimrebind and stackovf non-zero,
+as on v0.20.0), Settings, Calendar, Maps, Photos and Safari draw, and darling-xnu's `vm-protect-set-maximum.c` in the
+phone says ok four times. libkqueue's `test/run-proc-track-host.sh` hangs: upstream's newer test expects EV_ADD|EV_ENABLE
+on an existing knote to modify it (upstream's kevent_copyin_one does), ours only enables it (timers excepted).
+
+
+### Darling upstream sync 2026-12-25, second
+
+Upstream pushed more the same day; darling and fourteen forks merged their upstreams' heads again (merge commits,
+branches `t3/upstream-2026-12-25b`): darling (729 commits, darlinghq `43a656ab0`), darling-cocotron (437),
+darling-swift (165), darling-foundation (62), darling-metal (54), darling-corefoundation (41), darling-xnu (36),
+darling-dyld (22), darlingserver (16), darling-iokitd (12), darling-libxpc (8), darling-libplatform (7),
+darling-objc4 (4), darling-sqlite (4) and darling-libkqueue (3). Eleven merged without conflicts. Decisions:
+- mldr's host-library descriptions: upstream made the same change as x86sim/darling#44 (names as offsets into one
+  string per library, `3f9b4c75c`). Upstream's is taken (generated files, its generator, `emu_hl_name()`, the tests),
+  so later regenerations merge cleanly.
+- darling-xnu: fork() keeps our raw system call (glibc's fork() needs a thread pointer Darling threads do not keep)
+  inside upstream's new pipe handshake between parent and child; posix_spawn.c keeps ours (no
+  `wait_for_exec_checkin`, as since the first sync of the day); renameat/renameatx_np take upstream's refusal of
+  "."/".." before our fsgetpath and document-id bookkeeping; sysctl_kern.c keeps our boot time (realtime minus
+  monotonic).
+- darlingserver: mach_vm_remap keeps ours (upstream's piecewise remap of shared ranges, not taken in the first sync,
+  is not taken now either); the RPC table has our `signal_container` first and upstream's `start_stop_wait` after it.
+- darling-libkqueue: write.c keeps our EVFILT_WRITE hang-up handling without the `epoll_event_dump()` call upstream
+  dropped.
+- src/CMakeLists.txt: our removal of the Classic image tests stays; upstream's `include(PipeWire)` is added.
+
+### Darling upstream sync 2026-12-26
+
+The daily sync: darling and twelve forks merged their upstreams' heads (merge commits, branches
+`t3/upstream-2026-12-26`): darling (520 commits, darlinghq `b4a9eaf95`), darling-cocotron (114), darling-swift (52),
+darling-xnu (31), darlingserver (21), darling-metal (18), darling-foundation (16), darling-corefoundation (13),
+darling-iokitd (4), darling-dyld (2), darling-libkqueue (2), darling-objc4 (2) and darling-libunwind (2). Ten merged
+without conflicts. Decisions:
+- Upstream took in several of our fixes with reworded comments (darling-xnu: RENAME_EXCL / RENAME_SWAP emulation;
+  darlingserver: COREAUDIO real-time threads, CA_CLIENT work intervals, immovable special ports, NOTE_EXITSTATUS,
+  voucher ledger billing, temporary kernel async runners, a thread entry replaced by a newer thread with its TID). Ours
+  is kept in each.
+- Not taken, ours kept: upstream's madvise (its free hints for huge pages, 5dce6631, extend the code our madvise.c
+  replaced), its interface ioctls with the new NAT64 / CLAT46 answers and IPv6 neighbour discovery settings (macOS
+  `ifconfig` warnings; ours is sockextra), posix_spawn exception ports (`posix_spawnattr_setexceptionports_np`, built
+  on upstream's port-action ticket, which ours does not use), its memory-entry copy sharing (#311: ours shares memfd
+  pieces; its `dtape_copied_range` and `hasLockedMemory` leftovers are removed) and its x86_64 auto-join answer for
+  work intervals (ours answers as arm64 macOS).
+- Taken from upstream: the launcher uses a nonroot container that answers on the prefix's socket from outside this PID
+  namespace (Flatpak) instead of starting a second one, with our `retryKernelOverlay()` kept in the start path;
+  `host_info` gives a translated ARM64 program an ARM64 host; kqchan reports a process that dies as it starts to be
+  watched.
+- darling-libxpc and darling-sqlite stay at our heads (upstream's pointers are in them).
+
+### Darling upstream sync 2026-12-26, second
+
+The same day again: darling and ten forks merged their upstreams' heads (merge commits, branches
+`t3/upstream-2026-12-26b`): darling (650 commits, darlinghq `3e1f71959`), darling-cocotron (159), darling-foundation
+(47), darlingserver (23), darling-swift (21), darling-xnu (17), darling-corefoundation (16), darling-libxpc (9),
+darling-dyld (3), darling-sqlite (2) and darling-iokitd (2), on top of what the forks merged meanwhile (darling-xnu#37,
+#39, #40, #41; darlingserver#25, #26). Eight merged without conflicts. Decisions:
+- launchd (`runtime.c`, the system launchd in nonroot mode): ours kept. Upstream's fix for the per-user launchd
+  (no bootstrap port) does what ours does by not passing `DARLING_NONROOT` to jobs (launchd.c, x86sim#930).
+- Taken from upstream: server-to-client calls with sequence numbers and a new call number (darlingserver's
+  rpc-supplement.h and darling-xnu's RPC copy from the same upstream change; our adaptive spins stay), messages held for
+  the receive that took them (`held_receives`, replacing the older `pending_receive_*`), the state count of emulated
+  programs' exceptions, and PROC_PIDPATHINFO's buffer size checks in front of our `executable_path()`.
+- Not taken, ours kept: getattrlist and fsgetpath (upstream's extend the code ours replaced), the memory-entry copy
+  snapshots of `mach_vm_copy()`, and the exception messages with protected identities together with upstream's check of
+  exception behaviours (ours copied the check from XNU 10002 into ipc_tt.c and ipc_host.c).
+- darling-libunwind stays at our head (upstream's pointer is in it).
+
+### Darling upstream sync 2026-12-26, third
+
+A third sync on 2026-12-26: darling and ten forks merged their upstreams' heads again (merge commits, branches
+`t3/upstream-2026-12-26c`): darling (355 commits, darlinghq `6569fec3d`), darling-cocotron (112), darling-foundation
+(26), darling-corefoundation (26), darling-xnu (15), darling-swift (12), darlingserver (10), darling-dyld (7),
+darling-metal (4), darling-libplatform (2) and darling-libkqueue (2). Eight sub-forks merged without conflicts;
+darling itself had only submodule-pointer conflicts (`launchd`, `kill`, `fork` and `.gitmodules` were untouched).
+Decisions:
+- darling-xnu: upstream's `_kernelrpc_mach_vm_purgable_control_trap_impl` replaces ours (identical semantics, using
+  `VM_PURGABLE_*` constants), while our `host_create_mach_voucher_impl` and `x86sim_protect_max()` stay. Taken from
+  upstream: `process_vm_readv` guard in `ool_free_collect()` (prevents SIGSEGV on unreadable `mach_msg` send buffers),
+  unconditional `EINTR` return in `mach_sq.c` waits, and PPC vector-state / `_init_cpu_capabilities` wiring.
+  `sysctl_hw.c` keeps our CPU identity, `hw.perflevel0`, `hw.cpufrequency`, `hw.model`, `hw.cachelinesize` and
+  `hw.optional` tables (only upstream's `#if defined(__ppc__)` guard in `handle_cpu64bitcapable` is taken).
+- darlingserver: our `duct-tape/src/memory.c` stays (our `mach_vm_region_recurse` already handles short/V0/V1/V2
+  counts). Taken from upstream: unsigned pointer-to-`uint64_t` RPC wrapper arguments in `generate-rpc-wrappers.py`,
+  and PPC thread-state / `host_info` subtype alongside our translated ARM64 checks.
+- darling-libkqueue: upstream dropped `EVFILT_VNODE` from `knote_free_all_atfork()` because its `!DARLING` vnode
+  filter holds no per-knote fd (closing `kdata.kn_dupfd == 0` closed stdin). On `#ifdef DARLING`, our `vnode.c` keeps
+  a per-knote eventfd in `kdata.kn_eventfd` that `linux_vnode_atfork()` expects closed there, so `EVFILT_VNODE` is
+  kept in `knote_free_all_atfork()` under `#ifdef DARLING`.
+- darling-libxpc and darling-sqlite stay at their `origin/x86sim` heads (upstream's pointers are in them).
+
+### Darling upstream sync 2026-12-27
+
+Daily sync: darling and five forks merged their upstreams' heads (merge commits, branches `t3/upstream-2026-12-27a`):
+darling (114 commits, darlinghq `6c832f54e`), darling-cocotron (35, `66dcb50f9`), darling-swift (13, `327c2e3b4`),
+darling-xnu (3, `3753b585c`), darling-dyld (3, `839d13cd9`) and darling-corefoundation (2, `3be798c8f`). Four
+sub-forks merged without conflicts; darling itself had only submodule-pointer conflicts (`launchd`, `kill` and `fork`
+were untouched). Decisions:
+- darling-xnu: `access_extended.c` keeps our implementation (matching our `access_extended.h` signature and
+  `get_perthread_wd()`) and adds upstream's last-byte-as-NUL path termination without writing to caller memory.
+- darling: `src/startup/mldr` (`fat_slice.c`, `fat_slice.h`, `mldr.c`, `tests/mldr/fat_slice.c`) auto-merged cleanly
+  with upstream's PowerPC slice ranking (`tests/mldr/fat_slice.c` compiled and passed). `.gitmodules` gained upstream's
+  `swift-protobuf` and `swift-collections` submodules (already absolute HTTPS URLs).
+- darlingserver, darling-foundation and darling-libplatform stay at their `origin/x86sim` heads (upstream's pointers
+  are already in them).
+
+### Darling upstream sync 2026-12-27, second
+
+Second sync of the day: darling and six forks merged their upstreams' heads (merge commits, branches
+`t3/upstream-2026-12-27b`): darling (292 commits, darlinghq `cefda0860`), darling-cocotron (124, `9f2cdf7b7`),
+darling-foundation (36, `e2152b134`), darling-swift (15, `82125b53f`), darling-corefoundation (9, `fc57526cb`),
+darling-xnu (6, `9aa8089c6`) and darlingserver (4, `19748aa4a`). Four sub-forks merged without conflicts; darling
+itself had only submodule-pointer conflicts. Decisions:
+- Server-life FIFO (darlingserver `7eabc07`, darling `dbea64d55`, darling-xnu `fcb4edc9`): darlingserver creates
+  `<prefix>/.darlingserver.alive` read-write and chmods it `0400`; on Linux >= 5.3, mldr opens it read-only with
+  `F_SETOWN`/`F_SETSIG(SIGKILL)`/`O_ASYNC` in the lifetime-pipe slot so clients exit if darlingserver dies, and
+  `fork.c` guards `__dserver_get_process_lifetime_pipe()` whenever it is `!= -1`. Taken across all three repos;
+  `darlingserver/src/server.cpp` keeps our inline `_workQueue` configuration alongside `_alivePath`, and our adaptive
+  waiting (darlingserver#26, darling-xnu#41) and raw-syscall `fork.c` stay intact.
+- darling-xnu: `bsdflags.h` keeps our `user.x86sim.bsdflags` xattr name, `x86sim_bsdflags_lock`/`unlock`, and
+  `x86sim_docid_get` alongside upstream's read-only file `chflags` retry (`darling_bsdflags_write`/`darling_bsdflags_set`).
+  `vchroot_userspace.c` takes upstream's `" (deleted)"` readlink check.
+- darling: `src/launchd/src/core.c` takes upstream's `services_ref` hold so per-user launchd does not idle-exit while
+  an anonymous job holds registered services (`runtime.c` and `launchd.c` non-root fixes untouched).
+  `src/startup/mldr/elfcalls/threads.c` switches thread-start synchronization from `sched_yield()` to a futex.
+  `src/external/dynarmic` auto-advanced to upstream's `da71c32ef` (skipped by `build/submodules.sh`; `WITH_DYNARMIC` is off).
+
+### Non-root mode after the sync of 2026-12-25
+
+The sync broke Darling's non-root mode (no user or PID namespaces; reported by SUKARDADDY, #924-#926): the system
+launchd's jobs inherited `DARLING_NONROOT`, so the per-user launchd that upstream's launchd now starts took itself for
+the system launchd. It bootstrapped the system domain again (`darling shell` never returned) and, at its exit, sent
+SIGTERM to every "stray" in /proc, which without a PID namespace is every process of the user: a `darling shutdown`
+ended the user's whole session. Fixed in launchd (darling): the jobs do not inherit the role, and without a PID namespace
+launchd kills no strays. Older than the sync and fixed with it: a guest's `kill(-1)`, `kill(0)` and killpg went to the
+host's processes; libsystem_kernel now sends them through darlingserver's `signal_container`, which signals the
+container's own processes in non-root mode only. `tests/cli/nonroot-shell.sh` (a step of the AppImage build) checks
+`darling shell` and that a bystander survives a guest's `kill -9 -1` and the shutdown. Never run non-root mode on a
+machine you care about outside a PID namespace of its own while testing a Darling change (the script refuses to).
+
 ### metal2vulkan iDroid series and upstream sync 2026-12-21
 
 x86sim/metal2vulkan's `x86sim` took two merges (pin 247155721 -> e863e8072):
@@ -439,6 +633,43 @@ Points to know:
 - A libarm64jit built on CachyOS doesn't run on a CPU without AVX-512: `-static-libstdc++` links CachyOS's
   `libstdc++.a`, which is built for x86-64-v4 (`launchd_sim killed by signal 4`). Build it for another machine in
   Ubuntu 24.04, as CI does.
+
+### darlingserver and libsystem_kernel go together 2026-12-24
+
+Fewer and cheaper calls to darlingserver (x86sim/darlingserver#16, x86sim/darling-xnu#29 and #30). Points to know:
+- Never mix the two halves of a build: the client makes a call an older darlingserver doesn't know (`process_facts_attach`)
+  and waits for its answer forever, and the shared message queues have a new layout (`DSQ_VERSION` 4).
+- A process's executable path, user and group ID, 64-bit flag and Darling's signing flags are also in a table every process
+  reads without a call (`darlingserver/process-facts.h`). Code that changes one of them calls `Process::publishFacts()`.
+- A thread skips setting the voucher it has. What takes a send right away counts it (`dtape_sq_name_ended()`).
+- A thread's socket is connected to darlingserver at its first send. Later sends carry no address.
+
+### What darlingserver maps, for the translator 2026-12-24
+
+libsystem_kernel calls `__darling_server_mapped` (x86sim/darling-xnu#31), which libarm64jit sets, with every block darlingserver
+maps into the process. The guest frees such a block in 16K pages, Darling maps it in 4K pages, and Linux joins two that
+touch, so only this says where the free has to end (#885: the next block went with it). A libarm64jit with an older
+libsystem_kernel frees too much again. The test: `tests/arm64/oolfree`.
+
+### Translator: guest calls are host calls 2026-12-23
+
+dynarmic's `x86sim` (x86sim/dynarmic#21) translates a guest `bl` / `blr` / `ret` to a host call / return when translations
+are shared (libarm64jit, ikernel). Points to know:
+- The guest calls in flight are on the running thread's own stack (at most 64 KB) while translated code runs, and are
+  forgotten whenever it stops: an exit to the host, a halt, a return to another address. Only host code entered through
+  dynarmic's exits may use rsp; spills are in the JitState.
+- `UserConfig::flags_undefined_across_calls` (on by default, only used with shared translations): a guest function does
+  not read flags its caller or a function it called left. Clang's outlined functions do ("cmp; ret"), so a return counts
+  only after the function restored its frame, or, in the code that `no_flags_returned` names, after a conditional branch:
+  outlined code has none (no function of the iOS, tvOS and watchOS 27.2 dyld caches returns flags from behind one:
+  core's `flagscan.rs`). The fuzzer (`tests/A64/x86sim_diff.cpp --shared`) turns it off.
+- `HaltExecution` lowers the call stack limit, so the one compare a call makes sees a halt too.
+- Links are one `jmp` / `call` / `jcc rel32`; code that rarely runs goes to pages of its own.
+- libarm64jit and ikernel pin SP, x0, x8, x19, x1, x30, x20, x9 and x10 (`X86SIM_A64_PIN` / `IDROID_JIT_PIN`), not NZCV.
+- `kCodegenVersion` is 0x54: every phone translates its caches again once.
+- dynarmic keeps a signal stack the thread already has (`exception_handler_posix.cpp`). darling-xnu's `sigexc.c` keeps
+  its state right below Darling's own, and since the sync of 2026-12-17 `abort()` or `raise()` on the main thread of a
+  guest process wrote below dynarmic's instead and died with SIGSEGV before the program's handler ran.
 
 ### metal2vulkan fetch order 2026-12-14
 

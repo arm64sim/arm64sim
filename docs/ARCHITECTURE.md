@@ -3,6 +3,7 @@
 Documentation map:
 
 - [USAGE.md](USAGE.md): the hub, the `x86sim` command line, device builds, the device pool, sharing
+- [RETAIL.md](RETAIL.md): retail devices & macOS (experimental): real Apple device firmware under iDroid's `ikernel`, `reims-vgpu`, hardware video decode, Mac mouse, guest parts, command parity
 - [AGENT-TOOLS.md](AGENT-TOOLS.md): the screen as text, actions on elements, OCR and marks, network capture, the MCP
   server; [skills/x86sim/SKILL.md](../skills/x86sim/SKILL.md) is the skill file for coding agents
 - [TESTING.md](TESTING.md): XCTest / XCUITest runs, the Accessibility Inspector
@@ -22,14 +23,16 @@ Documentation map:
   [protocols/NET.md](protocols/NET.md) (network capture)
 
 x86Sim runs Apple's **arm64 simulator runtimes** on x86-64 Linux: iOS and iPadOS 27 (default: iOS 27.2, 24B8117), tvOS
-27 (24K150), watchOS 27 (24S118) and visionOS 27 (24N120). The runtime's binaries are unchanged. They run under
-**Darling** (a Darwin compatibility layer: Mach-O loader + XNU syscall/Mach emulation + `darlingserver`), and their
-arm64 code is translated to x86-64 by **libarm64jit** (`linux/arm64jit`, built on dynarmic), just in time or from a
-pre-translated (AOT) image. Everything CoreSimulator and the Mac host would provide around the runtime (the launchd
-handshake, the display, touch input, GPU, cross-process surfaces, DNS, network state, host file services) is replaced by
-small programs in this repo: some run **inside Darling** as simulator binaries (`host/`, arm64 builds under
-`host/<name>/arm64`), some run **natively on Linux** (`linux/`). Phones are started by the hub
-(`tools/launcher`, x86sim serve) through `x86sim ctl boot` (core `src/boot/`).
+27 (24K150), watchOS 27 (24S118) and visionOS 27 (24N120) — plus experimental **retail Apple device firmware**
+(27.3.1: macOS on a MacBook Air M1, iOS on an iPhone 14, iPadOS on an iPad mini, watchOS, tvOS and HomeView; see
+[Retail devices](#retail-devices-and-macos-externalidroid) and [RETAIL.md](RETAIL.md)). For simulators, the runtime's
+binaries are unchanged. They run under **Darling** (a Darwin compatibility layer: Mach-O loader + XNU syscall/Mach
+emulation + `darlingserver`), and their arm64 code is translated to x86-64 by **libarm64jit** (`linux/arm64jit`, built
+on dynarmic), just in time or from a pre-translated (AOT) image. Everything CoreSimulator and the Mac host would
+provide around the runtime (the launchd handshake, the display, touch input, GPU, cross-process surfaces, DNS, network
+state, host file services) is replaced by small programs in this repo: some run **inside Darling** as simulator
+binaries (`host/`, arm64 builds under `host/<name>/arm64`), some run **natively on Linux** (`linux/`). Phones are
+started by the hub (`tools/launcher`, x86sim serve) through `x86sim ctl boot` (core `src/boot/`).
 
 ```
  Linux host                                             Darling container (one prefix per phone)
@@ -78,19 +81,34 @@ When `mldr` is asked to run an arm64-only Mach-O, it re-executes itself on `arm6
 macOS program installed next to mldr) with `X86SIM_A64_EXE` naming the arm64 program, and renames `DYLD_*` to
 `X86SIM_A64_DYLD_*`. arm64host starts like any Darling process (native libSystem, TSD, darlingserver), loads the ELF
 library `libarm64jit.so` through Darling's elfcalls and hands over: dynarmic runs the arm64 `dyld_sim` and the program,
-while `libsystem_kernel`/`platform`/`pthread` stay the process's native x86 libraries.
+while `libsystem_kernel`/`platform`/`pthread` stay the process's native x86 libraries. launchd_sim's trampoline `xpcproxy_sim`,
+which every job starts as, runs without the injected libraries (`DYLD_INSERT_LIBRARIES`); the program it becomes has them
+(`X86SIM_A64_PROXY_INSERT=1`: both).
 
 Inside libarm64jit (`linux/arm64jit`):
 
 - `jit.cpp`: each native thread running guest code has its own dynarmic Jit and an 8 MB guest stack; translated code
   is shared by all threads of the process. Native code can call back into guest code (nested `Jit::Run`).
+  In Apple's code (`no_flags_returned`: the dyld cache, dyld_sim, our stub dylibs) a compare before an early return
+  stores no guest flags, as no caller there reads flags that a function returned from behind a branch. That was checked
+  in the runtimes of iOS, tvOS and watchOS 27.2; the ignored test in core's `flagscan.rs` checks a runtime: run it when
+  a new one comes out.
 - `boundary.cpp`: the `svc` boundary. Guest calls into native Darwin functions go through numbered `svc` thunks that
   move arguments between the arm64 and System V conventions; `guest_callable()` gives native code a trampoline into a
   guest function. Number 0x80 is never a thunk: `svc #0x80` is an app's own XNU system call (x16 = number), which
   `h_xnu_syscall` (`handlers.cpp`) runs with XNU's register and carry-flag convention; `xnulog.cpp` logs those calls
   with their arguments and results (`X86SIM_A64_SYSCALL_LOG`, docs/DEBUGGING.md).
-- `objc.cpp`: an inline x86 `objc_msgSend` cache probe emitted when `_objc_msgSend` is translated.
-- `dyldsim.cpp`: native shortcuts applied to `dyld_sim` before it runs (`X86SIM_A64_DYLD_NATIVE=0` turns them off).
+- `objc.cpp`: an inline x86 `objc_msgSend` cache probe emitted when `_objc_msgSend` is translated. libobjc's calls of
+  `pthread_getspecific` / `pthread_setspecific` with a constant key (eight of the ten for a returned object its caller
+  claims; also autorelease pools and `@synchronized`) are read as the loads and stores they do, as a device's libobjc has
+  them. A tail call and a call that another path jumps into stay calls: the other two of the ten, so
+  `pthread_setspecific` still shows under these functions in a profile. `X86SIM_A64_OBJC_TLS=0` keeps all of them in code
+  translated live (not in an image); `tests/arm64/autorelret.m` checks the retain counts.
+- `dyldsim.cpp`: native shortcuts applied to `dyld_sim` before it runs. Like every place in Apple's code that x86sim replaces
+  or steps into, they are found by their code. `tests/arm64/patches.sh` prints which ones each installed runtime has: run it
+  when a new runtime comes out (`X86SIM_A64_PATCHES=1` logs them for one process).
+  `X86SIM_A64_DYLD_ROUTINES=0` keeps Apple's trie, string and code section routines (ours: `dyldsim.s`, `guest_strings.h`);
+  `X86SIM_A64_DYLD_SCAN_VERIFY=1` also walks the loaded libraries that the scan index skips and logs a match among them.
 - `atlas.cpp`: the compact image info ("atlas") a Mac's host dyld keeps for every process, written for
   `task_info(TASK_DYLD_INFO)` and dyld_sim's own struct, so Dyld.framework and CoreSymbolication find the process's
   images (`X86SIM_A64_ATLAS=0` publishes none; `X86SIM_A64_ATLAS_LOG=1` logs each one written).
@@ -106,27 +124,34 @@ Inside libarm64jit (`linux/arm64jit`):
   reserved below it (up to 2016 MB, `X86SIM_A64_CODECACHE_OVERFLOW_MB`); `x86sim aot status` shows how much room an
   image leaves, and updates keep at least 256 MB of it.
   A device's own translator settings (`<device>/translator.conf`, `x86sim translator`, read by every process at its
-  start; [DEBUGGING.md](DEBUGGING.md#translator-settings-per-device)) go into the build id when they may change
+  start; [DEBUGGING.md](reference/DEBUGGING.md#translator-settings-per-device)) go into the build id when they may change
   translated code, so such a process never shares an image or `.bin` files made without them.
 
 Non-cache Mach-Os (runtime binaries, apps) get fixed addresses from a placement table
 (`cli/libexec/arm64/placement-<build>.txt`, `x86sim ctl mkplacement`), copied into the cache dir; the AOT image must be built
-with the same table.
+with the same table. A runtime with no shipped table (a newer iOS version than the release) gets one made from its own files
+with the keys of the shipped table that has the most of them (core `placement::ensure`); without any, nothing outside the dyld
+cache is placed and the image holds a fraction of the system code.
 
 **Tiers.** Code that is not in the AOT image is first run by a small A64 interpreter in dynarmic: a block is
 translated only after `X86SIM_A64_INTERP` runs (default 2; `0` = translate at once). Most blocks a starting process
-touches run once or twice, so a boot without any cache spends far less time translating. Blocks from the AOT image are
-never interpreted, so cached boots are unchanged. This is what makes a boot with no translation cache (a fresh
+touches run once or twice, so a boot without any cache spends far less time translating. Blocks from the AOT image
+are never interpreted, so cached boots are unchanged. This is what makes a boot with no translation cache (a fresh
 install before the first image is built, or `X86SIM_A64_JITCACHE=0`) reach the home screen: about 16 s on an iPhone
-18 Pro when it was measured (2026-11-25), about the same as a cached boot. `X86SIM_A64_SIDE_EXITS=N` (default 0) lets
-a block go on past N conditional branches; `X86SIM_A64_BLOCKCOUNT=1` counts how often translated blocks run. libarm64jit
-and dynarmic are built with ThinLTO (`X86SIM_JIT_LTO`, on with clang and lld).
+18 Pro when it was measured (2026-11-25), about the same as a cached boot. From a process's 64th such block on
+(`X86SIM_A64_BACKGROUND=N`, `0`: never) a thread of its own translates them, and they stay in the interpreter until
+it is done: an app's own code is not in the image, and its main thread is what an app's launch waits for. A block is
+kept only if its code is still what the asking thread ran, since memory can be unmapped and used again meanwhile.
+`X86SIM_A64_SIDE_EXITS=N` (default 0) lets a block go on past N conditional branches; `X86SIM_A64_BLOCKCOUNT=1`
+counts how often translated blocks run. libarm64jit and dynarmic are built with ThinLTO (`X86SIM_JIT_LTO`, on with
+clang and lld).
 
 **Memory.** Guest anonymous private memory is mapped `MAP_NORESERVE`. A main executable's read-only segments are
 mapped read-only (dyld_sim's `__TEXT` keeps write: `dyldsim.cpp` patches it), so the idle file trim can drop them:
 once a process is quiet, its clean file-backed pages (AOT image, the image's index, dyld cache text) are given back
 (`X86SIM_A64_FILETRIM`), and a process that never goes quiet (visionOS's 60 fps compositor) is trimmed at most once a
-minute after its file RSS grew. Pages of the AOT image stay shared between processes: image code is never linked to
+minute after its file RSS grew. An idle process that wakes regularly maps the same pages again each time, so trims that
+follow each other closely back off, up to a minute apart; a burst (64 MB: a launch) is trimmed at once. Pages of the AOT image stay shared between processes: image code is never linked to
 code a process translated itself (such a link made the image page private).
 
 ### Pre-translation (tools/launcher x86sim aot)
@@ -154,14 +179,24 @@ Upkeep is incremental. 90 s after a boot, once the phone is idle (its scope used
 5 min more), the boot runs `x86sim aot maintain` (an image
 for the current placement assembled from the chunks that are up to date, then the cleanup of images, chunks and
 per-process caches nothing uses any more) and `x86sim aot status`, which notes in `$ST/aot-status.txt` how many chunks
-need rebuilding. After a translator update (chunks stale for a new codegen, new code flags or other host CPU features) or with no image, `x86sim aot update` runs
-right away, so headless phones (MCP, CLI, no launcher) do not run without one; `X86SIM_AOT_AUTOUPDATE=1` does that for a partly stale
-image too, `=0` never. A phone taken from a pool (`x86sim pool take`, MCP phone_take) or being reset puts this off
+need rebuilding. `x86sim aot update --if-due` then runs right away, so headless phones (MCP, CLI, no launcher) do not run
+without an image, when the status says `rebuild due`: there is no image for the installed translator, it holds far fewer
+chunks than planned, or it lacks one in a hundred or more of the trained blocks. It lacks those of the chunks a translator
+update (a new codegen, new code flags, other host CPU features) made stale, and those a stopped update built and did not
+assemble. The libsystem stubs, which every process calls, and the phone's own apps count however few blocks they hold. An
+update writes the whole image again however little changes (3.8 GB for iOS 27.2), and running processes keep the old one
+mapped, so less than that is left, and translated live in every process that uses it, until an update runs for another
+reason: by hand, the hub's, or after the next translator update. In one iOS 27.2 cache half of the chunks, the smallest,
+hold less than that together. The update asks again once it holds the cache dir's lock: of phones booted together the
+first builds, and the others leave its image as it is, or go on where the first was stopped.
+`X86SIM_AOT_AUTOUPDATE=1` updates a partly stale image too, `=0` never. A phone taken from a pool (`x86sim pool take`, MCP phone_take) or being reset puts this off
 while it is, also when it is taken during the wait for the quiet moment: a test run goes quiet between its targets and
 while apps install, and the idle check alone landed the upkeep there. That wait is bounded (`X86SIM_AOT_POOL_WAIT`,
 1800 s by default for all of a boot's commands, `0` none), and once it runs out the upkeep still starts at the next
 quiet moment, not at once; the update after the check waits the same way if the phone is taken then. A phone only held (the hub's Start and MCP `sim_start` hold it for 30
-min, used or not; docs/LIMITS.md) is not put off. A boot whose phone stopped meanwhile (its launchd_sim, by pid and
+min, used or not; docs/LIMITS.md) is not put off. The upkeep is a process of the boot in a systemd scope of its own
+(`x86sim ctl boot upkeep`, `x86sim-upkeep-<boot pid>.scope`, the phone's caps): a pause freezes the phone's scope and the
+boot in it, and a pool freezes its members while they are free, so it runs then, on a phone that is frozen. A boot whose phone stopped meanwhile (its launchd_sim, by pid and
 start time) leaves the upkeep to the next boot, and `x86sim stop` ends a command it runs (it gets SIGTERM when the
 boot ends: an update then stops its builders and keeps what they finished, which the next boot's resumes). Only stale chunks are rebuilt, each
 into its own slot; a library chunk that finds no room (colder than every chunk in the slab, such as one evicted before a
@@ -170,31 +205,47 @@ and a later update re-admits it when room frees. Run by hand, `x86sim aot` with 
 the cache dir of the configured phone's iOS version. The hub runs the same update by itself (while a page of it is open): at start, after a device stops, when versions
 change and every 30 min (Pre-translate > Options > Automatic, or `X86SIM_NO_AUTO_AOT=1`, turns that off: runs
 then start only from Start / Update). An automatic run waits while pool devices are taken or resetting (tests run on
-them) and while app installs are still queued for translation.
+them) and while app installs are still queued for translation (`X86SIM_APP_AOT=1`, below).
 
-Apps go into the image too (core `appcache.rs`): an install (`x86sim install`, MCP `app_install`) queues a job in the cache dir (`aot/queue/`) and returns; one drainer per cache dir (`x86sim aot app drain`,
-nice 19, idle IO, log `aot/queue.log`) waits until no job came for 15 s (at most 90 s), then places each phone's new
-apps and builds their chunks in one transaction under the cache dir's lock, so an app and its test runner cost one new
-image. For each `.app` name the drainer picks the newest copy still installed when it runs. The other copies run live.
-Each transaction writes a whole new image (a new placement is a new key), so before the queue (#294) installs on
-every phone of a version ran one at a time behind it. What one costs, measured on iOS 27.2 (2026-12-18, a 180 KB
-test app, its chunk built in about 5 s): a 2.9 GB image (2.2 GB allocated; the old one is deleted), then the first
-process that starts under the new key on any phone writes its relocated copy (`.map`, 1.8 GB, 1.3 GB allocated) and
-index (`.map.idx`, 0.6 GB) under the layout's lock, in that phone's scope and its I/O cap; about 4.1 GB in all,
-whatever the app's size, and the new `.map` (1.7 GB) lands in the page cache. Every process that starts under the new
-key meanwhile waits for that lock: the copy took 8 s once and 71 s another time (a daemon built it in a phone held to
-`X86SIM_IO_MAX` 40M, the default until #728, docs/LIMITS.md), and an app launched then took 101 s. Processes already running keep the old
-`.map` mapped (deleted) until they exit: right after an install, 59 of a phone's processes were on the old one (236 MB
-PSS) and 4 on the new. Installing the same app again rewrites it too: installd gives it a new container, and the
-container's UUID is in its placement row. Uninstalls and erases (`x86sim uninstall|erase`, a pool's `apps` reset) queue
-nothing: an uninstalled app's files are never mapped again, so its rows and code stay in the image until the next
-install's transaction drops them with its own (`x86sim aot app prune` drops them at once). `X86SIM_APP_AOT=sync` does the transaction in the install
-again, `0` never (apps run on the JIT; the system's image stays). Until its turn an app runs live, as one that does
-not fit the app window does. A boot's `x86sim aot maintain` never waits for the lock (it skips: "busy") and starts a
-drainer for jobs a killed one left.
+A new image replaces the old one, but not while a phone needs that: an update of x86Sim leaves running phones on the
+translator they started with, and every program they start later looks for that translator's image. Without it a program
+translates everything live at its first start there, and from then on has its own copy of the code in memory. So a build
+and the cleanup keep the image of each translator a running phone uses (`translators_in_use` in core `aot.rs`), and the
+first of them after the last such phone stopped deletes it. Until then both are on disk, about 4 GB each for iOS 27.2.
+An image made for another placement table goes at once: no program looks for it any more. After an update,
+`x86sim update` and the hub also name the iOS versions that have no image for the new version's translator yet, with the
+command that builds it before the first phone starts on it (`image_note` in core `update.rs`).
+
+Apps run live: an install does not touch the image. Their own code gains nothing there. Launched in turn from the image
+and live (iOS 27.2 in WSL, 2026-12-24, 12 times each), a small app showed its first picture after 1.49 s and 1.50 s, with
+the same CPU time and memory: most of what runs at a launch is the system's code, which is in the image either way. And
+only small apps fitted: the slab is full with system code, and an app is given 12 times its code size.
+
+`X86SIM_APP_AOT=1` puts apps into the image (core `appcache.rs`): an install (`x86sim install`, MCP `app_install`) then
+queues a job in the cache dir (`aot/queue/`) and returns; one drainer per cache dir (`x86sim aot app drain`, nice 19,
+idle IO, log `aot/queue.log`) waits until no job came for 15 s (at most 90 s), then places each phone's new apps and
+builds their chunks in one transaction under the cache dir's lock, so an app and its test runner cost one new image. For
+each `.app` name the drainer picks the newest copy still installed when it runs; the other copies, and an app until its
+turn or without room, run live. `X86SIM_APP_AOT=sync` does the transaction in the install. Each one writes a whole new
+image, whatever the app's size, because the app's row in the placement table is part of the image's key (and installd
+gives the same app a new container, so a new row, each time): about 4.5 GB and 20 s of CPU, and running processes keep
+the old copy mapped until they exit. Uninstalls and erases queue nothing: an uninstalled app's files are never mapped
+again, so its rows and code stay in the image until the next install's transaction drops them (`x86sim aot app prune`
+drops them at once). A boot's `x86sim aot maintain` never waits for the lock (it skips: "busy") and starts a drainer for
+jobs a killed one left. Without `X86SIM_APP_AOT`, `x86sim aot update` drops the rows of all apps, which earlier installs
+left, with the image it makes; until then they are used as before.
+
+A process maps the image from a relocated copy (`.map`, 1.8 GB, 1.3 GB allocated) and an index (`.map.idx`, 0.6 GB). They
+are made before a new image gets its name (core `aot.rs`, `relocate`): one niced process in the builders' prefix loads
+the image through a hard link in `aot/relocate/`, and its files move beside the image. Until then new processes go on with
+the old image and its copy. The copy fits because every process of a runtime has the same layout: no address
+randomization, and the layout's hash takes the image's inode, which the link keeps. Where that process fails, or a library
+loads at other addresses later, the first process that starts writes the copy under the layout's lock and the others wait
+for it: that took 8 s once and 71 s another time (a daemon built it in a phone held to `X86SIM_IO_MAX` 40M, the default
+until #728, docs/LIMITS.md), and an app launched then took 101 s.
 
 The launcher names images and chunks itself (core `key.rs`), so it must key them as the installed translator looks them
-up. libarm64jit says how in its `x86sim_a64_key_scheme` symbol (2: codegen, flags, placement and host CPU features;
+up. libarm64jit says how in its `x86sim_a64_key_scheme` symbol (3: codegen, flags, placement, host CPU features and whether multiply-adds are unfused;
 a library from before that symbol counts as 2 when it has `Jit::HostFeatures`, else 1), which `key.rs` reads from the
 installed file without running it. When it differs from `KEY_SCHEME`, no process can use any image: `x86sim aot status`
 says so instead of "current" (exit 2, `translator_mismatch` in `--json`), `update` / `build` refuse, the boot warns
@@ -219,15 +270,18 @@ every change to what a key holds.
 4. runs `x86sim ctl boot inner` inside a systemd scope (`boot/container.rs`: IO cap, memory cap
    `X86SIM_MEM_MAX`, CPU cap `X86SIM_CPU_QUOTA`, under `x86sim.slice`: docs/LIMITS.md; without a systemd user manager, uncapped and outside any scope), which moves this phone's Darling processes into the scope and runs `darling shell` with
    `host/simhost/simhost`, which execs the runtime's `launchd_sim` with the device's environment;
-5. watches the phone: it restarts its mtlvk if it goes, checks the AOT image once the phone is idle, records the
+5. watches the phone: it restarts its mtlvk if it goes, checks the AOT image once the phone is idle (in a process and
+   scope of its own, [Pre-translation](#pre-translation-toolslauncher-x86sim-aot)), records the
    page-cache ranges for the next boot's prefetch (core `services/prefetch.rs`: the next boot reads the early ones in
    first-touch order, less what is in the page cache already), and restarts a boot that stalls before home (core
    bootwatch.rs). On a loaded host, or while the phone waits on its scope's disk cap (its `io.pressure`), its clocks
    run at a tenth, so a boot waiting on disk or CPU is not a stall; the pool and hub leave first-boot retries to that
-   watchdog then.
+   watchdog then. It also marks a home screen too black for the pixel check as reached (core framecheck.rs `DarkHome`),
+   so that no poll of the phones' states has to ask a SpringBoard.
 
 Darling's own macOS launchd jobs that the simulator never needs at load start on demand (usernoted, the macOS
-locationd, launchservicesd, securityd, aslmanager, diskarbitrationd) or not at all (eventmonitor, settingsd);
+locationd, launchservicesd, securityd, aslmanager, diskarbitrationd, and the macOS mediaremoted: macOS apps in the
+desktop's media controls; simulated apps use the runtime's own) or not at all (eventmonitor, settingsd);
 `A64_HOST_DAEMONS=all` keeps every job as installed. A device whose runtime does not take its model (the runtime
 profile's `unsupportedDeviceTypes` / `restrictedToDeviceTypes`, e.g. the iPhone Duo on iOS 27.2, or a runtime older than
 the device type's `minRuntimeVersion`, kept as `min` in devicetypes-a64.json: the Duo on iOS 26.5) is "unavailable", as
@@ -249,6 +303,40 @@ descendants) and stops it in its own process (`boot::stop`). Its window is the h
 has no time limit and lives as long as its phone. When the phone's launchd_sim ends with no stop, Darling's
 darlingserver still holds the container and its scope, so the boot stops them itself and records why in
 `<state>/boot-ended` (the pool boots such a free member again).
+
+## Retail devices and macOS (external/idroid)
+
+A retail device runs Apple's unmodified real-device firmware (27.3.1: macOS on a MacBook Air M1, iOS on an iPhone 14,
+iPadOS on an iPad mini, watchOS on an Apple Watch Series 9, tvOS on an Apple TV 4K, and HomeView) under iDroid's
+clean-room XNU stand-in (`ikernel`) instead of a Simulator runtime under Darling: [RETAIL.md](RETAIL.md).
+
+```
+ Linux host (x86sim ctl retail run / comm: x86sim-retail)     User + mount + PID namespace (overlay over runtimes/retail/<fw>/root)
+ --------------------------------------------------------     ----------------------------------------------------------------------
+ systemd scope x86sim-retail-<pid>.scope                      ikernel (PID 1; external/idroid + external/dynarmic, --jit-cache)
+   retail/panel.rs  <== panel socket ==>                      -> launchd -> SpringBoard / WindowServer / PineBoard / Carousel /
+     -> simfb frame ring + Mac cursor + simhid.sock              BreadBoard, backboardd, ~200 daemons, stock & installed apps
+   gpu-host (reims-vgpu on metal2vulkan) <== gpu.sock ==>     -> /System/Library/Extensions/reims-graphics.bundle (Metal driver)
+   retail/video.rs + libav.rs (NVDEC/VA-API) <== avc.sock ==> -> VideoToolbox hooks in videocodecd / Safari / QuickTime / Photos
+   retail/audio.rs (simaudio)  <== speaker socket ==>         -> iDroidAudio.driver
+   retail/net.rs (network-v4/dns)  ------------------>        -> idroid-dns, idroid-location, idroid-mac-input, idroid-installd
+   services/jetsam.rs (thread) <-- IDROID_JETSAM_DIR --       -> per-pid jetsam / suspended / exe records
+   lldb / lldb-dap  <== gdb-remote (IDDB hostlink) ==>        -> ikernel gdbstub.cpp (retail iPhone/iPad)
+   core ax/net/rwi/openurl  <== /proc/<ikernel>/root ==>      -> x86Sim guest parts (iPhone/iPad): openurl, libsimshim, libsimax, libsimnet
+```
+
+Core `retail/` fetches only the IPSW members a boot needs (`x86sim firmware`, `retail/ipsw.rs`) and prepares a shared
+root once with `fwprep install` (`runtimes/retail/<firmware>/root`). Each device (`var/device-a64-<name>` with
+`retail.json`) keeps its Data volume and writes in an overlay (`volume/upper`) and sparse disk (`disks/disk0s1`),
+booted by one `x86sim-retail` process (`retail/run.rs`) with `ikernel` as PID 1 of its own PID namespace so stopping
+ends every guest process cleanly. `retail/panel.rs` bridges ikernel's panel link into the same simfb frame ring and
+`simhid.sock` (plus Mac absolute pointer and local cursor shapes), `retail/audio.rs` into simaudio, and
+`retail/video.rs` + `retail/libav.rs` offloads H.264/HEVC (and VP9/AV1 on Mac) decoding to the host GPU via system
+FFmpeg. `Instance::retail` marks a retail device and the boot process stands in for `launchd_sim` in
+`instance::launchd_in` / `devlife::launchd_pid`. On retail iPhones and iPads, x86Sim's own guest parts
+(`host/{openurl,simshim,simax,simnet}/arm64-iphoneos`, `retail/guest.rs`) serve app commands, accessibility/agents,
+settings, network capture and Web Inspector; core `caps.rs` declares which groups each device supports for the CLI,
+MCP server and hub.
 
 ## Apple TV, Apple Watch and Apple Vision Pro (tvOS / watchOS / visionOS)
 
@@ -276,7 +364,7 @@ differs from iOS:
 - **Libraries built like device ones**: libdispatch receives large messages with `mach_msg2` and an aux buffer
   (Darling's `mach_msg2_internal` counts receive vectors). The translator's patches into Apple code find their
   targets by the code around them, not iOS offsets: libobjc's `_collecting_in_critical` and BackBoardServices' UI
-  sensor connect (objc.cpp), dyld_sim's `matchesPath` install-name call (dyldsim.cpp).
+  sensor connect (objc.cpp), dyld_sim's loops over the loaded libraries (dyldsim.cpp).
 - **Placement and training**: `placement-24K150.txt` / `placement-24S118.txt` place every non-cache Mach-O the
   runtime ships (small enough to fit the window whole); `training-<build>.x86t` as for iOS.
 - **Input**: Apple TV has no touchscreen; tvOS takes the hardware keyboard as the remote (arrows, return = select,
@@ -328,7 +416,7 @@ SceneKit named nodes and Unity objects (through IL2CPP).
 Where a screen has no elements, the host reads the pixels: `core/src/ocr.rs` runs OCR on the frame (ocrs on the rten
 runtime, pure Rust; two models of about 12 MB downloaded once into `~/.cache/x86sim/ocr` and checked by SHA-256) for a
 view that draws its own pixels, and `core/src/marks.rs` draws element outlines with their refs onto a screenshot
-([AGENT-TOOLS.md](AGENT-TOOLS.md#text-in-pixels-ocr)).
+([AGENT-TOOLS.md](reference/AGENT-TOOLS.md#text-in-pixels-ocr)).
 
 ## Network capture: simnet
 
@@ -345,10 +433,16 @@ The simulator has no memorystatus, and every process carries a few hundred MB un
 reclaims what a device's jetsam would (idle extensions, suspended background apps, clean idle-exit daemons, system XPC
 services), reading the records Darling's `libsystem_kernel` keeps in the container
 (`/private/var/run/x86sim-suspended/<pid>`, `/private/var/run/x86sim-jetsam/<pid>`: band, dirty flags, background
-state). An app is killed only on a positive background signal (RunningBoard suspended it, `PRIO_DARWIN_BG`, its
+state; those of processes that ended are removed every 60 s). An app is killed only on a positive background signal (RunningBoard suspended it, `PRIO_DARWIN_BG`, its
 role, RunningBoard's state as the openurl job reports it) and never while it is visible or was in front at the last
-touch; an app going to the background also raises the simulator's memory warning. Daemons every app launch talks to
-get a longer grace, as do all daemons while an app is in front; something relaunched right after a kill doubles its
+touch. While more than half of the host's memory is available and the phone uses less than half of its cap
+(`X86SIM_MEM_MAX`; all phones of theirs, `X86SIM_TOTAL_MEM_MAX`), background apps and idle daemons stay
+`X86SIM_JETSAM_IDLE_HOT` (10 min) instead of 30-90 s, so going back to an app resumes it. Once under 40 % of the host's
+memory is available, or over 60 % of a cap used, the short grace times apply at the next sweep, until both are back at
+half: with one line for both ways, a host that sits at about half free had every phone end its idle daemons at each
+small change. An app going to the background also raises the simulator's memory warning.
+Daemons every app launch talks to get a longer grace, as do all daemons while an app is in front; something relaunched
+right after a kill doubles its
 grace each time. While an `x86sim test` run holds a device (a shared lock on its `tmp/x86sim-xctest`), the test and
 install services (testmanagerd, installd, ...) are not reclaimed, also between its test processes, and other daemons
 have the longer grace, as with an app in front. On iPad, chronod's
@@ -357,9 +451,10 @@ widget renderer runs as an app and is not taken for the app in front; the Live A
 `X86SIM_JETSAM_*` variables listed in `core/src/services/jetsam.rs`. `X86SIM_JETSAM=0` turns it off.
 
 Other memory measures: the frame ring's idle trim and skipped repeated frames (below), the translator's file trim and
-shared AOT image pages (above), pool devices
-opting in to kernel same-page merging (`PR_SET_MEMORY_MERGE`; [USAGE.md](USAGE.md#device-pool)), and the per-device
-memory cap `X86SIM_MEM_MAX` of the boot's systemd scope.
+shared AOT image pages (above), every simulator device's boot opting in to kernel same-page merging where KSM is on
+(`PR_SET_MEMORY_MERGE`; [USAGE.md](reference/USAGE.md#device-pool)), the freed heap of a boot and an MCP server going back to
+the system at once (`boot::proc::free_to_system`, which says why the hub's does not; mtlvk's own is in
+[METAL.md](METAL.md)), and the per-device memory cap `X86SIM_MEM_MAX` of the boot's systemd scope.
 
 ## Display: simfb and the frame ring
 
@@ -383,8 +478,9 @@ publish wakes Linux readers through a futex on the ring's seq word (ring version
   either turns it off), as on Apple's simulator, where the render server cannot start a frame before a swapchain surface
   is free. Without it the render server encoded frames as fast as the CPU went and a slow GPU built up a queue of about
   half a second, most of it frames that were then dropped.
-- **Pacing**: a completed present is published at the next refresh slot (`SIMFB_HZ`, default 60; 0 = at once); a newer
-  ready present replaces one still waiting.
+- **Pacing**: a present returns to the render server at the next refresh slot (`SIMFB_HZ`, default 60; 0 = at once), so
+  it draws no more frames than are shown; a completed one is published a fixed time after its present returned (as long
+  as nearly every frame needs), and a newer ready one replaces one still waiting.
 - **Repeated frames**: a present equal to the latest frame is not copied (visionOS composites a still scene at
   60 fps); the latest slot is republished at most once a second. The ring has 3 slots, and after
   `SIMFB_RING_IDLE_MS` (default 1500) without a new frame the slots other than the latest are given back to the
@@ -409,11 +505,11 @@ Mac's SimulatorKit does, and gets the Indigo messages SimulatorKit would send fo
 `<device>/data/simhid.sock` ([protocols/SIMHID.md](protocols/SIMHID.md)), used by the hub (`core/src/hid.rs`),
 `x86sim serve` and `x86sim ctl simtouch`. The glue also does what the Mac's side does outside SimulatorHID
 (biometrics, Shake, StandBy, orientation, the hardware keyboard's connection); an iPhone Duo's hinge is a small bundle
-beside Apple's (`host/indigohid/hinge.m`; x86Sim's own adds the same services, `hinge.h`).
+beside Apple's (`host/indigohid/hinge.m`; x86Sim's own adds the same service, `hinge.h`).
 
 The hinge: `hinge <degrees> [ms]` moves the angle between 0 (closed) and 180 (flat) in reports of at least one per
 whole degree, and repeats it every 100 ms while the phone is part open, as a hinge sensor streams. CoreMotion reads
-it from the hinge service and SpringBoard's device pose picks the outer or inner display (it swaps at 85 degrees).
+it from locationd's relay and SpringBoard's device pose picks the outer or inner display (it swaps at 85 degrees).
 The hub's hinge panel and MCP `sim_fold` offer the poses of Xcode's DeviceHub: closed, half open
 portrait, half open landscape, open; each also sets the orientation.
 
@@ -441,7 +537,8 @@ that GPU. Details: [METAL.md](METAL.md).
 IOSurfaces shared between processes (CoreAnimation layers, video, WebKit) are served on a Mac by CoreSimulator's
 SimRenderServer as `com.apple.IOSurface.Remote`. `host/iosurfaced` implements that service inside the simulator;
 surfaces are shared anonymous memory (memfds in darlingserver) handed out as `xpc_shmem`
-([protocols/IOSURFACE.md](protocols/IOSURFACE.md)).
+([protocols/IOSURFACE.md](protocols/IOSURFACE.md)). libsimshim answers the two requests backboardd would make for every
+frame without changing anything, a repeated lookup and the removal of an attachment that is not there, in the process.
 
 ## Network: mdnsresponder and netconfig
 
@@ -538,7 +635,8 @@ The app's arm64 code runs translated, so no debugserver can see it. libarm64jit 
 (`prof.cpp`, `perf_event_open` per thread) started through the same request channel. Safari's pages and inspectable
 web views are reached through the runtime's own `webinspectord`, started on demand, whose debugger socket
 (`x86sim-rwi-<UDID>.sock` next to the frame ring, where simshim binds its listener in place of the launchd socket) speaks
-Apple's Remote Web Inspector protocol (`core/src/rwi.rs`). All three are described in [DEBUGGING.md](DEBUGGING.md).
+Apple's Remote Web Inspector protocol (`core/src/rwi.rs`); a retail device's real-iOS webinspectord gets that listener
+from libsimshim in the device (`simshim_rwi.c`, [RETAIL.md](reference/RETAIL.md#x86sims-guest-parts)). All three are described in [DEBUGGING.md](DEBUGGING.md).
 
 ## Device types and models
 
@@ -566,8 +664,8 @@ server's hello says whether it has the model (`model3d`), so the page neither fe
 `tools/launcher` is a Cargo workspace with one crate, `core`: the library everything shares, and one program, `x86sim`
 (`cli/x86sim` links to it). Its subcommands include `x86sim ctl` (the boot and the device tools scripts run),
 `x86sim aot`, `x86sim mcp` and `x86sim serve`; each of these names its process `x86sim-ctl`, `x86sim-aot`,
-`x86sim-mcp` or `x86sim-serve`, which is how the boot finds its services and the hub its runs. There is no desktop GUI (an egui one was removed in favour of the web page; the feature-by-feature
-port is [WEB-HUB-PARITY.md](WEB-HUB-PARITY.md)).
+`x86sim-mcp` or `x86sim-serve`, which is how the boot finds its services and the hub its runs. There is no desktop GUI: the web page is
+the only one.
 
 The hub is `x86sim serve` (`core/src/share`): an HTTP and WebSocket server, one thread a connection, that streams
 each device's frame ring as H.264 (or JPEG) and its audio from simaudio's tap, takes input, and serves the page.
@@ -585,9 +683,9 @@ so building the server needs no wasm toolchain and nothing needs Node; CI checks
 source. The page runs under a strict CSP (`script-src 'self' 'wasm-unsafe-eval'`, no inline code). The device
 screen's hot path (`web/js/engine.js`: socket, WebCodecs decoder, canvas, input), the watch-pair view, the mic and the
 Duo's 3D view are plain JS modules the Rust page constructs, outside its renders. See
-[USAGE.md](USAGE.md#the-hub). The Apple Account sign-in (`core/src/account.rs`, `x86sim account`, Settings › Apple
+[USAGE.md](reference/USAGE.md#the-hub). The Apple Account sign-in (`core/src/account.rs`, `x86sim account`, Settings › Apple
 Account) downloads Xcode.xip for the SDK, the device types and the Duo's model; see
-[BUILDING-APPS.md](BUILDING-APPS.md#apple-account).
+[BUILDING-APPS.md](reference/BUILDING-APPS.md#apple-account).
 
 ## Test helpers inside the device
 
@@ -603,11 +701,23 @@ installApplication:consumeSource:options:completion:]` -> installcoordinationd -
 SpringBoard (icon). The device type's capabilities (`cli/lib/devicetype-<model>.json`) are written as
 `<device>/capabilities.plist` and given to MobileGestalt with `SIMULATOR_CAPABILITIES`.
 
-`DARLING_RPC_SPIN` in the boot's environment reaches the phone's processes (`sim.env`): how many times a thread
-looks for darlingserver's reply without sleeping (recvmsg with MSG_DONTWAIT and a few pauses) before it sleeps in
-recvmsg (Darling's `dserver-rpc-defs.h`, default 24). Where waking a sleeping thread is dear (WSL 2's hypervisor:
-about a third of darlingserver's time went to `sock_def_readable` wake-ups), 256 made the app-close animation 24 ->
-21.5 ms a frame and darlingserver's own CPU lower, with no idle cost measured.
+Both ends of a call to darlingserver can look for the other side's message a few times before they sleep for it, which
+makes a call that is one of a run faster (a bare trap 20 -> 11 us on a 16-core host) and costs CPU for nothing when
+the message takes longer. By default each end does it only while it pays. A thread looks for its reply (up to 24 times
+recvmsg with MSG_DONTWAIT and a few pauses) when its last call ended less than 20 us ago and its recent looks caught the
+reply (Darling's `dserver-rpc-defs.h`); darlingserver looks for the next call (epoll_wait without a timeout, up to 20
+us) while calls come that close together (`server.hpp`, `_spinNs`). `DARLING_RPC_SPIN` in the boot's environment reaches
+the phone's processes (`sim.env`) and makes every call look up to that many times; `DSERVER_SPIN_US` reaches
+darlingserver and makes it look for that many microseconds after every call; 0 turns that end's looks off. Where waking
+a sleeping thread is dear (WSL 2's hypervisor: about a third of darlingserver's time went to `sock_def_readable`
+wake-ups), `DARLING_RPC_SPIN=256` made the app-close animation 24 -> 21.5 ms a frame and darlingserver's own CPU lower,
+with no idle cost measured (against 24 looks on every call, the default until December 2026; not measured against the
+present one).
+
+`DARLING_LAZY_PORT_SETS=0` in the boot's environment reaches them the same way. A run loop takes the main queue's port out
+of its port set each time it wakes and puts it back before it sleeps. libsystem_kernel only notes the first and drops
+the note at the second, and has darlingserver do it when anything could see the difference (`mach_lazy_set.c` in
+darling-xnu); with 0 every one is a call to darlingserver again.
 
 simctl's developer commands (`x86sim ctl simctl`, `tools/launcher/core/src/simctl.rs`: `x86sim launch|terminate|
 get_app_container|listapps|push|location|addmedia|log stream|io|pidof|spawn|appinfo|install_app_data`) go to the same job as one-line JSON requests (`req <id> <json>`, answered by a
@@ -620,7 +730,7 @@ at a speed with updates by interval or distance, or one of the runtime's scenari
 SimulationScenarios; nanoregistryd must run), `PHPhotoLibrary` change requests for `addmedia`.
 `--console-pty` passes a Linux pty's path (`/Volumes/SystemRoot/dev/pts/N`) as the app's stdout/stderr. `log stream --app` relaunches the app with
 `X86SIM_OSLOG`, which turns on libsimshim's built-in os_log formatter (`host/simshim/diag/oslogdiag.m` compiled in):
-messages go to `data/var/log/oslog.<prog>.<pid>.log` without logd/diagnosticd. `log stream` without `--app` and `log show`
+messages, NSLog's too, go to `data/var/log/oslog.<prog>.<pid>.log` without logd/diagnosticd. `log stream` without `--app` and `log show`
 run the runtime's own `/usr/bin/log` in the device (the `spawn` request, stdout and stderr to separate files, SIGINT
 through `kill` at Ctrl-C), as `simctl spawn booted log` does on a Mac. `io recordVideo` encodes the frame ring with ffmpeg.
 
@@ -648,6 +758,7 @@ JIT/AOT caches) are in `$X86SIM_SCRATCH`.
 | screen as text | libsimax in each UIKit process | a Unix socket per process ([SIMAX.md](protocols/SIMAX.md)) | launcher core (ax.rs): MCP, CLI |
 | network capture | libsimnet, libsimshim in the app | files in `<device>/data/x86sim-net/` | launcher core (net.rs) |
 | motion sensors | launcher core (motion.rs): x86sim motion | `<device>/data/x86sim-motion/state` (+ a play file) | libsimmotion in the app (CMMotionManager) |
+| slowed clock | launcher core (clock.rs): x86sim clock | `<device>/clock`, mapped by every process of the device | libarm64jit (clock.cpp) |
 | background tasks, content-available pushes | launcher core (bgtask.rs): x86sim bgtask, push | `<device>/data/x86sim-bg/<bundle id>/request` + the darwin notification `com.x86sim.bg.<bundle id>` (the runtime's notifyutil, run in the device) | libsimbg in the app (BGTaskScheduler, the app delegate) |
 | NFC tags | launcher core (nfc.rs): x86sim nfc tap | `<device>/data/x86sim-nfc/tap.json` (answer `tap.ack`, events `log.jsonl`) | libsimshim in the app (simshim_nfc.c: CoreNFC's reader sessions) |
 | debugger, profiler | lldb, `x86sim profile` | `/run/user/<uid>/x86sim-dbg-<UDID>-<pid>.sock` | libarm64jit (gdbstub.cpp, prof.cpp) |

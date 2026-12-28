@@ -21,6 +21,10 @@
 //! At home, its input must come up too (health.rs: the input socket answers and its SimulatorHID is there: Apple's
 //! or x86Sim's own registered with host/indigohid) within `A64_INPUT_WAIT` s (default 60); a phone that reached home with input that never came up (about
 //! one in eight cold pool starts on a loaded 8-core host, reported) is restarted like a stalled one.
+//!
+//! A home screen the pixels can't tell (a few icons on black) is found here for every reader of the phone's state
+//! (framecheck::DarkHome): one process per phone asks its SpringBoard, not each poll of each phone.
+//!
 //! A phone whose shell (SpringBoard ...) answers its simax reader is up, whatever the frames say (liveness.rs). The
 //! restart is recorded in `<device>/.stall-restart` (its time and why): within `A64_STALL_COOLDOWN` s (default 600) of
 //! one, a phone that stalls again is left as it is, for a look. The launcher's and the pool's first-boot check
@@ -135,11 +139,13 @@ pub fn watch(inst: &Instance, test: bool) -> Verdict {
     let (mut seen, mut new_at) = (std::collections::HashSet::new(), 0.0);
     let (mut now, mut last) = (0.0, Instant::now());
     let mut boot = None;
+    let mut dark = crate::framecheck::DarkHome::default();
     loop {
         let Some(st) = mon.poll_boot(inst) else { return Verdict::Off };
         match st.phase {
             Phase::Running if !test => return home_input(inst),
             Phase::Off | Phase::Stopping if t0.elapsed() > Duration::from_secs(60) || st.phase == Phase::Stopping => return Verdict::Off,
+            Phase::Starting if !test && dark.poll(inst) => return home_input(inst),
             _ => {}
         }
         if let (Some(b), Some(up)) = (st.boot_time, st.uptime_s) {
@@ -277,15 +283,10 @@ pub fn guard(dev: &Path, st: &Path, prefix: &Path, at_home: impl FnOnce()) {
         }
     }
     tracing::warn!("{}: boot stalled ({why}): restarting it once (diagnostics in {})", inst.name, out.display());
-    let aot = crate::aot::bin();
     let ph = dev.file_name().unwrap_or_default().to_string_lossy();
-    let unit = format!("--unit=x86sim-bootwatch-{}-{now}", ph.strip_prefix("device-a64-").unwrap_or(&ph));
-    let mut c = std::process::Command::new("systemd-run");
-    c.args(["--user", "--quiet", "--scope", &unit]).arg(&aot).arg("aot");
-    if !crate::sim::user_systemd() {
-        c = crate::aot::tool("aot");
-    }
-    c.arg("--device").arg(dev).args(["sim", "restart"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let unit = format!("x86sim-bootwatch-{}-{now}", ph.strip_prefix("device-a64-").unwrap_or(&ph));
+    let mut c = crate::sim::own_scope(Some(&unit));
+    c.args(["aot", "--device"]).arg(dev).args(["sim", "restart"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let _ = crate::boot::proc::spawn_detached(&mut c, true, false);
 }
 

@@ -55,21 +55,29 @@ static std::atomic<u64> g_key_dtor[GuestThread::kGuestTsdSlots];
 void set_guest_key_destructor(u64 key, u64 guest_dtor) {
     if (key < GuestThread::kGuestTsdSlots) g_key_dtor[key].store(guest_dtor);
 }
-// As libpthread's _pthread_tsd_cleanup: up to PTHREAD_DESTRUCTOR_ITERATIONS (4) passes over the keys, each value
-// cleared before its destructor runs (a destructor may set values again). Slots 0-9 are the reserved shared ones.
+// As libpthread's _pthread_tsd_cleanup_new: the dynamic keys (pthread_key_create, 256 and up), then the static ones
+// (pthread_key_init_np); each up to PTHREAD_DESTRUCTOR_ITERATIONS (4) passes, each value cleared before its destructor
+// runs (a destructor may set values again). dyld counts on the order: C++ thread_local destructors hang off a dynamic
+// key, and a dyld cache built by CoreSimulator frees the storage they run on through static keys
+// (tests/arm64/tsdorder.c). Slots 0-9 are the reserved shared ones.
 void GuestThread::run_guest_tsd_destructors() {
     open_fault_signals();  // after libpthread's thread exit blocked every signal
-    for (int pass = 0; pass < 4; pass++) {
-        bool any = false;
-        for (int k = 10; k < kGuestTsdSlots; k++) {
-            const u64 v = tsd[k], d = g_key_dtor[k].load(std::memory_order_relaxed);
-            if (!v || !d) continue;
-            tsd[k] = 0;
-            any = true;
-            call(d, {v});
+    constexpr int kFirstDynamic = 256;  // libpthread's __pthread_tsd_start
+    const auto run = [this](int lo, int hi) {
+        for (int pass = 0; pass < 4; pass++) {
+            bool any = false;
+            for (int k = lo; k < hi; k++) {
+                const u64 v = tsd[k], d = g_key_dtor[k].load(std::memory_order_relaxed);
+                if (!v || !d) continue;
+                tsd[k] = 0;
+                any = true;
+                call(d, {v});
+            }
+            if (!any) break;
         }
-        if (!any) break;
-    }
+    };
+    run(kFirstDynamic, kGuestTsdSlots);
+    run(10, kFirstDynamic);
 }
 
 static void destroy_guest_thread(void *p) {
@@ -135,13 +143,17 @@ static void count_start() {
                 dirty = false;
                 std::unordered_map<u64, u32> all = base;
                 for (auto &[pc, h] : mine) all[pc] += h;
-                const std::string tmp = path + ".tmp." + std::to_string(getpid());
-                FILE *f = fopen(tmp.c_str(), "wb");
-                if (!f) continue;
+                const std::string tmp = unique_tmp_path(path);
+                int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+                if (wfd < 0) continue;
+                FILE *f = fdopen(wfd, "wb");
+                if (!f) { close(wfd); unlink(tmp.c_str()); continue; }
                 char h[16]{}; memcpy(h, "A64CNT1", 8); const u64 n = all.size(); memcpy(h + 8, &n, 8);
-                fwrite(h, 1, 16, f);
-                for (auto &[pc, k] : all) { u64 e[2]{pc, k}; fwrite(e, 1, 16, f); }
-                if (fclose(f) != 0 || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
+                bool ok = fwrite(h, 1, 16, f) == 16;
+                for (auto &[pc, k] : all) { u64 e[2]{pc, k}; if (fwrite(e, 1, 16, f) != 16) { ok = false; break; } }
+                const bool flushed = fflush(f) == 0;
+                const bool closed = fclose(f) == 0;
+                if (!ok || !flushed || !closed || rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
             }
         }).detach();
         pthread_sigmask(SIG_SETMASK, &old, nullptr);
@@ -679,7 +691,29 @@ static bool code_unmapped(u64 a) {
     unsigned char v;
     return mincore(reinterpret_cast<void *>(a & GuestThread::kTbi & ~0xfffull), 1, &v) != 0 && errno == ENOMEM;
 }
+// The thread that translates in the background (start_background_translation) reads code that the guest may unmap at any
+// moment: each page once per translation, in one piece, by a system call that fails instead of faulting. An execute-only page
+// is left to the guest's own threads.
+static thread_local struct CodeCopy {
+    u32 used = 0, next = 0;
+    struct { u64 page; bool readable; uint32_t words[1024]; } at[4];
+} *t_code_copy __attribute__((tls_model("initial-exec"))) = nullptr;
+static std::optional<uint32_t> copied_code_word(CodeCopy &c, u64 a) {
+    const u64 p = (a & GuestThread::kTbi) >> 12;
+    u32 i = 0;
+    while (i < c.used && c.at[i].page != p) i++;
+    if (i == c.used) {
+        if (c.used < 4) c.used++;
+        else i = c.next++ % 4;
+        iovec l{c.at[i].words, 4096}, r{reinterpret_cast<void *>(p << 12), 4096};
+        c.at[i].page = p;
+        c.at[i].readable = process_vm_readv(getpid(), &l, 1, &r, 1, 0) == 4096;
+    }
+    if (!c.at[i].readable) return std::nullopt;
+    return c.at[i].words[(a & 0xfff) / 4];
+}
 std::optional<uint32_t> guest_code_word(u64 a) {
+    if (__builtin_expect(t_code_copy != nullptr, 0)) return copied_code_word(*t_code_copy, a);
     const u64 p = (a & GuestThread::kTbi) >> 12;
     if (__builtin_expect(p != t_code_page, 0)) {
         uint32_t w;
@@ -706,6 +740,10 @@ struct Forward final : Dynarmic::A64::UserCallbacks {
         if (__builtin_expect((a & GuestThread::kTbi) == dbg_notifier(), 0) && a) return 0xD65F03C0u;
         if (auto w = swiftconf_read_code(a)) return w;
         if (auto w = dyld_scan_read_code(a)) return w;
+        if (auto w = objc_hfa_read_code(a)) return w;
+        if (auto w = objc_tls_read_code(a)) return w;
+        if (auto w = return_patch_read_code(a)) return w;
+        if (auto w = audio_read_code(a)) return w;
         if (auto w = swifttype_read_code(a)) return w;
         if (auto w = swift_timebase_read_code(a)) return w;
         if (auto w = agdl_read_code(a)) return w;
@@ -717,6 +755,7 @@ struct Forward final : Dynarmic::A64::UserCallbacks {
             if (auto w = blwatch_read_code(a)) return w;
         return guest_code_word(a);
     }
+    void BackgroundCodeReadsBegin() override { t_code_copy->used = 0; }
     uint8_t MemoryRead8(u64 a) override { return GuestThread::rd<uint8_t>(a); }
     uint16_t MemoryRead16(u64 a) override { return GuestThread::rd<uint16_t>(a); }
     uint32_t MemoryRead32(u64 a) override { return GuestThread::rd<uint32_t>(a); }
@@ -733,12 +772,12 @@ struct Forward final : Dynarmic::A64::UserCallbacks {
         if (v < lo || v >= hi) return std::nullopt;
         return v;
     }
-    Dynarmic::A64::Vector MemoryRead128(u64 a) override { return GuestThread::rd<Dynarmic::A64::Vector>(a); }
+    Dynarmic::A64::Vector MemoryRead128(u64 a) override { return GuestThread::rd16(a); }
     void MemoryWrite8(u64 a, uint8_t v) override { GuestThread::wr(a, v); }
     void MemoryWrite16(u64 a, uint16_t v) override { GuestThread::wr(a, v); }
     void MemoryWrite32(u64 a, uint32_t v) override { GuestThread::wr(a, v); }
     void MemoryWrite64(u64 a, u64 v) override { GuestThread::wr(a, v); }
-    void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { GuestThread::wr(a, v); }
+    void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { GuestThread::wr16(a, v); }
     bool MemoryWriteExclusive8(u64 a, uint8_t v, uint8_t e) override { return T().MemoryWriteExclusive8(a, v, e); }
     bool MemoryWriteExclusive16(u64 a, uint16_t v, uint16_t e) override { return T().MemoryWriteExclusive16(a, v, e); }
     bool MemoryWriteExclusive32(u64 a, uint32_t v, uint32_t e) override { return T().MemoryWriteExclusive32(a, v, e); }
@@ -828,6 +867,36 @@ static void host_call_stubs() {
 }
 
 static Dynarmic::A64::Jit::SharedCode *g_shared_code;  // for memlog from host threads (never freed)
+// Translate 4: background translation: an app's own code is not in the image, and its main thread translated it while the app
+// opened (about a sixth of its time there). Now a thread of libarm64jit's translates what has run X86SIM_A64_INTERP times, and
+// the guest's threads interpret it until it is ready. X86SIM_A64_BACKGROUND=N: from the Nth block a process translates on, so
+// that small programs start no thread (default 64; 0: off).
+static std::weak_ptr<Dynarmic::A64::Jit::SharedCode> g_background_shared;
+static bool start_background_translation() {
+    sigset_t all, old;  // not a Darling thread: no signals (as jitcache.cpp's saver)
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    bool ok = true;
+    try {
+        std::thread([sc = g_background_shared.lock()] {
+            g_non_darling_thread = true;
+            prctl(PR_SET_NAME, "a64:translate");
+            auto copy = std::make_unique<CodeCopy>();
+            t_code_copy = copy.get();
+            Dynarmic::A64::UserConfig c{};
+            c.callbacks = reinterpret_cast<Forward *>(fixed_data().callbacks);
+            Dynarmic::A64::Jit(c, sc).TranslateInBackground();
+            t_code_copy = nullptr;
+        }).detach();
+    } catch (const std::system_error &) {
+        ok = false;
+    }
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    return ok;
+}
+void stop_background_translation() {
+    if (g_shared_code) Dynarmic::A64::Jit::StopBackgroundTranslation(*g_shared_code);
+}
 static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64::UserConfig &thread_cfg) {
     static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> code = [&] {
         static_assert(sizeof(Forward) <= sizeof(FixedData::callbacks));
@@ -835,6 +904,11 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
         c.callbacks = new (fixed_data().callbacks) Forward;
         c.shared_translations = true;
         c.tpidr_el0 = nullptr; c.tpidrro_el0 = nullptr;
+        const size_t after = getenv("X86SIM_A64_BACKGROUND") ? strtoul(getenv("X86SIM_A64_BACKGROUND"), nullptr, 10) : 64;
+        if (after && !getenv("X86SIM_A64_AOT_BUILD") && !getenv("X86SIM_A64_AOT_JOB")) {
+            c.start_background_translation = start_background_translation;
+            c.background_translation_after = after - 1;
+        }
         // Shared BlockLinking uses atomic 8-byte patch heads (see EmitSharedPatchSite). Required for
         // boot-to-home: with linking off, SpringBoard livelocks in the dispatcher (billions of
         // lookups, idle black). X86SIM_A64_LINK=0 disables linking for experiments.
@@ -844,9 +918,8 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
         if (getenv("X86SIM_A64_LINK") && atoi(getenv("X86SIM_A64_LINK")) == 0) {
             c.optimizations &= ~Dynarmic::OptimizationFlag::BlockLinking;
         }
-        // Speed 25: a pop checks the shared invalidate generation (A64JitState::rsb_gen): after another thread's
-        // Invalidate/ClearCache this thread's entries are dropped and the return goes through FastDispatch. On by default
-        // (X86SIM_A64_RSB=0: off, experiments only; code-shaping: PushRSB and the pop terminal are in the image).
+        // Perf 23: guest calls and returns are host calls and returns, on by default (X86SIM_A64_RSB=0: off, experiments
+        // only; code-shaping: calls and returns are in the image).
         if (getenv("X86SIM_A64_RSB") && atoi(getenv("X86SIM_A64_RSB")) == 0) {
             c.optimizations &= ~Dynarmic::OptimizationFlag::ReturnStackBuffer;
         }
@@ -887,6 +960,7 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
         host_call_stubs();
         auto sc = Dynarmic::A64::Jit::MakeSharedCode(c);
         jitcache_set_shared(sc);
+        g_background_shared = sc;
         g_shared_code = sc.get();
         jitcache_try_load(*sc);
         return sc;
@@ -896,6 +970,20 @@ static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmi
 
 bool memcheck() {
     static const bool v = getenv("X86SIM_A64_MEMCHECK") && atoi(getenv("X86SIM_A64_MEMCHECK")) == 1;
+    return v;
+}
+
+// A host without usable AVX and FMA (an old CPU, or a VM whose CPU model hides them) has no fused multiply-add, and
+// dynarmic calls its software one for every fmadd / fmla / frecps / frsqrts, which CoreGraphics and CoreAnimation's
+// software renderer do per pixel. There they are translated as a multiply and an add (Unsafe_UnfuseFMA): rounded twice,
+// so the last bit of a result can differ from Apple's. Hosts with both never take this path.
+// X86SIM_A64_EXACT_FMA=1 keeps the exact software one. The choice is in the cache key (host_feature_hash).
+bool unfused_fma() {
+    static const bool v = [] {
+        constexpr u64 kAvxFma = 1ull << 3 | 1ull << 14;  // dynarmic's HostFeature::AVX | FMA (host_feature.h)
+        const char *e = getenv("X86SIM_A64_EXACT_FMA");
+        return (Dynarmic::A64::Jit::HostFeatures() & kAvxFma) != kAvxFma && !(e && atoi(e) == 1);
+    }();
     return v;
 }
 
@@ -957,14 +1045,15 @@ GuestThread::GuestThread() {
     c.link_import_stubs = !(getenv("X86SIM_A64_STUBLINK") && atoi(getenv("X86SIM_A64_STUBLINK")) == 0);
     // Perf 9: forward block links skip the halt check (X86SIM_A64_HALT_ALL=1: every link checks; code-shaping, debug only)
     c.halt_check_all_links = getenv("X86SIM_A64_HALT_ALL") && atoi(getenv("X86SIM_A64_HALT_ALL")) == 1;
-    // Perf 14: guest registers kept in r12/r13/r14/rbp across blocks (X86SIM_A64_PIN="32,0,8": NZCV, x0, x8; up to 4;
-    // "-1": none; code-shaping, so the image builder must use the same)
+    // Perf 14: guest registers kept in host registers across blocks (X86SIM_A64_PIN: a list, 31 is SP, "-1": none; which host
+    // registers they get, and how many there can be, is dynarmic's PinnedRegisters; code-shaping, so the image builder must use
+    // the same)
     {
         const char *pin = getenv("X86SIM_A64_PIN");
-        if (!pin) pin = "32,0,8";  // NZCV (32), then the most loaded/stored guest registers in a cold Settings launch
-        int i = 0;
-        for (const char *q = pin; *q && i < 4;) {
-            c.pinned_regs[i++] = (int8_t)atoi(q);
+        // the ones that save most over the blocks a phone runs while it boots, opens five apps and scrolls, by exact counts
+        if (!pin) pin = "31,0,8,19,1,30,20,9,10";
+        for (const char *q = pin; *q;) {
+            c.pinned_regs.Add(atoi(q));
             while (*q && *q != ',') q++;
             if (*q == ',') q++;
         }
@@ -973,7 +1062,13 @@ GuestThread::GuestThread() {
     if (stub_fixed_address("/usr/lib/system/libsystem_kernel.dylib")) {
         c.persist_svc_lo = kStubBase;
         c.persist_svc_hi = kStubBase + 3 * kStubSlot;
+        c.no_flags_returned[0] = {kStubBase, kStubBase + 3 * kStubSlot};
     }
+    // Perf 25: the code that was checked for functions which return the flags of a compare that they branched on: these stub
+    // dylibs, the dyld cache (placed files start at 0x2ac000000) and dyld_sim. Not an app's or its frameworks': Dart has one.
+    // A new runtime's cache and dyld_sim are checked by core/src/flagscan.rs.
+    c.no_flags_returned[1] = {0x180000000ull, 0x2ac000000ull};
+    if (const Placement *p = placement_find("/usr/lib/dyld_sim")) c.no_flags_returned[2] = {p->addr, p->addr + p->slot};
     // #676: pointer authentication as an arm64 (not arm64e) process has it on Apple silicon (tests/arm64/pauth.c on
     // an M1): the IA/IB/DA/DB keys are off, so PAC*/AUT* leave the pointer unchanged and RETAA, BRAA, BLRAA, LDRAA act
     // as their plain forms; XPAC* strip bits 47 and up (XPACD keeps the top byte: data addresses ignore it); PACGA
@@ -987,6 +1082,10 @@ GuestThread::GuestThread() {
     }();
     c.ptrauth_generic_key = pacga_key;
     native_objc_configure_jit(c);
+    if (unfused_fma()) {
+        c.unsafe_optimizations = true;
+        c.optimizations |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA;
+    }
     // Per-thread caches (X86SIM_A64_SHARED=0): a full cache is cleared, which also drops its block metadata (in
     // glibc malloc, ~3x the code). 16 MB bounds a thread at ~60 MB.
     c.code_cache_size = (getenv("X86SIM_A64_CODECACHE_MB") ? atoi(getenv("X86SIM_A64_CODECACHE_MB")) : 16) << 20;
@@ -1031,7 +1130,7 @@ void GuestThread::ensure_stack(u64 requested) {
 // destroying it could assert) and the thread gets a fresh one for whatever guest code still runs on it (TSD
 // destructors at thread exit).
 void GuestThread::reset_after_unwind() {
-    depth = 0; done = nullptr; in_thunk = -1; native = false;
+    depth = 0; done = nullptr; in_thunk = -1; native = false; sig_frame = nullptr;
     (void)jit.release();
     jit = make_jit(cfg);
     st = jit->GetStatePointers();
@@ -1115,13 +1214,13 @@ static void profile_tick() {
     Dynarmic::A64::Jit::SharedStats st{};
     if (shared_translations() && g_shared_code) st = Dynarmic::A64::Jit::GetSharedStats(*g_shared_code);
     logf("profile: wall %.1fs cpu %.1fs translate %.1fs (cpu %.1fs, lock wait %.1fs) blocks %llu insns %llu code %.1f MB lookups %llu threads %d"
-         " | getblock %llu thunk %llu l0 %llu probe %llu lf %llu | fastmem faults %llu checked %llu | interp blocks %llu insns %llu unsupported %llu",
+         " | getblock %llu thunk %llu l0 %llu probe %llu lf %llu | fastmem faults %llu checked %llu | interp blocks %llu insns %llu unsupported %llu | background blocks %llu %.2fs",
          (now - start) / 1e9, c.tv_sec + c.tv_nsec / 1e9, st.translate_ns / 1e9, st.translate_cpu_ns / 1e9, st.translate_lock_ns / 1e9, (unsigned long long)st.blocks,
          (unsigned long long)st.guest_instructions, st.code_bytes / 1048576.0, (unsigned long long)st.lookups, g_live_threads.load(),
          (unsigned long long)st.getblock, (unsigned long long)st.thunk, (unsigned long long)st.l0_hits,
          (unsigned long long)st.probe_hits, (unsigned long long)st.lf_hits, (unsigned long long)st.fastmem_faults,
          (unsigned long long)st.checked_retranslations, (unsigned long long)st.interp_blocks, (unsigned long long)st.interp_insns,
-         (unsigned long long)st.interp_unsupported);
+         (unsigned long long)st.interp_unsupported, (unsigned long long)st.background_blocks, st.background_ns / 1e9);
     if (const std::string bc = Dynarmic::A64::Jit::BlockCountHistogram(); !bc.empty()) logf("profile: %s", bc.c_str());
     std::string top;
     for (const auto &[n, pc] : Dynarmic::A64::Jit::TopThunkTargets(12)) {
@@ -1209,6 +1308,9 @@ void GuestThread::CallSVC(uint32_t swi) {
     if (swi == kSwiftConfVerifySvc) { swiftconf_verify(*this); return; }
     if (swi == kDyldScanSvcA || swi == kDyldScanSvcB) { dyld_scan_step(*this, swi == kDyldScanSvcB); return; }
     if (swi == kDyldFindSvc) { dyld_find_step(*this); return; }
+    if (swi == kObjcHfaSvc) { objc_hfa_step(*this); return; }
+    if (swi == kAudioEntrySvc) { audio_entry_step(*this, pc0 - 4); return; }
+    if (swi == kAudioRegSvc) { audio_register_step(*this); return; }
     if (swi == kSwiftTypeSvc) { swifttype_step(*this); return; }
     if (swi == kAstcSvc) { astc_step(*this); return; }
     if (swi == kLzfseSvcA || swi == kLzfseSvcB) { lzfse_step(*this, swi == kLzfseSvcB); return; }
@@ -1642,7 +1744,7 @@ void GuestThread::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
 
 u64 GuestThread::GetCNTPCT() {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    const u64 ns = ts.tv_sec * 1000000000ull + ts.tv_nsec;
+    const u64 ns = clock_counter(ts.tv_sec * 1000000000ull + ts.tv_nsec);
     return timebase_apple() ? tb_ns_to_ticks(ns) : ns;
 }
 
@@ -1674,6 +1776,14 @@ __attribute__((constructor)) static void fatal_terminate_handler() {
     });
 }
 thread_local bool g_non_darling_thread = false;
+bool patch_report() {
+    static const bool on = getenv("X86SIM_A64_PATCHES") && atoi(getenv("X86SIM_A64_PATCHES")) == 1;
+    return on;
+}
+bool patch_found(const char *what, bool found) {
+    if (!found || patch_report()) logf("patch %s: %s", what, found ? "found" : "not found in this runtime; not used");
+    return found;
+}
 void logf(const char *fmt, ...) {
     char buf[1024];
     va_list ap; va_start(ap, fmt);

@@ -3,6 +3,7 @@
 //! with a rename (the running copy keeps working: its file stays open). The next start runs the new version; AppRun
 //! copies its payload into the data dir once per version, so phones and data carry over.
 //! Uses curl (a required program, see setup::checks) so the launcher needs no HTTP or TLS crates.
+use crate::key;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -274,6 +275,41 @@ pub fn restart_note() -> Option<String> {
             if names.len() == 1 { "it" } else { "them" }
         )
     })
+}
+
+/// After an update: the iOS versions that have a pre-translated image, but none for the translator of the release in
+/// `app`, with the command that builds it. Nothing else does before the new version's first phones start: a boot's
+/// upkeep comes after the boot, and the hub's automatic runs wait for an open page or are off.
+pub fn image_note(app: &Path) -> Option<String> {
+    // unpacked, not mounted: with APPIMAGE_EXTRACT_AND_RUN set (hosts without FUSE) the AppImage's runtime starts the
+    // new version instead of answering --appimage-mount
+    let tmp = crate::dev::tempdir(&crate::aot::scratch(), "update-translator").ok()?;
+    let so = Path::new("usr/share/x86sim/darling").join(key::TRANSLATOR);
+    Command::new(app)
+        .arg("--appimage-extract")
+        .arg(&so)
+        .current_dir(&tmp.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    let new = key::read_facts(&tmp.0.join("squashfs-root").join(so));
+    let codegen = new.codegen?;
+    let mut seen = std::collections::HashSet::new();
+    let cmds: Vec<String> = crate::instance::list()
+        .into_iter()
+        .filter(|i| seen.insert(i.runtime_root.clone()))
+        .filter_map(|i| {
+            let jc = crate::sim::jc_for(&i.runtime_root);
+            let uuid = crate::dyldcache::Cache::open(&i.runtime_root).ok()?.uuid_hex();
+            let build = key::build_id(&jc.join("placement.txt"));
+            let image = |codegen| jc.join(key::image_name(&uuid, build & !0xffff | codegen)).is_file();
+            let fits = new.key_scheme == Some(key::KEY_SCHEME) && image(codegen);
+            (image(build & 0xffff) && !fits).then(|| format!("\n{} ({}): x86sim aot --device {} update", i.ios, i.build, i.id))
+        })
+        .collect();
+    (!cmds.is_empty()).then(|| format!("the new version has no pre-translated image yet: until it is built, every program in its phones is translated live at its first start, which is slow. Build it before you start them:{}", cmds.concat()))
 }
 
 /// Why a running device should be restarted after an update, from the program its boot (crate::boot, which lives as

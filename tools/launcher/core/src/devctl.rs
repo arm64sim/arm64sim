@@ -223,7 +223,7 @@ struct Ctx<'a, 'b> {
 
 impl Ctx<'_, '_> {
     fn data(&self) -> PathBuf {
-        self.dev.join("data")
+        crate::devlife::data(&self.dev)
     }
 
     fn out(&mut self, s: &str) {
@@ -533,13 +533,30 @@ impl Ctx<'_, '_> {
     }
 
     fn timezone(&mut self, zone: Option<String>) -> Result<()> {
+        let known = |z: &str| -> Result<()> {
+            let ok = !z.starts_with(['/', '-']) && !z.contains("..") && Path::new("/usr/share/zoneinfo").join(z).is_file();
+            anyhow::ensure!(ok, fail(2, format!("x86sim timezone: unknown zone {z:?} (an Olson name such as Europe/Paris, or host)")));
+            Ok(())
+        };
+        // a retail device takes its zone while it runs, at once, as from its Settings (host/openurl devctl.m)
+        if crate::retail::is_retail(&self.dev) {
+            self.need_running("timezone")?;
+            let mut kw = json!({});
+            if let Some(z) = zone {
+                let z = if z == "host" { host_zone() } else { z };
+                known(&z)?;
+                kw["zone"] = json!(z);
+            }
+            let r = self.helper("timezone", kw)?;
+            self.out(r["zone"].as_str().unwrap_or(""));
+            return Ok(());
+        }
         let f = self.dev.join("timezone");
         if let Some(z) = zone {
             if z == "host" {
                 let _ = std::fs::remove_file(&f);
             } else {
-                let known = !z.starts_with(['/', '-']) && !z.contains("..") && Path::new("/usr/share/zoneinfo").join(&z).is_file();
-                anyhow::ensure!(known, fail(2, format!("x86sim timezone: unknown zone {z:?} (an Olson name such as Europe/Paris, or host)")));
+                known(&z)?;
                 std::fs::write(&f, format!("{z}\n")).context("x86sim timezone")?;
             }
             if self.running() {
@@ -586,6 +603,13 @@ impl Ctx<'_, '_> {
     }
 
     fn erase(&mut self, force: bool) -> Result<()> {
+        if crate::retail::is_retail(&self.dev) {
+            let dev = self.dev.clone();
+            let _lock = crate::devlife::Lifecycle::take(&dev, "erase")?;
+            crate::retail::copies::erase(&dev).context("x86sim erase")?;
+            self.out(&format!("erased {} (its next boot is a first boot; its UDID and hardware identity stay)", dev.display()));
+            return Ok(());
+        }
         self.own_phone("erase")?;
         anyhow::ensure!(!is_default(&self.dev) || force, "x86sim erase: this is the main device (var/device-a64); add --force to erase it anyway");
         let dev = self.dev.clone();
@@ -599,8 +623,8 @@ impl Ctx<'_, '_> {
         }
         let _ = std::fs::remove_dir_all(dev.join("LaunchDaemons"));
         crate::devlife::regenerate(&dev, &repo_root()).context("x86sim")?;
-        // the pre-translated code of apps that were only on this device stays in the AOT image until the next install's
-        // transaction drops it (crate::appcache): an erase writes no new image
+        // the pre-translated code of apps that were only on this device stays in the AOT image until the next update or
+        // install's transaction drops it (crate::appcache): an erase writes no new image
         self.out(&format!("erased {} (its next boot is a first boot)", dev.display()));
         Ok(())
     }
@@ -616,8 +640,18 @@ impl Ctx<'_, '_> {
     }
 
     fn clone_to(&mut self, name: &str) -> Result<()> {
-        self.own_phone("clone")?;
         let dev = self.dev.clone();
+        if crate::retail::is_retail(&dev) {
+            let slug = crate::devlife::slug(name);
+            anyhow::ensure!(!slug.is_empty(), fail(2, "x86sim clone: give the new device a name"));
+            let _lock = crate::devlife::Lifecycle::take(&dev, "clone")?;
+            let new = crate::devlife::realpath(&repo_root().join("var")).join(format!("device-a64-{slug}"));
+            crate::retail::copies::copy(&dev, &new).context("x86sim clone")?;
+            std::fs::write(new.join("name"), format!("{name}\n")).context("x86sim clone")?;
+            self.out(&new.display().to_string());
+            return Ok(());
+        }
+        self.own_phone("clone")?;
         // as simctl clone: not a device its runtime refuses (CoreSimulator's "unavailable")
         if let Some(why) = crate::sim::device_unavailable(&dev) {
             anyhow::bail!("{} is unavailable: {why}", dev.file_name().unwrap_or_default().to_string_lossy());
@@ -666,8 +700,10 @@ impl Ctx<'_, '_> {
         }
         if let Some((path, txt)) = &crash {
             let ps = path.display().to_string();
-            let pid = ps.rsplit('.').nth(1).unwrap_or("");
-            self.out(&format!("\n== crash of {exe} pid {pid}, {} (translator log {ps})", crate::capture::local_time(crate::fsx::mtime_secs(path).unwrap_or(0.0))));
+            // (a translator log is <exe>.<pid>.log; ikernel's crash line names the pid)
+            let pid = if crate::retail::is_retail(&dev) { crash_pid(txt) } else { ps.rsplit('.').nth(1).unwrap_or("") };
+            let from = if crate::retail::is_retail(&dev) { "ikernel's log" } else { "translator log" };
+            self.out(&format!("\n== crash of {exe} pid {pid}, {} ({from} {ps})", crate::capture::local_time(crate::fsx::mtime_secs(path).unwrap_or(0.0))));
             let mut sym = Symbolizer::new(&repo_root().join("runtimes").join(crate::devlife::runtime_dir(&dev)).join("RuntimeRoot"));
             let start = txt[..crash_at(txt).unwrap_or(0)].rfind('\n').map_or(0, |i| i + 1);
             for l in txt[start..].lines().take(80) {
@@ -698,7 +734,7 @@ impl Ctx<'_, '_> {
                 None => self.out(&format!("\n== no translator log for {exe} (this boot or the last)")),
             }
         }
-        let mut logs: Vec<PathBuf> = logs_of(&[dev.join("data/var/log")], &format!("oslog.{exe}"));
+        let mut logs: Vec<PathBuf> = logs_of(&[crate::devlife::data(&dev).join("var/log")], &format!("oslog.{exe}"));
         logs.sort_by_key(|p| crate::fsx::mtime(p));
         if relaunch {
             self.need_running("logs --relaunch")?;
@@ -844,7 +880,7 @@ pub fn is_default(dev: &Path) -> bool {
 pub fn app_bundle(dev: &Path, bid: &str) -> Option<(PathBuf, String)> {
     let rr = repo_root().join("runtimes").join(crate::devlife::runtime_dir(dev)).join("RuntimeRoot");
     let ls = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
-    let installed = ls(dev.join("data/Containers/Bundle/Application")).flat_map(ls);
+    let installed = ls(crate::devlife::installed_apps(dev)).flat_map(ls);
     let apps = installed.chain(ls(rr.join("Applications"))).chain(ls(rr.join("System/Library/CoreServices")));
     apps.filter(|p| p.extension().is_some_and(|x| x == "app") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).find_map(|app| {
         let info = crate::mksimdevice::read_dict(&app.join("Info.plist"))?;
@@ -894,6 +930,10 @@ fn translator_dirs(dev: &Path) -> Vec<PathBuf> {
 
 /// The newest translator log of `exe` that records a crash
 fn last_crash(dev: &Path, exe: &str) -> Option<(PathBuf, String)> {
+    if crate::retail::is_retail(dev) {
+        let log = crate::instance::load(dev).state_dir.join("ikernel.log");
+        return retail_crash(&String::from_utf8_lossy(&std::fs::read(&log).ok()?), exe).map(|(_, t)| (log, t));
+    }
     newest_first(logs_of(&translator_dirs(dev), exe)).into_iter().find_map(|p| {
         let txt = String::from_utf8_lossy(&std::fs::read(&p).ok()?).into_owned();
         crash_at(&txt).map(|_| (p, txt))
@@ -940,15 +980,44 @@ fn last_abort(dev: &Path, exe: &str) -> Option<(PathBuf, String)> {
     })
 }
 
+/// A retail device's newest crash of `exe` this boot, from ikernel's log: its line ("ikernel: guest <why> (<path> pid N):
+/// signal ..." or "ikernel: abort_with_payload (pid N <path>) ...") and the indented ones after it (registers, frames,
+/// the process's last messages), with the crash line's byte offset in the log
+fn retail_crash(log: &str, exe: &str) -> Option<(usize, String)> {
+    let (a, b) = (format!("/{exe} pid "), format!("/{exe}) namespace"));
+    let mut off = 0;
+    let lines: Vec<(usize, &str)> = log
+        .split_inclusive('\n')
+        .map(|l| {
+            off += l.len();
+            (off - l.len(), l.trim_end_matches('\n'))
+        })
+        .collect();
+    let at = lines.iter().rposition(|(_, l)| l.starts_with("ikernel: ") && (l.contains(&a) || l.contains(&b)) && (l.starts_with("ikernel: guest ") || l.starts_with("ikernel: abort_with")))?;
+    let n = lines[at + 1..].iter().take_while(|(_, l)| l.starts_with(' ')).count();
+    Some((lines[at].0, lines[at..=at + n].iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n")))
+}
+
+/// The pid an ikernel crash line names ("(<path> pid N)" or "(pid N <path>)")
+fn crash_pid(txt: &str) -> &str {
+    txt.split("pid ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or("")
+}
+
 /// The newest crash record of app `bid`: the translator's log of its newest run that crashed, else Apple's newest
 /// report. A different one after an action: the app crashed meanwhile (x86sim flow)
 pub fn crash_mark(dev: &Path, bid: &str) -> Option<PathBuf> {
     let (_, exe) = app_bundle(dev, bid)?;
+    // a retail device's crashes are all in ikernel's log: its line's pid and offset tell one from the next
+    if crate::retail::is_retail(dev) {
+        let log = crate::instance::load(dev).state_dir.join("ikernel.log");
+        let (at, t) = retail_crash(&String::from_utf8_lossy(&std::fs::read(&log).ok()?), &exe)?;
+        return Some(log.with_file_name(format!("ikernel.log#pid{}@{at}", crash_pid(&t))));
+    }
     last_crash(dev, &exe).map(|(p, _)| p).or_else(|| apple_reports(dev, &exe).pop())
 }
 
 fn apple_reports(dev: &Path, exe: &str) -> Vec<PathBuf> {
-    let d = dev.join("data/Library/Logs");
+    let d = crate::devlife::data(dev).join("Library/Logs");
     let mut out: Vec<PathBuf> = [("DiagnosticReports", ".ips"), ("DiagnosticReports", ".crash"), ("CrashReporter", "")]
         .iter()
         .flat_map(|(dir, sfx)| std::fs::read_dir(d.join(dir)).into_iter().flatten().flatten().filter(move |e| e.file_name().to_str().is_some_and(|n| n.starts_with(exe) && n.ends_with(sfx))))
@@ -1037,6 +1106,21 @@ fn frame_parts(l: &str) -> Option<(&str, &str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retail_crash_is_the_newest_block_of_the_executable() {
+        let log = "ikernel: guest breakpoint (brk) (/a/Tiny.app/Tiny pid 7): signal 5 code 1\n  x0  0\n  frame  0 0x1\nikernel: other\n\
+                   ikernel: abort_with_payload (pid 9 /a/Tiny.app/Tiny) namespace 13 code 0x4: why\n  frame  0 0x2\nikernel: guest process ends on signal 6\n\
+                   ikernel: guest breakpoint (brk) (/b/Other pid 11): signal 5\n  x0  0\n";
+        let (at, t) = super::retail_crash(log, "Tiny").unwrap();
+        assert_eq!(t, "ikernel: abort_with_payload (pid 9 /a/Tiny.app/Tiny) namespace 13 code 0x4: why\n  frame  0 0x2");
+        assert!(log[at..].starts_with("ikernel: abort_with_payload (pid 9 "));
+        assert!(super::retail_crash(log, "Nope").is_none());
+        // a crash mark changes with the next crash (x86sim flow compares them)
+        let first = super::retail_crash(&log[..at], "Tiny").unwrap();
+        assert_eq!((super::crash_pid(&first.1), super::crash_pid(&t)), ("7", "9"));
+        assert_ne!(first.0, at);
+    }
+
     #[test]
     fn host_clipboard_needs_a_display() {
         let all = |_: &str| true;

@@ -82,8 +82,11 @@ pub fn probe_socket(sock: &Path, timeout: Duration) -> InputState {
 /// The phone's input. An indigohid from before `ping` (a phone booted by an older install) leaves the probe
 /// unanswered; its log then tells whether SimulatorHID registered.
 pub fn input(inst: &Instance) -> InputState {
-    if let crate::applesim::Hid::None(why) = chosen_hid(&inst.dir, &inst.platform, &inst.runtime_root) {
-        return InputState::None(why);
+    // (a retail device's input is iDroid's panel link behind the same socket, not a SimulatorHID)
+    if inst.retail.is_none() {
+        if let crate::applesim::Hid::None(why) = chosen_hid(&inst.dir, &inst.platform, &inst.runtime_root) {
+            return InputState::None(why);
+        }
     }
     let st = probe_socket(&inst.sock, Duration::from_secs(2));
     if let InputState::Down(why) = &st {
@@ -169,6 +172,22 @@ pub fn icons_answer(inst: &Instance, max: Duration) -> bool {
     }
 }
 
+/// Whether an iPhone's or iPad's home screen is what is on screen, as a snapshot tells it: unlocked, no app in front
+/// (nor one too busy to say so, nor in an iPad's window), an icon with a name that nothing covers. SpringBoard's tree
+/// alone does not say: it lists the icons under an app too. Up to 2 s for each process's answer. Turns accessibility on,
+/// as icons_answer does.
+pub fn at_home(inst: &Instance) -> bool {
+    inst.platform == "ios" && crate::ax::snapshot(inst, crate::ax::SnapOpts { timeout_ms: 2000, probe: true, ..Default::default() }).is_ok_and(|s| shows_home(&s))
+}
+
+fn shows_home(s: &crate::ax::Snapshot) -> bool {
+    !s.locked
+        && s.front.iter().all(|b| b == "com.apple.springboard")
+        && s.busy_apps.is_empty()
+        && !s.elements.iter().any(|e| e.layer == "window")
+        && s.elements.iter().any(|e| e.layer == "home" && e.role == "icon" && !e.covered && e.label.as_deref().is_some_and(|l| !l.is_empty()))
+}
+
 /// SpringBoard's home screen icons that have a name in a simax `tree` answer
 fn labelled_icons(v: &serde_json::Value) -> usize {
     v["elements"]
@@ -250,6 +269,23 @@ mod tests {
         let after = serde_json::json!({"elements": [{"role": "icon", "class": "SBIconView", "label": "Safari"}, {"role": "icon", "class": "SBFolderIconView", "label": ""}]});
         assert_eq!(labelled_icons(&after), 1);
         assert_eq!(labelled_icons(&serde_json::json!({"error": "busy"})), 0);
+    }
+
+    #[test]
+    fn home_is_what_shows() {
+        let icon = crate::ax::El { role: "icon".into(), label: Some("Safari".into()), layer: "home".into(), ..Default::default() };
+        let home = crate::ax::Snapshot { front: vec!["com.apple.springboard".into()], elements: vec![icon.clone()], ..Default::default() };
+        assert!(shows_home(&home));
+        assert!(!shows_home(&crate::ax::Snapshot { locked: true, ..home.clone() }));
+        assert!(!shows_home(&crate::ax::Snapshot { front: vec!["com.apple.Preferences".into()], ..home.clone() }));
+        // an iPad's app that is too busy to answer, the dock beside it; its window
+        assert!(!shows_home(&crate::ax::Snapshot { busy_apps: vec!["com.apple.Preferences".into()], ..home.clone() }));
+        let chrome = crate::ax::El { layer: "window".into(), ..Default::default() };
+        assert!(!shows_home(&crate::ax::Snapshot { elements: vec![icon.clone(), chrome], ..home.clone() }));
+        // an app opening over the home screen: the dock's icon is still listed, covered
+        assert!(!shows_home(&crate::ax::Snapshot { elements: vec![crate::ax::El { covered: true, ..icon.clone() }], ..home.clone() }));
+        // SpringBoard before its accessibility bundles
+        assert!(!shows_home(&crate::ax::Snapshot { elements: vec![crate::ax::El { label: None, ..icon }], ..home }));
     }
 
     #[test]

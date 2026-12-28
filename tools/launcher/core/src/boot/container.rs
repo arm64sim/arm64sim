@@ -8,6 +8,8 @@
 //! reparented to the session's subreaper, with every daemon and app of the old boot under it. All of these run as the
 //! user: plain kill works where sudo is not available.
 use super::proc::{self, Proc, ProcId};
+use std::collections::HashMap;
+use std::os::unix::fs::DirEntryExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -36,12 +38,16 @@ pub(crate) fn recorded_server(prefix: &Path) -> Option<u32> {
 /// (a64testprefix) and every phone boot or stop killed them, mid-build, and once while one was starting that
 /// container, which left its darlingserver without .init.pid: every AOT build after it refused to start (2026-11-29).
 /// A launcher whose environment cannot be read (a setuid one) is matched as before.
+/// In nonroot and userns mode bin/darling is a script (darling-nonroot.sh, darling-userns.sh) that execs Darling's
+/// launcher by another path, so that one is known by its name. By the path alone it was there only while the script ran:
+/// a boot that saw the script took its end for the launcher's, and stopped a container that was still setting up its
+/// prefix.
 pub fn launchers(darling: &Path, dev: &Path, st: &Path, prefix: &Path) -> Vec<u32> {
     let (dev, st, darling) = (format!("{}/", dev.display()), format!("{}/", st.display()), darling.to_string_lossy());
     Proc::all()
         .filter(|p| {
             let argv = p.argv();
-            if !argv.iter().any(|a| *a == darling) {
+            if !argv.iter().any(|a| *a == darling) && p.comm() != "darling" {
                 return false;
             }
             if argv.iter().any(|a| a.contains(&dev) || a.contains(&st)) {
@@ -279,12 +285,32 @@ fn same_boot(owner: Option<&str>) -> bool {
     owner.is_none_or(|o| o.parse().is_ok_and(ProcId::alive))
 }
 
+/// The processes the passes of a boot's join (`join_loop`) found not to be the phone's: pid -> the inode of its /proc
+/// folder, and whether a second pass said the same. A host with other phones has thousands of them, and reading the
+/// environment of each in all 30 passes took 1-2 CPU s a boot. The inode tells a pid used again and comes with the
+/// listing of /proc; a start time (ProcId) takes a read of /proc/PID/stat, dearer than the environment.
+#[derive(Default)]
+struct Foreign(HashMap<u32, (u64, bool)>);
+
+impl Foreign {
+    /// Looked at in two passes: the first may meet a fork that has not run its program yet. (One that runs a program of
+    /// the phone's later still stays outside the scope; what it starts is a new process, and is looked at.)
+    fn settled(&self, pid: u32, ino: u64) -> bool {
+        self.0.get(&pid) == Some(&(ino, true))
+    }
+
+    fn add(&mut self, pid: u32, ino: u64) {
+        let again = self.0.get(&pid).is_some_and(|(i, _)| *i == ino);
+        self.0.insert(pid, (ino, again));
+    }
+}
+
 /// Moves this phone's processes that run outside its scope into it (the one this process runs in), so MemoryMax
 /// counts real guest RSS: its darlingserver (a first darling touch from elsewhere), its guests (SIMULATOR_UDID),
 /// Darling's loaders (__mldr_sockpath, A64_DPREFIX) and host helpers (DPREFIX). Every phone's processes have
 /// X86SIM_A64_*, and taking those pulled the other running phones into this scope (stopping this phone then killed
-/// them too). A process that ends during the scan is skipped (issue #122).
-pub fn join_scope(prefix: &Path, udid: &str) {
+/// them too). A process that ends during the scan is skipped (issue #122), and one `foreign` knows is not read again.
+fn join_scope(prefix: &Path, udid: &str, foreign: &mut Foreign) {
     let Some(cg) = Proc(std::process::id()).cgroup() else { return };
     let scope = Path::new("/sys/fs/cgroup").join(cg.trim_start_matches('/'));
     let procs = scope.join("cgroup.procs");
@@ -296,9 +322,14 @@ pub fn join_scope(prefix: &Path, udid: &str) {
     let joined: std::collections::HashSet<u32> = crate::oom::cgroup_pids(&scope).unwrap_or_default().into_iter().collect();
     let owner = std::env::var("A64_SCOPE_OWNER").ok();
     let server = recorded_server(prefix);
-    for p in Proc::all().filter(|p| !joined.contains(&p.0)) {
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(p) = e.file_name().to_str().and_then(|n| n.parse().ok()).map(Proc) else { continue };
+        if joined.contains(&p.0) || foreign.settled(p.0, e.ino()) {
+            continue;
+        }
         let mine = server.map_or_else(|| is_server(&p, prefix), |pid| pid == p.0) || p.has_env(want);
         if !mine {
+            foreign.add(p.0, e.ino());
             continue;
         }
         if !same_boot(owner.as_deref()) || (std::fs::write(&procs, p.0.to_string()).is_err() && std::fs::metadata(&procs).is_err()) {
@@ -326,7 +357,7 @@ pub fn inner() -> anyhow::Result<i32> {
     }
     let cmd = std::fs::read_to_string(var("A64_CMDFILE"))?;
     let udid = cmd.split("SIMULATOR_UDID=").nth(1).map(|r| r.chars().take_while(|c| c.is_ascii_hexdigit() || *c == '-').collect::<String>()).unwrap_or_default();
-    join_scope(Path::new(&var("DPREFIX")), &udid);
+    join_scope(Path::new(&var("DPREFIX")), &udid, &mut Foreign::default());
     let _ = proc::spawn_detached(Command::new(&me).args(["ctl", "boot", "join"]).env("A64_UDID", &udid).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()), false, false);
     let err = launcher(&var("A64_TIMEOUT"), &var("X86SIM_DARLING")).args(["shell", "sh", "-c", &cmd]).stdin(Stdio::null()).exec();
     Err(err.into())
@@ -355,6 +386,7 @@ pub fn join_loop() -> anyhow::Result<i32> {
     let prefix = std::path::PathBuf::from(std::env::var("DPREFIX").unwrap_or_default());
     let udid = std::env::var("A64_UDID").unwrap_or_default();
     let owner = std::env::var("A64_SCOPE_OWNER").ok();
+    let mut foreign = Foreign::default();
     for _ in 0..30 {
         std::thread::sleep(Duration::from_secs(3));
         // a stopped phone's loop ended only after its 90 s: it kept moving the next boot's processes into this
@@ -362,7 +394,7 @@ pub fn join_loop() -> anyhow::Result<i32> {
         if !same_boot(owner.as_deref()) || darlingserver(&prefix).is_none() {
             break;
         }
-        join_scope(&prefix, &udid);
+        join_scope(&prefix, &udid, &mut foreign);
     }
     Ok(0)
 }
@@ -413,6 +445,13 @@ mod tests {
         let builder = launcher(Some(&test), &s(&["shell", "env", "HOME=/Volumes/SystemRoot/x/a64home", "/x/aotbuilder"]));
         let noenv = launcher(None, &a64home);
         launcher(Some(&t.join("a64prefix-other")), &s(&["shell", "sh", "-c", &format!("cat {}/devices/other/sim.env", t.display())]));
+        // nonroot mode: the launcher the script at `darling` execs, by its own path
+        std::fs::create_dir_all(t.join("real")).unwrap();
+        let real = t.join("real/darling");
+        std::os::unix::fs::symlink("/bin/sh", &real).unwrap();
+        let nonroot = Command::new(&real).args(["-c", "while :; do sleep 0.2; done", "shell"]).arg(format!("{}/simhost.cmd", st.display())).env("DPREFIX", &phone).stdout(Stdio::null()).spawn().unwrap();
+        let p4 = nonroot.id();
+        kids.push(nonroot);
         std::thread::sleep(Duration::from_millis(300));
         let sorted = |mut v: Vec<u32>| {
             v.sort();
@@ -423,7 +462,8 @@ mod tests {
             let _ = k.kill();
             let _ = k.wait();
         }
-        assert_eq!(got.0, sorted(vec![p1, p2, p3, noenv]), "a phone's stop");
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!(got.0, sorted(vec![p1, p2, p3, p4, noenv]), "a phone's stop");
         assert_eq!(got.1, sorted(vec![builder, noenv]), "the test prefix");
     }
 
@@ -447,11 +487,26 @@ mod tests {
                 let _ = Command::new("sh").args(["-c", "sleep 0.003", "darlingserver-churn"]).status();
             }
         });
+        let mut foreign = Foreign::default();
         for _ in 0..100 {
-            join_scope(Path::new("/nonexistent-x86sim-test"), "");
+            join_scope(Path::new("/nonexistent-x86sim-test"), "", &mut foreign);
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         churn.join().unwrap();
+    }
+
+    /// a process is looked at in two passes, then not again; its pid used by another process is looked at again
+    #[test]
+    fn foreign_processes_are_looked_at_twice() {
+        let mut f = Foreign::default();
+        assert!(!f.settled(7, 100));
+        f.add(7, 100);
+        assert!(!f.settled(7, 100));
+        f.add(7, 100);
+        assert!(f.settled(7, 100));
+        assert!(!f.settled(7, 101));
+        f.add(7, 101);
+        assert!(!f.settled(7, 101));
     }
 
     /// a boot's disk cap: X86SIM_IO_BOOT_MAX when set (config.sh: 400M on a headless host, else off), never under the steady X86SIM_IO_MAX

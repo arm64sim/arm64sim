@@ -1,8 +1,6 @@
 // x86Sim: stand-in for CoreSimulator's SimFramebuffer.framework (arm64 simulator builds).
 // There is no host: one built-in display; every submitted frame is copied to
-// a shared-memory ring (see "frame output" below; cli/libexec/fbring.py) and, every 2 s, to $SIMFB_OUT (default
-// $HOME/framebuffer.bgra) as a 16-byte header {w, h, stride, seq}
-// followed by BGRA rows. API and semantics: see SimFramebuffer.h.
+// a shared-memory ring (see "frame output" below; its reader is core ring.rs). API and semantics: see SimFramebuffer.h.
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -94,7 +92,7 @@ static CFTypeID conn_type, display_type, swapchain_type;
 #define MAX_DISPLAYS 4
 #define PRESENT_QUEUE 2
 struct ring_hdr;
-struct waiting { SFBSwapchainRef sc; IOSurfaceRef s; uint64_t target, id, t0ns; };   // target: last command buffer to wait for
+struct waiting { SFBSwapchainRef sc; IOSurfaceRef s; uint64_t target, id, t0ns, back_ns; };   // target: last command buffer to wait for; back_ns: when the present returns
 struct disp {
 	SFBDisplayRef ref;
 	uint32_t id, w, h;
@@ -119,8 +117,10 @@ struct disp {
 	size_t npresent;
 	IOSurfaceRef vs_s;
 	SFBSwapchainRef vs_sc;
-	uint64_t vs_t0ns, vs_last_ns;
+	uint64_t vs_t0ns;
 	bool vs_armed, vs_synced;
+	uint64_t slot_ns;   // the refresh slot in which the last present returned (pace_present)
+	int64_t hold_ns;    // how long after its present returned a frame is shown (present_fire_locked)
 	uint64_t st_submits, st_superseded, st_watchdog, st_ready, st_wait_ns, st_wait_max_ns;
 	// GitHub #309: the present the watchdog copied before its GPU work was done (copied again once it is), and the
 	// id of the display's newest present (a newer one makes that copy moot)
@@ -406,6 +406,33 @@ static void begin_backpressure(struct disp* D) {
 	}
 	pthread_mutex_unlock(&gpu_lock);
 }
+static uint64_t refresh_ns(void) {   // the display's refresh period: SIMFB_HZ, default 60; 0 = nothing is paced
+	static uint64_t period;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		const char* hz = getenv("SIMFB_HZ");
+		double f = hz ? atof(hz) : 60;
+		period = f > 0 ? (uint64_t)(1e9 / f) : 0;
+	});
+	return period;
+}
+// the refresh slot that a frame at `now` takes, after one in `last`: the next one while frames keep coming, a new grid
+// after a pause
+static uint64_t next_slot(uint64_t last, uint64_t now) {
+	return now - last < 2 * refresh_ns() ? last + refresh_ns() : now;
+}
+// x86Sim: a present returns in the display's next refresh slot after the last one's, as one that waits for vsync. CA
+// draws a frame for every commit as soon as it comes; it keeps the refresh only between the frames of its own animations
+// (CA::WindowServer::Server::set_next_update, which context_changed calls without a time). An app that is dragged
+// commits more often than that: Settings had 79 screens a second drawn and 54 shown, on a GPU that was the limit. The
+// wait is on the display's own thread, after the frame has read its layers: CA goes on taking commits, and the next
+// frame draws all of them. The first frame after a pause does not wait.
+static void pace_present(uint64_t back_ns) {
+	uint64_t now = now_ns();
+	if (now >= back_ns) return;
+	struct timespec ts = { (time_t)((back_ns - now) / 1000000000), (long)((back_ns - now) % 1000000000) };
+	nanosleep(&ts, NULL);
+}
 EXPORT bool SFBSwapchainSwapBegin(SFBSwapchainRef sc, uint64_t t, CFErrorRef* e) {
 	gpu_hook();
 	if (sc->pending) { CFRelease(sc->pending); sc->pending = NULL; }
@@ -428,10 +455,9 @@ EXPORT void SFBSwapchainSwapSetCallback(SFBSwapchainRef sc, void* context, dispa
 
 // x86Sim: frame output. Every completed present is copied into a ring of RING_SLOTS frame slots in a shared-memory
 // file (default /Volumes/SystemRoot/dev/shm/x86sim-simfb.ring, i.e. Linux's /dev/shm; $SIMFB_RING overrides) that
-// the Linux viewers mmap (cli/libexec/fbring.py documents the layout). The slot written is never the latest one; its seq
-// is zeroed first and set after the copy, then the header's latest/seq are published (release order). The old
-// framebuffer.bgra file ($SIMFB_OUT) is still written, but at most every 2 s (and once more for the last frame), for
-// tools that read it. The header also carries present statistics (see struct ring_hdr).
+// the Linux viewers mmap (docs/protocols/SIMFB.md documents the layout). The slot written is never the latest one; its
+// seq is zeroed first and set after the copy, then the header's latest/seq are published (release order). Only without a
+// ring do frames go to a file instead (file_write). The header also carries present statistics (see struct ring_hdr).
 // RAM 14: 3 slots (were 4): a reader has two frame periods before the slot it copies is reused (and re-reads a torn
 // one). A screen that never stills (visionOS composites ~30 distinct frames/s) kept every slot resident: 32 MB a slot
 // on a Vision Pro. The header keeps room for RING_SLOT_RECS slot records (the statistics stay at 192).
@@ -457,8 +483,6 @@ _Static_assert(__builtin_offsetof(struct ring_hdr, slots) == 64, "ring layout");
 _Static_assert(__builtin_offsetof(struct ring_hdr, want_ns) == 48, "ring layout");
 _Static_assert(__builtin_offsetof(struct ring_hdr, held) == 56, "ring layout");
 _Static_assert(__builtin_offsetof(struct ring_hdr, st_submits) == 192, "ring layout");
-static uint64_t file_last_ns;
-static dispatch_source_t file_timer;
 
 // x86Sim: a Linux system call (Darling processes are Linux processes), x8 = the arm64 Linux syscall number:
 // "svc #0xffe9" runs as it is on an arm64 Linux host, and libarm64jit maps the number on an x86_64 one (kLinuxA64Svc)
@@ -488,12 +512,26 @@ static uint64_t wall_ns(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME
 static long ring_madvise_remove(void* addr, size_t len) {
 	return linux_syscall3(233 /* madvise */, (long)addr, (long)len, 9 /* MADV_REMOVE */);
 }
-static uint64_t ring_idle_ns;
-static dispatch_source_t ring_trim_timer;
+static uint64_t ring_idle_ns = 1;   // 1: not read yet
+static bool ring_trim_armed;
+static void ring_trim_tick(void);
+// A tick is due only while a display has slots to give back: a still screen wakes nothing. On dump_q, as its tick
+static void ring_trim_arm(void) {
+	if (ring_idle_ns == 1) {
+		const char* e = getenv("SIMFB_RING_IDLE_MS");
+		long ms = e ? atol(e) : RING_IDLE_MS_DEFAULT;
+		ring_idle_ns = ms > 0 ? (uint64_t)ms * 1000000ull : 0;
+	}
+	if (!ring_idle_ns || ring_trim_armed) return;
+	ring_trim_armed = true;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ring_idle_ns / 2), dump_q, ^{ ring_trim_tick(); });
+}
 static void ring_trim_tick(void) {   // on dump_q (the only writer of slots)
+	ring_trim_armed = false;
 	for (int i = 0; i < ndisps; i++) {
 		struct disp* D = &disps[i];
-		if (!D->ring || D->ring_trimmed || !D->ring_frames || now_ns() - D->ring_last_ns < ring_idle_ns) continue;
+		if (!D->ring || D->ring_trimmed || !D->ring_frames) continue;
+		if (now_ns() - D->ring_last_ns < ring_idle_ns) { ring_trim_arm(); continue; }
 		uint32_t latest = atomic_load(&D->ring->latest);
 		long r = 0;
 		// GitHub #309: a slot's record seq goes to 0 before its pages do, so a reader still on it (it read `latest`
@@ -538,19 +576,12 @@ static void ring_open(struct disp* D, size_t stride, size_t height) {
 	ring->st_pid = getpid();
 	rename(tmp, path);
 	fprintf(stderr, "simfb: frame ring %s (%d slots of %zu bytes)\n", path, RING_SLOTS, ring_slot_bytes);
-	if (!ring_trim_timer) {
-		const char* e = getenv("SIMFB_RING_IDLE_MS");
-		long ms = e ? atol(e) : RING_IDLE_MS_DEFAULT;
-		if (ms > 0) {
-			ring_idle_ns = (uint64_t)ms * 1000000ull;
-			ring_trim_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
-			dispatch_source_set_timer(ring_trim_timer, dispatch_time(DISPATCH_TIME_NOW, ring_idle_ns), ring_idle_ns / 2, 100 * NSEC_PER_MSEC);
-			dispatch_source_set_event_handler(ring_trim_timer, ^{ ring_trim_tick(); });
-			dispatch_resume(ring_trim_timer);
-		}
-	}
 }
 
+// Without a ring (its file could not be made) every frame of display 1 goes to $SIMFB_OUT (default
+// $HOME/framebuffer.bgra) as a 16-byte header {w, h, stride, seq} followed by the BGRA rows: what ring.rs latest_frame
+// falls back to. Never beside a ring: it would hold nothing the ring does not, and a whole frame (12.7 MB on an iPhone)
+// would go to the disk again and again, on the queue that publishes the frames.
 static void file_write(const void* px, uint32_t w, uint32_t h, uint32_t stride, uint64_t seq) {   // on dump_q
 	static const char* path;
 	static char buf[1024];
@@ -568,19 +599,6 @@ static void file_write(const void* px, uint32_t w, uint32_t h, uint32_t stride, 
 		close(fd);
 		rename(tmp, path);
 	}
-	file_last_ns = now_ns();
-}
-static uint64_t file_seq;   // ring frame last written to the file
-static void file_from_ring(void) {   // on dump_q: the ring's latest slot (only dump_q writes slots); display 1 only
-	struct ring_hdr* ring = disps[0].ring;
-	size_t ring_slot_bytes = disps[0].ring_slot_bytes;
-	if (!ring) return;
-	uint64_t seq = atomic_load(&ring->seq);
-	if (!seq || seq == file_seq) return;
-	uint32_t slot = atomic_load(&ring->latest);
-	struct ring_slot* rs = &ring->slots[slot];
-	file_write((char*)ring + RING_HDR + slot * ring_slot_bytes, rs->width, rs->height, rs->stride, seq);
-	file_seq = seq;
 }
 
 // Load 1: is the surface the ring's latest frame? A frame that changed almost always differs in one of 32 rows spread
@@ -605,7 +623,6 @@ static bool same_frame(const char* a, const char* b, size_t stride, uint32_t h) 
 // as soon as a reader wants frames again (checked every 100 ms), so the ring always ends on the last frame. A held
 // surface is CA's newest presented one, which it does not draw into again before two newer presents.
 static uint64_t lazy_ns = 1;   // 1: not read yet
-static dispatch_source_t lazy_timer;
 static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns, bool synced);
 // Load 1b: a reader that does not stamp want_ns (a web server, launcher or tool built before ring version 3) but waits
 // for frames on the futex counts too: a publish that woke one keeps frames wanted for WAITER_NS. Without it such a
@@ -619,10 +636,19 @@ static bool lazy_wanted(struct disp* D) {
 static void lazy_release(struct disp* D) {
 	if (D->lazy_s) { CFRelease(D->lazy_s); CFRelease(D->lazy_sc); D->lazy_s = NULL; D->lazy_sc = NULL; }
 }
+static bool lazy_armed;
+static void lazy_tick(void);
+static void lazy_arm(void) {   // a tick is due only while a frame is held. On dump_q, as its tick
+	if (lazy_armed) return;
+	lazy_armed = true;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dump_q, ^{ lazy_tick(); });
+}
 static void lazy_tick(void) {   // on dump_q
+	lazy_armed = false;
 	for (int i = 0; i < ndisps; i++) {
 		struct disp* D = &disps[i];
-		if (!D->lazy_s || (!lazy_wanted(D) && now_ns() - D->ring_pub_ns < lazy_ns)) continue;
+		if (!D->lazy_s) continue;
+		if (!lazy_wanted(D) && now_ns() - D->ring_pub_ns < lazy_ns) { lazy_arm(); continue; }
 		IOSurfaceRef s = D->lazy_s; SFBSwapchainRef sc = D->lazy_sc;
 		D->lazy_s = NULL; D->lazy_sc = NULL;
 		atomic_store(&D->ring->held, 0);
@@ -648,26 +674,10 @@ static bool lazy_hold(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64
 	D->lazy_synced = synced;
 	if (D->st_lazy++ == 0) fprintf(stderr, "simfb: display %u: no reader, changed frames published at most every %llu ms\n",
 		D->id, (unsigned long long)(lazy_ns / 1000000));
-	if (!lazy_timer) {
-		lazy_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
-		dispatch_source_set_timer(lazy_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
-		dispatch_source_set_event_handler(lazy_timer, ^{ lazy_tick(); });
-		dispatch_resume(lazy_timer);
-	}
+	lazy_arm();
 	return true;
 }
 
-// A frame is copied into the ring in COPY_SLICES slices at once (on the global queue's threads): an iPhone 17 Pro's
-// 12.2 MB took 1.55 ms in one memcpy on a WSL 2 host, 0.95 ms in four (#693).
-#define COPY_SLICES 4
-static void copy_frame(char* dst, const char* src, size_t n) {
-	if (n < (4u << 20)) { memcpy(dst, src, n); return; }
-	size_t part = ((n / COPY_SLICES) + 4095) & ~(size_t)4095;
-	dispatch_apply(COPY_SLICES, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
-		size_t at = i * part;
-		if (at < n) memcpy(dst + at, src + at, at + part <= n ? part : n - at);
-	});
-}
 // synced: every command buffer committed before the present's SwapSubmit has completed, so the surface's pages hold
 // the frame and IOSurfaceLock's wait for its GPU work (host/iosurfaced, GitHub #309) has nothing to wait for. The
 // lock is then skipped: with the unlock it is two round trips to iosurfaced, 1.45 of the 3.0 ms a copy took on a WSL 2
@@ -704,7 +714,8 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns, bool sy
 		struct ring_slot* rs = &ring->slots[slot];
 		atomic_store_explicit(&rs->seq, 0, memory_order_relaxed);
 		atomic_thread_fence(memory_order_release);
-		copy_frame((char*)ring + RING_HDR + slot * ring_slot_bytes, IOSurfaceGetBaseAddress(s), (size_t)stride * h);
+		// in one piece: four threads at once have the 12 MB of an iPhone 0.4 ms sooner, for over twice the processor time
+		memcpy((char*)ring + RING_HDR + slot * ring_slot_bytes, IOSurfaceGetBaseAddress(s), (size_t)stride * h);
 		rs->time_ns = wall_ns(); rs->width = w; rs->height = h; rs->stride = stride;
 		{ uint64_t age = submit_ns ? (now_ns() - submit_ns) / 1000 : 0; rs->age_us = age > 0xffffffffu ? 0xffffffffu : (uint32_t)age; }
 		ring->width = w; ring->height = h; ring->stride = stride;
@@ -714,15 +725,8 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns, bool sy
 		atomic_store_explicit(&ring->seq, D->ring_frames, memory_order_release);
 		ring_woke(ring_wake((void*)&ring->seq));
 		if (!synced) IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
-		// the file (display 1 only): at most every 2 s, from the ring; the timer writes a newer last frame later
-		if (D == &disps[0] && now_ns() - file_last_ns >= 2000000000ull) file_from_ring();
-		if (D == &disps[0] && !file_timer) {
-			file_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
-			dispatch_source_set_timer(file_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
-			dispatch_source_set_event_handler(file_timer, ^{ if (now_ns() - file_last_ns >= 1900000000ull) file_from_ring(); });
-			dispatch_resume(file_timer);
-		}
-	} else {   // no ring: every frame to the file, as before (display 1)
+		ring_trim_arm();
+	} else {   // no ring: every frame to the file (display 1)
 		if (D == &disps[0]) file_write(IOSurfaceGetBaseAddress(s), w, h, stride, seq);
 		if (!synced) IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 	}
@@ -761,19 +765,16 @@ static bool gpu_done_upto(uint64_t target) {
 	return true;
 }
 // x86Sim: scanout at the display's refresh. CA's SimDisplay does not wait for the swap callback (finished_update is
-// the replaced buffer's seed), so presents came whenever CA rendered: up to ~94 a second while dragging, unevenly
-// spaced. A present whose GPU work is done now waits for the next refresh slot after the previous publish (a display
-// shows a frame at vsync); a newer ready present replaces one still waiting (counted as superseded). Frames that come
-// slower than the refresh are published at once. SIMFB_HZ (default 60) sets the rate, 0 publishes immediately.
-static uint64_t vs_period_ns;
+// the replaced buffer's seed), and the GPU finishes frames unevenly. So a present is published hold_ns after it returned,
+// or once its GPU work is done if that is later; a newer ready present replaces one still waiting (counted as
+// superseded). hold_ns follows what nearly every frame needs: 1 ms more after one that was too late, a little less after
+// one in time, never more than a refresh. Presents return at the refresh, so frames are shown at it too. A refresh clock
+// of its own for showing them, as there was, made a finished frame wait 1 to 12 ms by how the two clocks happened to
+// lie. SIMFB_HZ (default 60) sets the rate, 0 publishes immediately.
 static void vsync_fire(struct disp* D) {   // on dump_q
 	pthread_mutex_lock(&gpu_lock);
 	IOSurfaceRef s = D->vs_s; SFBSwapchainRef sc = D->vs_sc; uint64_t t0ns = D->vs_t0ns; bool synced = D->vs_synced;
 	D->vs_s = NULL; D->vs_sc = NULL; D->vs_armed = false;
-	uint64_t now = now_ns();
-	// keep the slot grid while frames keep coming; start a new one after a pause
-	D->vs_last_ns = (now - D->vs_last_ns < 2 * vs_period_ns) ? D->vs_last_ns + vs_period_ns : now;
-	if (D->vs_last_ns > now) D->vs_last_ns = now;
 	pthread_mutex_unlock(&gpu_lock);
 	if (s) { dump(sc, s, t0ns, synced); CFRelease(s); CFRelease(sc); }
 }
@@ -782,25 +783,25 @@ static void present_fire_locked(struct disp* D, size_t i) {   // gpu_lock held: 
 	SFBSwapchainRef sc = present[i].sc;
 	IOSurfaceRef s = present[i].s;
 	uint64_t t0ns = present[i].t0ns;
+	int64_t wait = (int64_t)(present[i].back_ns - now_ns()) + D->hold_ns;
 	bool synced = gpu_done_upto(present[i].target);   // false: the watchdog's copy
 	uint64_t w = now_ns() - present[i].t0ns;
 	D->st_wait_ns += w; if (w > D->st_wait_max_ns) D->st_wait_max_ns = w;
 	memmove(&present[i], &present[i + 1], (D->npresent - i - 1) * sizeof(present[0]));
 	D->npresent--;
 	stat_frames++;
-	if (!vs_period_ns) {
-		const char* hz = getenv("SIMFB_HZ");
-		double f = hz ? atof(hz) : 60;
-		vs_period_ns = f > 0 ? (uint64_t)(1e9 / f) : 1;
-	}
-	if (vs_period_ns <= 1) { dispatch_async(dump_q, ^{ dump(sc, s, t0ns, synced); CFRelease(s); CFRelease(sc); }); return; }
+	if (!refresh_ns()) { dispatch_async(dump_q, ^{ dump(sc, s, t0ns, synced); CFRelease(s); CFRelease(sc); }); return; }
 	if (D->vs_s) { CFRelease(D->vs_s); CFRelease(D->vs_sc); D->st_superseded++; }
 	D->vs_s = s; D->vs_sc = sc; D->vs_t0ns = t0ns; D->vs_synced = synced;
+	D->hold_ns += wait < 0 ? 1000000 : -50000 - wait / 32;
+	// at most one refresh: a frame held longer is replaced by the next before it is shown. Without the limit a slow
+	// stretch (a GPU that finished each frame 40 ms late, for 3 s) left the hold at 53 ms, and in the second after it a
+	// third of the frames were dropped and the others waited 9 ms; with it 1 of 60 and 5 ms.
+	if (D->hold_ns > (int64_t)refresh_ns()) D->hold_ns = (int64_t)refresh_ns();
 	if (!D->vs_armed) {
 		D->vs_armed = true;
-		uint64_t now = now_ns(), next = D->vs_last_ns + vs_period_ns;
-		if (next <= now) dispatch_async(dump_q, ^{ vsync_fire(D); });
-		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)), dump_q, ^{ vsync_fire(D); });
+		if (wait <= 0) dispatch_async(dump_q, ^{ vsync_fire(D); });
+		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dump_q, ^{ vsync_fire(D); });
 	}
 }
 static void present_fire_ready_locked(struct disp* D) {   // in order: the oldest first, stop at the first not ready
@@ -986,6 +987,7 @@ static void present_watchdog(struct disp* D, uint64_t id) {
 
 EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
 	IOSurfaceRef s = sc->pending;
+	uint64_t back = 0;
 	sc->pending = NULL;
 	if (s) {
 		static dispatch_once_t once;
@@ -1002,7 +1004,10 @@ EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
 		}
 		uint64_t id = ++present_ids;
 		D->last_present = id;
-		present[D->npresent++] = (struct waiting){ sc, s, gpu_commits, id, now_ns() };
+		uint64_t t0 = now_ns();
+		D->slot_ns = next_slot(D->slot_ns, t0);
+		back = D->slot_ns > t0 ? D->slot_ns : t0;
+		present[D->npresent++] = (struct waiting){ sc, s, gpu_commits, id, t0, back };
 		present_fire_ready_locked(D);
 		bool now = D->npresent == 0;
 		if (now) { stat_immediate++; D->st_ready++; } else stat_waited++;
@@ -1025,6 +1030,7 @@ EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
 			CFRelease(sc);
 		});
 	}
+	pace_present(back);
 	return true;
 }
 EXPORT bool SFBSwapchainSwapCancel(SFBSwapchainRef sc, CFErrorRef* e) {

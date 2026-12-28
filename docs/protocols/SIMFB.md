@@ -29,11 +29,19 @@ on the global queue's threads.
   previous one is on the GPU: on Dozen (WSL 2, Intel Arc) the app-close animation went from 34 to 25 ms a frame, at most
   one frame more of latency. So the boot sets 2 when the phone's GPU helper serves on Dozen (`boot/mod.rs`
   `gpu_defaults`, from mtlvk's `.gpu` record) and the user set none.
-- **Pacing.** A present whose GPU work is done is published at the next refresh slot after the previous publish
-  (`SIMFB_HZ`, default 60; 0 publishes at once); a newer ready present replaces one still waiting (counted as
-  superseded).
+- **Pacing.** `SFBSwapchainSwapSubmit` returns in the next refresh slot after the last one's, as a present that waits
+  for vsync. CoreAnimation starts a frame for every commit as it comes and keeps the refresh only between the frames of
+  its own animations, so a dragged app had more frames drawn than shown. The first frame after a pause does not wait.
+  A frame is published a hold time after its present returned, or once its GPU work is done if that is later
+  (`SIMFB_HZ`, default 60; 0 publishes at once). The hold time follows what nearly every frame needs, at most one
+  refresh (a frame held longer is replaced by the next before it is shown). So frames are shown at the refresh the
+  presents return at, and a finished one waits only for the slower ones among them. A newer ready present replaces one
+  still waiting (counted as superseded).
 
 ## Frame ring
+
+On a retail device ikernel writes the ring (`external/idroid` kernel/hostlink.cpp, `--panel-ring`), and the launcher makes
+its file (core retail/panel.rs); of the statistics it keeps submits and copied.
 
 One ring per display, written in the user's runtime directory: `sim.env`'s `SIMFB_RING` is
 `/Volumes/SystemRoot/run/user/<uid>/x86sim-a64[-<name>]-simfb.ring` for device `device-a64[-<name>]`
@@ -43,13 +51,14 @@ The boot links it from `/dev/shm/<same name>`, and `$SIMFB_RING_LINUX` (default
 `tools/launcher/core/src/ring.rs`: the hub and the launcher (which read a booted device's ring path from its
 `sim.env`), and `x86sim ctl` `fb2png` (`x86sim screenshot`), `framecheck` (`x86sim wait`), `fpsmeter` (`x86sim fps`)
 and `fbring` (the ring's state; `size`, `follow` and `capture` for the measuring tools in tests/: `tests/perf.py`,
-`tests/arm64/gate/simrecord.py`, `kblat.py`).
+`tests/arm64/gate/simrecord.py`, `kblat.py`). `io recordVideo` needs every frame: it asks for the oldest one after the last
+it had (`Ring::next`). The ring keeps a frame for two more, and a jump in seq is what the reader lost.
 
 ```
 Layout (little-endian), written by simfb in SFBSwapchainSwapSubmit's copy:
   header (4096 bytes): magic 'SFBR' u32, version u32, nslots u32, slot_bytes u32, width u32, height u32,
       stride u32, pad u32, seq u64 (frames published), latest u32 (slot of frame seq), pad u32,
-      then per slot (at 64 + 32*i): seq u64 (0 while being written), time_ns u64 (CLOCK_REALTIME at publish),
+      then per slot (at 64 + 32*i): seq u64 (0 while being written), time_ns u64 (CLOCK_REALTIME at publish; on the device's clock, if `x86sim clock` slowed it),
       width u32, height u32, stride u32, age_us u32
   statistics at 192 (u64 each, since simfb's process started): submits, superseded (a newer present came while
       waiting for the GPU), watchdog (copied after 1 s without GPU completion), copied, ready_at_submit, wait_ns
@@ -62,7 +71,7 @@ Layout (little-endian), written by simfb in SFBSwapchainSwapSubmit's copy:
 simfb writes a slot other than the latest, then sets its slot seq and the header's latest/seq. A reader copies the
 latest slot and checks the slot's seq is unchanged afterwards (it only changes once nslots-1 newer frames came, or
 when the idle trim gives the slot back); the seq words are read as atomics, the check after an acquire fence.
-Fallback: the old framebuffer.bgra file ({w, h, stride, seq} + rows), which simfb still writes every 2 s.
+Fallback: the framebuffer.bgra file ({w, h, stride, seq} + rows), which simfb writes only when it has no ring.
 ```
 
 (The block above is also `ring.rs`'s header: change both with `simfb.c`.) A slot record's `age_us` is the publish
@@ -76,6 +85,10 @@ republished at most once a second (its seq and time only), for readers waiting o
 latest are given back to the system (`MADV_REMOVE` on the tmpfs range; a later write takes new zeroed pages). Their
 slot records' seq is set to 0 first, so a reader still on one of them sees it rewritten instead of taking zeroed rows.
 A still screen costs one frame of shared memory per display.
+
+**Timers.** simfb's two checks run only while they have work: the one for held presents (every 100 ms) while a display
+holds one, the idle trim's (every half of `SIMFB_RING_IDLE_MS`) until every display's slots are given back. A still
+screen wakes nothing here.
 
 **Watchdog copies.** A present whose GPU work has not completed after 1 s is copied anyway (statistics: watchdog);
 once that work completes, simfb copies the same present again if it is still the display's newest, so the ring does
@@ -96,7 +109,10 @@ polling for a version-1 ring), so nothing wakes while the screen is still.
 The ring is recreated by each boot's simfb (a new file per process, renamed into place, so readers of an older ring
 see its inode go away); the boot deletes the old file first so a stale frame is never taken for the new boot's.
 
-## framebuffer.bgra (legacy)
+## framebuffer.bgra (no ring)
 
 `$SIMFB_OUT` (default `$HOME/framebuffer.bgra`, i.e. `<device>/data/framebuffer.bgra` for backboardd): 16-byte header
-`{u32 w, h, stride, seq}` + BGRA rows, written at most every 2 s. Kept for tools that predate the ring.
+`{u32 w, h, stride, seq}` + BGRA rows. Written, for every published frame of the first display, only when simfb could
+not make its ring; the command-line readers take it, up to 10 s old, when the ring has no frame (`ring.rs`
+`latest_frame`). With a ring there is no such file: a tool of your own reads the ring, or a picture from
+`x86sim screenshot`.

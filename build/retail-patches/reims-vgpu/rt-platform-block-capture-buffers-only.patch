@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Mon, 28 Dec 2026 05:30:00 -0800
+Subject: [PATCH] rt: set BlockCaptureInfo::buffers_only to false for newer
+ metal2vulkan
+
+metal2vulkan-runtime added `buffers_only: bool` to `BlockCaptureInfo`
+(for blocks taken via `Device::take_buffer_block`, documented as `false`
+for captures made without it). Set `buffers_only: false` in both
+`BlockCaptureInfo` initializers in `reims-vgpu` so `build/retail.sh`
+builds against x86Sim's newer `metal2vulkan`.
+
+Upstream-Status: Pending
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+---
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/again.rs b/crates/reims-vgpu-vulkan/src/rt_platform/again.rs
+index 0a08a15..b124d8e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/again.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/again.rs
+@@ -43,5 +43,6 @@ pub(super) fn of(again: &ImportCapture) -> rt::BlockCaptureInfo {
+         opaque_buffer_address: again.opaque_buffer_address,
+         opaque_memory_address: again.opaque_memory_address,
+         imported: again.imported,
++        buffers_only: false,
+     }
+ }
+diff --git a/crates/reims-vgpu/src/pool/rt_blocks.rs b/crates/reims-vgpu/src/pool/rt_blocks.rs
+index e3c509e..93288d2 100644
+--- a/crates/reims-vgpu/src/pool/rt_blocks.rs
++++ b/crates/reims-vgpu/src/pool/rt_blocks.rs
+@@ -327,6 +327,7 @@ fn capture_of(cap: BlockCapture) -> rt::BlockCaptureInfo {
+         opaque_buffer_address: cap.opaque_buffer_address,
+         opaque_memory_address: cap.opaque_memory_address,
+         imported: false,
++        buffers_only: false,
+     }
+ }
+ 

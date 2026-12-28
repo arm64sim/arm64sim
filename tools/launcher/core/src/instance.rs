@@ -49,6 +49,10 @@ pub struct Instance {
     pub udid: String,
     /// when the phone's folder was made (unix seconds; 0 if the file system doesn't record it)
     pub created: u64,
+    /// a retail device's firmware (crate::retail: Apple's iPhone firmware under iDroid's ikernel, not the Simulator
+    /// runtime); None for a simulator device
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retail: Option<String>,
 }
 
 /// Models 2: the second integrated display of a two-screen model (iPhone Duo: "LCD-1", screenID 3, 2007x2853,
@@ -150,8 +154,17 @@ impl Instance {
     }
 
     /// Inputs 2: Simulate Memory Warning, as Apple's SimDevice: the simulator's libdispatch watches
-    /// $SIMULATOR_MEMORY_WARNINGS (NOTE_ATTRIB) and reports memory pressure to every process
+    /// $SIMULATOR_MEMORY_WARNINGS (NOTE_ATTRIB) and reports memory pressure to every process; a retail device's
+    /// panel bridge forwards `memwarn` to ikernel (`IDMW`), which broadcasts EVFILT_MEMORYSTATUS
     pub fn memory_warning(&self) -> std::io::Result<()> {
+        if self.retail.is_some() {
+            use std::io::Write;
+            let sock = self.dir.join("data/simhid.sock");
+            let sock = std::fs::canonicalize(&sock).unwrap_or(sock);
+            let mut s = std::os::unix::net::UnixStream::connect(&sock)?;
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+            return s.write_all(b"memwarn\n");
+        }
         let f = std::fs::OpenOptions::new().write(true).open(self.dir.join("data/var/run/memory_warning_simulation"))?;
         f.set_modified(std::time::SystemTime::now())
     }
@@ -413,6 +426,44 @@ pub fn load(dir: &Path) -> Instance {
         inner,
         is_default,
         created: std::fs::metadata(dir).and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+        retail: None,
+    }
+    .with_retail()
+}
+
+impl Instance {
+    /// A retail device (crate::retail) runs its firmware, not a runtime: what it is and whether it can boot come
+    /// from that
+    fn with_retail(mut self) -> Instance {
+        if !crate::retail::is_retail(&self.dir) {
+            return self;
+        }
+        match crate::retail::of_dir(&self.dir) {
+            Some(fw) => {
+                self.retail = Some(fw.id());
+                self.model = format!("{} (retail)", fw.model);
+                self.runtime_dir = fw.id();
+                self.runtime_root = fw.root();
+                self.runtime_present = fw.ready();
+                self.ios = fw.os();
+                self.build = fw.build.into();
+                self.platform = fw.platform().into();
+                // round where the device's glass is: a Mac's menu bar reaches into the corners
+                self.corner = match fw.driver {
+                    crate::retail::Driver::Phone => self.corner,
+                    crate::retail::Driver::Watch => corner_of(fw.model_id, "watchos"),
+                    _ => 0.0,
+                };
+                self.unavailable = None;
+            }
+            None => {
+                let m: crate::retail::Marker = std::fs::read_to_string(self.dir.join(crate::retail::MARKER)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+                self.unavailable = Some(format!("its firmware {:?} is not one this x86Sim knows", m.firmware));
+                self.runtime_present = false;
+                self.retail = Some(m.firmware);
+            }
+        }
+        self
     }
 }
 
@@ -511,7 +562,14 @@ pub struct Phones {
 impl Phones {
     /// Every device, its CPU sampled over a second, its SpringBoard probed
     pub fn now() -> Phones {
-        Phones { phones: summaries(1000), limits: crate::limits::status_now().ok(), ..Default::default() }
+        let insts = list();
+        if insts.is_empty() {
+            return Phones { limits: crate::limits::status_now().ok(), ..Default::default() };
+        }
+        let (st, table) = sampled(&insts, 1000);
+        // the limits' use from the same walk of /proc
+        let limits = crate::limits::status_with(Some(&table.1)).ok();
+        Phones { phones: summarize(&insts, st, true), limits, ..Default::default() }
     }
 }
 
@@ -520,6 +578,8 @@ impl Phones {
 pub struct Summary {
     /// its folder (device-a64-NAME)
     pub id: String,
+    /// "simulator", or "retail": Apple's iPhone firmware itself (docs/RETAIL.md)
+    pub kind: String,
     pub name: String,
     pub model: String,
     /// its OS version
@@ -600,23 +660,44 @@ fn summaries_with(sample_ms: u64, probe: bool, keep: &dyn Fn(&Instance) -> bool)
     if insts.is_empty() {
         return vec![];
     }
-    summaries_for(insts, sample_ms, probe, Poll::Report(&report_snapshot()))
+    let st = sampled(&insts, sample_ms).0;
+    summarize(&insts, st, probe)
 }
 
 /// For a lease decision only state and health matter. Keep the full memory
 /// readings for anything displayed or used to size a pool.
 pub(crate) fn readiness(insts: Vec<Instance>, probe: bool) -> Vec<Summary> {
-    summaries_for(insts, 0, probe, Poll::Readiness)
-}
-
-pub(crate) fn report(insts: Vec<Instance>, snapshot: &Snapshot) -> Vec<Summary> {
-    summaries_for(insts, 0, true, Poll::Report(snapshot))
-}
-
-fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'_>) -> Vec<Summary> {
     if insts.is_empty() {
         return vec![];
     }
+    let st = with_monitor(|m| m.poll_inner(&insts, Poll::Readiness));
+    summarize(&insts, st, probe)
+}
+
+pub(crate) fn report(insts: Vec<Instance>, snapshot: &Snapshot) -> Vec<Summary> {
+    if insts.is_empty() {
+        return vec![];
+    }
+    let st = with_monitor(|m| m.poll_inner(&insts, Poll::Report(snapshot)));
+    summarize(&insts, st, true)
+}
+
+/// The devices' statuses, CPU sampled over `sample_ms`, and the /proc snapshot they came from
+fn sampled(insts: &[Instance], sample_ms: u64) -> (Vec<Status>, Snapshot) {
+    let mut table = report_snapshot();
+    let st = with_monitor(|m| {
+        let st = m.poll_inner(insts, Poll::Report(&table));
+        if sample_ms == 0 {
+            return st;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(sample_ms));
+        table = report_snapshot();
+        m.poll_inner(insts, Poll::Report(&table))
+    });
+    (st, table)
+}
+
+fn with_monitor<T>(f: impl FnOnce(&mut Monitor) -> T) -> T {
     // one Monitor for the process: a fresh one forgot which phones had reached home, so a phone with a dark app open
     // (every watchOS app) was reported "starting" again by the MCP server's phones_list
     static MON: std::sync::Mutex<Option<Monitor>> = std::sync::Mutex::new(None);
@@ -624,14 +705,13 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
     let m = guard.get_or_insert_with(Monitor::default);
     // the shared snapshot only for what shows (a page's poll); a pool's action or decision scans afresh
     m.share = is_showing();
-    let mut st = m.poll_inner(&insts, poll);
-    if sample_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(sample_ms));
-        st = m.poll(&insts);
-    }
-    // No shared monitor state is used by the probes. A slow phone in one
-    // pool must not keep another pool from starting its check.
-    drop(guard);
+    f(m)
+}
+
+/// What tools show of `insts`, from their statuses `st` (one each, in that order). `probe`: asks each phone's
+/// SpringBoard ([`summaries`]); no Monitor is held meanwhile, so a slow phone in one pool does not keep another pool
+/// from starting its check
+pub(crate) fn summarize(insts: &[Instance], st: Vec<Status>, probe: bool) -> Vec<Summary> {
     // SpringBoard liveness of the phones at their home screen, in parallel (a stuck one costs one probe timeout)
     // and their input (health.rs), probed beside it
     type Probe = (crate::liveness::Liveness, crate::health::InputState);
@@ -643,7 +723,8 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
             .zip(&st)
             .zip(&paused)
             .map(|((i, s), &frozen)| {
-                let boot = s.boot_time.filter(|_| probe && s.phase == Phase::Running && s.home && !frozen);
+                // (a retail device has no simulator shell to probe: SpringBoard there is Apple's own)
+                let boot = s.boot_time.filter(|_| probe && s.phase == Phase::Running && s.home && !frozen && i.retail.is_none());
                 boot.map(|b| sc.spawn(move || (crate::liveness::check(i, b), crate::health::input(i))))
             })
             .collect();
@@ -662,7 +743,7 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
             // past home, a phone without backboardd (Apple's launchd_sim starts it again at once) or whose input is
             // definitely down (no socket, nothing listening, SimulatorHID gone) can't be used: unresponsive
             let settled = s.uptime_s.is_some_and(|u| u > 60.0);
-            let bbd = (probe && s.phase == Phase::Running && s.home && !paused).then(|| crate::health::has_backboardd(&s.procs));
+            let bbd = (probe && s.phase == Phase::Running && s.home && !paused && i.retail.is_none()).then(|| crate::health::has_backboardd(&s.procs));
             let stuck = if !settled {
                 None
             } else if bbd == Some(false) {
@@ -683,6 +764,7 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
             };
             Summary {
                 id: i.id.clone(),
+                kind: if i.retail.is_some() { "retail" } else { "simulator" }.into(),
                 name: i.name.clone(),
                 model: i.model.clone(),
                 os: i.ios.clone(),
@@ -695,7 +777,7 @@ fn summaries_for(insts: Vec<Instance>, sample_ms: u64, probe: bool, poll: Poll<'
                 gpu_shared_by: s.gpu.as_ref().map(|g| g.users),
                 gpu_name: s.gpu.as_ref().and_then(|g| g.device.as_ref()).map(|d| d.label()),
                 gpu_short: s.gpu.as_ref().and_then(|g| g.device.as_ref()).map(|d| d.compact()),
-                gpu_id: s.gpu.as_ref().and_then(|g| g.device.as_ref()).map(|d| if d.kind == "cpu" { "cpu".into() } else { d.id.clone() }),
+                gpu_id: s.gpu.as_ref().and_then(|g| g.device.as_ref()).map(|d| d.setting()),
                 gpu_buffers: s.gpu.as_ref().and_then(|g| g.buffers.as_ref()).map(|b| b.summary()),
                 cpu_pct: s.cpu_pct.round(),
                 processes: s.procs.len(),
@@ -842,6 +924,31 @@ pub fn home_marker(dir: &Path) -> PathBuf {
     dir.join(".home-reached")
 }
 
+/// Whether the boot with this launchd, started at `boot_time` (unix seconds), reached its home screen: its marker says
+/// so (which boot: launchd's pid; the file's existence: the device has booted to home once, `fresh`), or a home frame
+/// is on screen now, and the marker is written. The marker also tells other processes: a home frame may be long gone
+/// from the ring (an app on screen, the ring trimmed), which kept a healthy phone "starting" for every new MCP server
+/// or CLI call. Pixels only, as it is polled for every phone at once: a home screen too black for them is found, and
+/// marked, by the boot's own watch and the waits for home (crate::framecheck::DarkHome).
+pub fn reached_home(inst: &Instance, launchd: u32, boot_time: f64) -> bool {
+    if std::fs::read_to_string(home_marker(&inst.dir)).is_ok_and(|t| t.trim() == launchd.to_string()) {
+        return true;
+    }
+    // a two-screen phone opened past the screen swap draws on its inner screen only (the outer one goes dark), so a
+    // launcher started then would never see a home frame on the outer ring
+    let home = |ring: &Path| crate::ring::Ring::new(ring).home_frame(boot_time - 2.0, inst.platform == "tvos");
+    let ok = home(&inst.ring) || inst.inner.as_ref().is_some_and(|d| home(&d.ring));
+    if ok {
+        mark_home(inst, launchd);
+    }
+    ok
+}
+
+/// Records that the boot with this launchd reached its home screen ([`reached_home`])
+pub(crate) fn mark_home(inst: &Instance, launchd: u32) {
+    let _ = std::fs::write(home_marker(&inst.dir), launchd.to_string());
+}
+
 /// A fresh phone's first boot that sits idle without reaching home: restart it once. One that is waiting (a loaded
 /// host, its disk: crate::bootwatch::waiting) is left to the boot watchdog, which still watches it (#451, #592).
 pub fn first_boot_stalled(st: &Status) -> bool {
@@ -933,7 +1040,7 @@ fn scan_pids(pids: impl Iterator<Item = u32>) -> HashMap<u32, ProcRow> {
     for pid in pids {
         // a zombie has ended (only its exit status waits for its parent): not a process of any phone
         let Some(crate::boot::proc::Stat { comm, ppid, pgid, ticks, start: start_ticks, .. }) = crate::boot::proc::Proc(pid).stat().filter(|s| !s.gone()) else { continue };
-        let cmd = if matches!(comm.as_str(), "launchd_sim" | "darlingserver" | "mtlvk" | crate::boot::COMM) { crate::fsx::read(&format!("/proc/{pid}/cmdline")).replace('\0', " ") } else { String::new() };
+        let cmd = if matches!(comm.as_str(), "launchd_sim" | "darlingserver" | "mtlvk" | crate::boot::COMM | crate::retail::COMM) { crate::fsx::read(&format!("/proc/{pid}/cmdline")).replace('\0', " ") } else { String::new() };
         m.insert(pid, ProcRow { comm, ppid, pgid, cmd, ticks, start_ticks });
     }
     m
@@ -943,7 +1050,8 @@ fn scan_pids(pids: impl Iterator<Item = u32>) -> HashMap<u32, ProcRow> {
 /// process tree at that child would reset the reported uptime and lose the rest of the phone.
 fn launchd_in(rows: &HashMap<u32, ProcRow>, dirs: &[String]) -> Option<u32> {
     let markers: Vec<String> = dirs.iter().map(crate::devlife::launchd_marker).collect();
-    let matches = |r: &ProcRow| r.comm == "launchd_sim" && markers.iter().any(|m| r.cmd.contains(m));
+    // a retail device's boot (crate::retail::run) stands for its launchd_sim: its tree is the device's processes
+    let matches = |r: &ProcRow| (r.comm == "launchd_sim" && markers.iter().any(|m| r.cmd.contains(m))) || crate::retail::is_boot(&r.comm, &r.cmd, dirs);
     rows.iter().find(|(_, r)| matches(r) && !rows.get(&r.ppid).is_some_and(matches)).map(|(&pid, _)| pid)
 }
 
@@ -1001,6 +1109,7 @@ fn may_run(inst: &Instance, forms: &[String], starting: &std::collections::HashS
         || crate::boot::container::darlingserver_recorded(&inst.prefix)
         || forms.iter().any(|f| starting.contains(f))
         || in_default_dirs(forms)
+        || (inst.retail.is_some() && crate::retail::boot_pid(&inst.state_dir, &inst.dir).is_some())
 }
 
 /// The default state dir (var/run-a64) names this phone: a boot by hand with the default dirs runs it
@@ -1022,6 +1131,12 @@ const PSS_EVERY: std::time::Duration = std::time::Duration::from_secs(12);
 const PSS_BUDGET: f64 = 0.02;
 const PSS_MAX: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long a PSS reading stands: PSS_EVERY, longer when reading all `n` processes' would take more than PSS_BUDGET of a
+/// core at `cost` seconds a read
+fn pss_every(cost: f64, n: usize) -> f64 {
+    (cost * n as f64 / PSS_BUDGET).clamp(PSS_EVERY.as_secs_f64(), PSS_MAX.as_secs_f64())
+}
+
 /// PSS readings shared by every x86sim process of this user (#294): each CLI call (`x86sim pool status`, `check`,
 /// `devices`) started with an empty Monitor and read every phone process's smaps_rollup again, and CI workers polling
 /// a pool every few seconds kept several cores busy in the kernel with 27 phones up. A reading younger than PSS_EVERY
@@ -1031,8 +1146,8 @@ struct SharedPss {
     path: PathBuf,
     map: HashMap<(u32, u64), (f64, f64)>,
     fresh: Vec<((u32, u64), (f64, f64))>,
-    /// the re-read interval of the process that wrote the file last (its "# every S" line): its readings are good
-    /// for that long here too
+    /// the re-read interval of the processes in the file (its "# every S" line): their readings are good for that
+    /// long here too
     every: f64,
 }
 
@@ -1062,19 +1177,24 @@ impl SharedPss {
         self.map.get(&key).map(|&(v, t)| (v, now - t)).filter(|&(_, age)| (0.0..max).contains(&age))
     }
 
-    /// The readings this process made, merged into the file (another process's newer ones kept; old ones dropped),
-    /// with this process's re-read interval `every`
-    fn save(self, now: f64, every: f64) {
+    /// The readings this process made (`cost` seconds each), merged into the file (another process's newer ones kept; the
+    /// ones no reader takes any more dropped), with the re-read interval of all processes in it. The interval moves by
+    /// the share of the readings made here: a command that read one phone's few small processes neither drops the other
+    /// phones' readings nor shortens how long they stand
+    fn save(self, now: f64, cost: f64) {
         if self.fresh.is_empty() {
             return;
         }
-        let mut map = Self::parse(&crate::fsx::read(&self.path));
+        let text = crate::fsx::read(&self.path);
+        let (mut map, old, made) = (Self::parse(&text), Self::every_of(&text), self.fresh.len() as f64);
         for (k, v) in self.fresh {
             if map.get(&k).is_none_or(|o| o.1 < v.1) {
                 map.insert(k, v);
             }
         }
-        map.retain(|_, v| now - v.1 < 2.0 * every.max(PSS_EVERY.as_secs_f64()));
+        map.retain(|_, v| now - v.1 < PSS_MAX.as_secs_f64());
+        let every = pss_every(cost, map.len());
+        let every = if old > 0.0 { old + (every - old) * (made / map.len() as f64).min(1.0) } else { every };
         let text: String = std::iter::once(format!("# every {every:.1}\n")).chain(map.iter().map(|((p, s), (v, t))| format!("{p} {s} {v:.1} {t:.1}\n"))).collect();
         // its own temp name per save: two Monitors of one process (the hub's) may save at once
         static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1139,12 +1259,6 @@ impl Monitor {
         (cpu, pss)
     }
 
-    /// How long a PSS reading stands: PSS_EVERY, longer when reading every process's would take more than
-    /// PSS_BUDGET of a core (the processes the last poll sampled, at the measured cost of one read)
-    fn pss_every(&self) -> f64 {
-        (self.pss_cost * self.last.len() as f64 / PSS_BUDGET).clamp(PSS_EVERY.as_secs_f64(), PSS_MAX.as_secs_f64())
-    }
-
     /// A value read once per process (`fixed`): `get` runs the first time this process (pid and start) is seen;
     /// an empty answer (the process gone, or not readable yet) is not kept
     fn fixed(&mut self, pid: u32, r: &ProcRow, get: impl FnOnce() -> String) -> String {
@@ -1189,7 +1303,7 @@ impl Monitor {
         };
         let procs = &*procs;
         let mut shared = measure.then(SharedPss::load);
-        let every = self.pss_every();
+        let every = pss_every(self.pss_cost, self.last.len());
         let (hz, bt) = (crate::boot::proc::hz(), crate::boot::proc::boot_time());
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         for (pid, r) in procs {
@@ -1303,24 +1417,10 @@ impl Monitor {
             let uptime_s = boot_time.map(|b| (crate::now() - b).max(0.0));
             let home = match launchd {
                 Some(l) if self.home_seen.get(&inst.id) == Some(&l) => true,
-                // another process saw this boot reach home (its marker names the boot's launchd): a home frame may
-                // be long gone from the ring (an app on screen, the ring trimmed), which kept a healthy phone
-                // "starting" for every new MCP server or CLI call
-                Some(l) if std::fs::read_to_string(home_marker(&inst.dir)).is_ok_and(|t| t.trim() == l.to_string()) => {
-                    self.home_seen.insert(inst.id.clone(), l);
-                    true
-                }
                 Some(l) => {
-                    // a two-screen phone opened past the screen swap draws on its inner screen only (the outer one
-                    // goes dark), so a launcher started then would never see a home frame on the outer ring
-                    let after = boot_time.unwrap_or(0.0) - 2.0;
-                    let tvos = inst.platform == "tvos";
-                    let ok = crate::ring::Ring::new(&inst.ring).home_frame(after, tvos) || inst.inner.as_ref().is_some_and(|d| crate::ring::Ring::new(&d.ring).home_frame(after, tvos));
+                    let ok = reached_home(inst, l, boot_time.unwrap_or(0.0));
                     if ok {
                         self.home_seen.insert(inst.id.clone(), l);
-                        // which boot reached home: its launchd's pid (the file's existence: the device has booted
-                        // to home once, `fresh`)
-                        let _ = std::fs::write(home_marker(&inst.dir), l.to_string());
                     }
                     ok
                 }
@@ -1377,7 +1477,7 @@ impl Monitor {
         }
         if let Some(readings) = shared {
             self.pss.retain(|p, _| seen_pids.contains(p));
-            readings.save(crate::now(), self.pss_every());
+            readings.save(crate::now(), self.pss_cost);
         }
         self.fixed.retain(|(p, st), _| procs.get(p).is_some_and(|r| r.start_ticks == *st));
         out
@@ -1417,8 +1517,7 @@ fn shared_mtlvk(inst: &Instance, others: &[Status], gpu: &str) -> Option<PathBuf
 const SOCKADDR_PATH_MAX: usize = 104;
 
 /// Boots a phone in its own prefix / state dir / ring. `others`: the current statuses (to share a running mtlvk).
-/// A device of a pair set to go together (crate::pairs) also boots its partner when that one is off, sharing this
-/// boot's GPU helper.
+/// A device of a pair set to go together (crate::pairs) also boots its partner when that one is off.
 pub fn start(inst: &Instance, others: &[Status]) -> Result<u32> {
     start_wait(inst, others, 0)
 }
@@ -1431,6 +1530,10 @@ pub fn start_wait(inst: &Instance, others: &[Status], wait_s: u64) -> Result<u32
 
 /// `start_wait` as `who` in the queue (crate::queue): its group and priority decide its place among those waiting
 pub fn start_as(inst: &Instance, others: &[Status], wait_s: u64, who: &crate::queue::Who) -> Result<u32> {
+    if inst.retail.is_some() {
+        anyhow::ensure!(inst.unavailable.is_none(), "{} is unavailable: {}", inst.name, inst.unavailable.as_deref().unwrap_or(""));
+        return crate::retail::start(inst);
+    }
     if !crate::sim::is_device(&inst.dir) {
         return Err(crate::sim::no_device(&inst.dir));
     }
@@ -1446,20 +1549,27 @@ pub fn start_as(inst: &Instance, others: &[Status], wait_s: u64, who: &crate::qu
     // goes together gets both slots or none.
     let devs: Vec<&Path> = std::iter::once(inst.dir.as_path()).chain(partner.as_ref().map(|p| p.dir.as_path())).collect();
     crate::limits::gate(&devs, wait_s, who).with_context(|| format!("not starting {}", inst.name))?;
-    let pid = start_one(inst, others, None)?;
+    let pid = start_one(inst, others)?;
     if let Some(p) = partner {
-        let (a, b) = (load_settings(&inst.dir), load_settings(&p.dir));
-        // the same GPU wanted: the partner's boot waits for this one's helper and shares it (crate::boot
-        // A64_MTLVK_WAIT), unless this boot itself shares a running one (then the partner finds that one too)
-        let wait = (a.gpu == b.gpu && a.share_mtlvk && b.share_mtlvk && a.metal != "0").then(|| inst.state_dir.clone());
-        if let Err(e) = start_one(&p, others, wait.as_deref()) {
+        if let Err(e) = start_one(&p, others) {
             tracing::warn!(device = %inst.name, "starting {} with {}: {e:#}", p.name, inst.name);
         }
     }
     Ok(pid)
 }
 
-fn start_one(inst: &Instance, others: &[Status], mtlvk_wait: Option<&Path>) -> Result<u32> {
+/// The phone whose boot brings up the GPU helper this one is to share: of those let through before it and still starting
+/// (its pair's other device too), the first that wants the same GPU. Phones that started at the same moment found no
+/// helper running, brought up one each, and kept it for as long as they ran. Not a retail device (a restart claims its
+/// slot too): it has no mtlvk, so the wait for one was for nothing.
+fn helper_starter(inst: &Instance, s: &BootSettings) -> Option<Instance> {
+    crate::limits::starting_before(&inst.dir).iter().map(|d| load(Path::new(d))).filter(|o| o.retail.is_none()).find(|o| {
+        let o = load_settings(&o.dir);
+        o.gpu == s.gpu && o.share_mtlvk && o.metal != "0"
+    })
+}
+
+fn start_one(inst: &Instance, others: &[Status]) -> Result<u32> {
     let s = load_settings(&inst.dir);
     let log_path = boot_log(inst);
     crate::boot::rotate_log(&log_path);
@@ -1477,6 +1587,8 @@ fn start_one(inst: &Instance, others: &[Status], mtlvk_wait: Option<&Path>) -> R
         .env("A64_DPREFIX", &inst.prefix)
         .env_remove("A64_RUNTIME")
         .env_remove("X86SIM_A64_JITCACHE_DIR")
+        // (set below; a stalled phone is restarted from its boot's environment, crate::bootwatch)
+        .env_remove("A64_MTLVK_WAIT")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -1495,10 +1607,12 @@ fn start_one(inst: &Instance, others: &[Status], mtlvk_wait: Option<&Path>) -> R
         cmd.env("SIMFB_RING_LINUX", format!("/dev/shm/{}", ring.file_name().unwrap_or_default().to_string_lossy()));
     }
     if s.share_mtlvk && s.metal != "0" {
+        // (looked up first: a phone that ends its start meanwhile has its helper up, which shared_mtlvk then finds)
+        let starter = helper_starter(inst, &s);
         if let Some(sock) = shared_mtlvk(inst, others, &s.gpu) {
             cmd.env("A64_MTLVK_SOCKET", sock);
-        } else if let Some(w) = mtlvk_wait {
-            cmd.env("A64_MTLVK_WAIT", std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
+        } else if let Some(o) = starter {
+            cmd.env("A64_MTLVK_WAIT", std::fs::canonicalize(&o.state_dir).unwrap_or(o.state_dir));
         }
     }
     let mut child = cmd.spawn().context("starting x86sim ctl boot")?;
@@ -1515,6 +1629,10 @@ fn start_one(inst: &Instance, others: &[Status], mtlvk_wait: Option<&Path>) -> R
 /// whichever phone started it); a restart keeps it (`restart`).
 /// A device of a pair set to go together (crate::pairs) stops its running partner too, side by side.
 pub fn stop(inst: &Instance, st: Option<&Status>) -> Result<()> {
+    if inst.retail.is_some() {
+        let _ = crate::queue::stopped(&inst.dir);
+        return crate::retail::stop(inst);
+    }
     // stopped for good: its holder's slot goes with it (a holder that stops its own device to start it again, a
     // pool's reset, keeps it)
     let _ = crate::queue::stopped(&inst.dir);
@@ -1576,6 +1694,10 @@ pub fn stop_gpu_helper(state_dir: &Path, prefix: &Path) {
 
 /// Stops a phone's container only (the dirs the running boot really uses, from its status).
 fn stop_container(inst: &Instance, st: Option<&Status>) -> Result<()> {
+    // a retail device has none: its own stop (the simulator's took its frame ring and left it running)
+    if inst.retail.is_some() {
+        return crate::retail::stop(inst);
+    }
     let state_dir = st.map(|s| s.state_dir.clone()).unwrap_or_else(|| inst.state_dir.clone());
     let prefix = st.map(|s| s.prefix.clone()).unwrap_or_else(|| inst.prefix.clone());
     // a paused phone's darlingserver must answer darling shutdown
@@ -1593,6 +1715,16 @@ pub fn log_sources(inst: &Instance, st: Option<&Status>) -> Vec<crate::logs::Src
     // one mtlvk log per GPU this state dir's boots started a helper on (mtlvk<key>.log; auto's is mtlvk.log)
     let mut gpu_logs: Vec<PathBuf> = crate::gpu::pidfiles_in(&state_dir).into_iter().map(|p| p.with_extension("log")).filter(|p| p.file_name() != Some(std::ffi::OsStr::new("mtlvk.log"))).collect();
     gpu_logs.insert(0, crate::rundir::sockets(&state_dir).join("mtlvk.log"));
+    // a retail device: ikernel's and gpu-host's logs, launchd's in the device, openurl's in its data
+    if inst.retail.is_some() {
+        return vec![
+            Src::Dir("System", crate::devlife::data(&inst.dir).join("var/log")),
+            Src::File("Boot", "start", boot_log(inst)),
+            Src::File("Boot", "ikernel", state_dir.join("ikernel.log")),
+            Src::File("Boot", "launchd", crate::retail::guest::at_root(&inst.dir, "/private/var/log/com.apple.xpc.launchd/launchd.log")),
+            Src::File("Graphics", "gpu-host", state_dir.join("gpu-host.log")),
+        ];
+    }
     let mut v = vec![
         Src::Dir("System", inst.log_dir.clone()),
         Src::Dir("Translator", prefix.join("private/var/tmp/x86sim-a64")),
@@ -1637,8 +1769,9 @@ pub fn delete_plan(inst: &Instance) -> Vec<PathBuf> {
     if inst.state_dir == own_state && inst.state_dir.exists() {
         v.push(inst.state_dir.clone());
     }
+    // (the GPU helper this phone started may serve others still: without its socket they could not get a new one either)
     let sockets = crate::rundir::sockets(&inst.state_dir);
-    if sockets.exists() {
+    if sockets.exists() && !crate::boot::mtlvk::serves_others(&sockets, Some(&inst.prefix)) {
         v.push(sockets);
     }
     for ring in [inst.ring.clone(), ring_for(&inst.id)] {
@@ -1677,7 +1810,8 @@ pub fn delete(inst: &Instance, st: Option<&Status>) -> Result<()> {
     for p in plan.iter().filter(|p| p.symlink_metadata().is_ok()) {
         let r = if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             std::fs::remove_file(p)
-        } else if p == &inst.prefix && *p == own_prefix(&inst.id) {
+        } else if (p == &inst.prefix && *p == own_prefix(&inst.id)) || p == &inst.dir {
+            // (a retail device's Data volume, and its overlay's work folder, hold folders without the owner's write permission)
             remove_own_tree(p)
         } else {
             std::fs::remove_dir_all(p)
@@ -1945,13 +2079,32 @@ mod shared_pss_tests {
         assert!(s.get((10, 501), now, ttl).is_none() && s.get((11, 600), now, ttl).is_none());
         let mut s = s;
         s.fresh.push(((12, 700), (8.0, now)));
-        s.save(now, PSS_EVERY.as_secs_f64());
+        s.save(now, 0.0);
         let text = crate::fsx::read(&path);
         let back = SharedPss::parse(&text);
         assert!(back.contains_key(&(10, 500)) && back.contains_key(&(12, 700)) && !back.contains_key(&(11, 600)), "{back:?}");
         // #308: the writer's re-read interval goes with its readings (another process takes them for that long)
         assert_eq!(SharedPss::every_of(&text), 12.0);
         assert_eq!(SharedPss::every_of("# every 900\n"), PSS_MAX.as_secs_f64());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A command that polled one phone keeps the readings of all the others, and how long they stand
+    #[test]
+    fn one_phones_reading_keeps_the_others() {
+        let d = std::env::temp_dir().join(format!("x86sim-pss-all-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("x86sim-pss.txt");
+        let now = crate::now();
+        let others: String = (0..1000).map(|p| format!("{p} 5 1.0 {:.1}\n", now - 100.0)).collect();
+        std::fs::write(&path, format!("# every 120.0\n{others}")).unwrap();
+        SharedPss { path: path.clone(), map: HashMap::new(), fresh: vec![((2000, 5), (8.0, now))], every: 120.0 }.save(now, 0.0003);
+        let text = crate::fsx::read(&path);
+        assert!(SharedPss::parse(&text).len() == 1001 && SharedPss::every_of(&text) > 119.0, "{}", &text[..20]);
+        // one that read them all sets it
+        let all = (0..1001).map(|p| ((p, 5), (8.0, now))).collect();
+        SharedPss { path: path.clone(), map: HashMap::new(), fresh: all, every: 120.0 }.save(now, 0.0003);
+        assert!(SharedPss::every_of(&crate::fsx::read(&path)) < 16.0);
         let _ = std::fs::remove_dir_all(&d);
     }
 

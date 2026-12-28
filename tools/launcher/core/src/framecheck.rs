@@ -1,11 +1,14 @@
 //! Coarse checks of a device's newest frame, for boot waits and smoke tests (`x86sim wait home`, `x86sim ctl
 //! framecheck`, the launcher's sim status), on a 118x256 grid of samples:
 //! - home: not the boot logo (~98% dark) and either colourful wallpaper (mean saturation > 25) or enough bright pixels
-//!   (icons / dock, > 5%) for a black wallpaper; tvOS: the dim grey shelf, under 90% dark;
+//!   (icons / dock, > 5%) for a black wallpaper; tvOS: the dim grey shelf, under 90% dark. An iPhone's or iPad's with
+//!   too few icons on black for that: [`DarkHome`], in the waits for home and the boot watch;
 //! - app: a light-mode app page (> 60% bright) and, with a reference `stats`, different from it (mean abs diff > 20).
 //!
 //! `wait home` also waits for the device's input, and `wait home|app` for its app list to answer once (crate::health,
 //! #442, #443).
+use crate::boot::proc::{self, Proc};
+use crate::instance::Instance;
 use crate::ring::{self, Frame};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -97,6 +100,49 @@ pub fn check(st: Option<Stats>, kind: &str, reference: Option<&Value>, tvos: boo
     (ok, d.to_string())
 }
 
+/// A home screen the pixels can't tell: a few icons on black (an iPhone Duo's two: 97% dark, 0.8% bright, saturation
+/// 0.9), for iPhones and iPads. SpringBoard is asked for it (health::at_home), but only once something in colour has
+/// been on screen for SETTLE:
+/// - SpringBoard names its icons while the boot logo is still up (seen for a second); the logo is grey, saturation 0;
+/// - every boot shows its icons on black for about a second before the wallpaper: such a phone passes on its pixels
+///   meanwhile, and the boot watch turns accessibility on in none of them.
+#[derive(Debug, Default)]
+pub struct DarkHome {
+    /// the boot (its launchd's pid), and since when it shows something in colour
+    since: Option<(u32, Instant)>,
+}
+
+impl DarkHome {
+    const SETTLE: Duration = Duration::from_secs(2);
+    /// the least mean saturation of a frame with something in colour
+    const COLOUR: f64 = 0.1;
+
+    /// One poll, after the pixels said no: at home? The boot is then marked so (instance::mark_home).
+    pub fn poll(&mut self, inst: &Instance) -> bool {
+        if inst.platform != "ios" {
+            return false;
+        }
+        let Some(launchd) = crate::devlife::launchd_pid(&inst.dir) else { return false };
+        let Some(boot) = Proc(launchd).stat().map(|s| proc::boot_time() + s.start as f64 / proc::hz()) else { return false };
+        let shown = ring::Ring::new(&crate::ax::screen_ring(inst)).latest().is_some_and(|f| f.t_ns as f64 / 1e9 >= boot - 2.0 && in_colour(&f));
+        if !shown {
+            self.since = None;
+            return false;
+        }
+        let since = self.since.filter(|s| s.0 == launchd).map_or_else(Instant::now, |s| s.1);
+        self.since = Some((launchd, since));
+        let ok = since.elapsed() >= Self::SETTLE && crate::health::at_home(inst);
+        if ok {
+            crate::instance::mark_home(inst, launchd);
+        }
+        ok
+    }
+}
+
+fn in_colour(f: &Frame) -> bool {
+    stats(f).is_some_and(|s| s.sat > DarkHome::COLOUR)
+}
+
 /// What the checks read: an explicit ring, else the default ring / the device's dump; the device (tvOS, its input)
 #[derive(Debug, Clone)]
 pub struct Source {
@@ -121,19 +167,23 @@ impl Source {
         check(self.stats(), kind, reference, is_tvos(&self.device))
     }
 
-    /// `wait home|app <secs>`: polls every 2 s until the check passes, then the device's input for `home`, one answer
-    /// of its app list, and for `home` SpringBoard's accessibility naming its icons (health::icons_answer: a tap on an
-    /// icon by name works at once) (for the rest of the time, at least 30 s: they come up around home). The verdict
-    /// and the line to print.
+    /// `wait home|app <secs>`: polls every 2 s until the check passes (for `home`, or DarkHome's), then the device's
+    /// input for `home`, one answer of its app list, and for `home` SpringBoard's accessibility naming its icons
+    /// (health::icons_answer: a tap on an icon by name works at once) (for the rest of the time, at least 30 s: they
+    /// come up around home). The verdict and the line to print.
     pub fn wait(&self, kind: &str, secs: f64, reference: Option<&Value>) -> (bool, String) {
         if self.ring.is_none() && !self.device.join("sim.env").is_file() {
             return (false, format!("no device {} (x86sim device list)", self.device.display()));
         }
         let end = Instant::now() + Duration::from_secs_f64(secs.max(0.0));
+        // (a ring of no device is checked on its pixels alone)
+        let mut dark = (kind == "home" && self.ring.as_deref().is_none_or(|r| device_of_ring(r).is_some())).then(DarkHome::default);
         loop {
             let (ok, info) = self.check(kind, reference);
+            let inst = crate::instance::load(&self.device);
+            let ok = ok || dark.as_mut().is_some_and(|d| d.poll(&inst));
             if ok {
-                let (inst, left) = (crate::instance::load(&self.device), || end.saturating_duration_since(Instant::now()).max(Duration::from_secs(30)));
+                let left = || end.saturating_duration_since(Instant::now()).max(Duration::from_secs(30));
                 if kind == "home" {
                     let inp = crate::health::wait_input(&inst, left());
                     if !inp.ready() && !matches!(inp, crate::health::InputState::None(_)) {
@@ -151,7 +201,7 @@ impl Source {
                 return (ok, info);
             }
             // a boot the watchdog left stalled comes no further (#440)
-            if let Some(why) = crate::bootwatch::stalled(&crate::instance::load(&self.device).state_dir).filter(|_| crate::devlife::running(&self.device)) {
+            if let Some(why) = crate::bootwatch::stalled(&inst.state_dir).filter(|_| crate::devlife::running(&self.device)) {
                 return (false, format!("its boot {why}"));
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -202,5 +252,15 @@ mod tests {
         let same = serde_json::to_value(&white).unwrap();
         assert!(!check(Some(white), "app", Some(&same), false).0);
         assert_eq!(check(None, "home", None, false), (false, "no frame".into()));
+    }
+
+    #[test]
+    fn a_dark_home_is_no_boot_logo() {
+        // white on black, 2%: the boot logo; two coloured icons on black, 2%: a home screen, but not to the pixels
+        let part = |c: [u8; 3]| solid(300, 600, move |x, y| if x < 60 && y < 60 { c } else { [0, 0, 0] });
+        let (logo, icons) = (part([255, 255, 255]), part([40, 120, 250]));
+        assert!(!in_colour(&logo));
+        assert!(in_colour(&icons));
+        assert!(!check(stats(&icons), "home", None, false).0);
     }
 }

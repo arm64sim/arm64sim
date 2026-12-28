@@ -1,14 +1,15 @@
 //! A copied device's absolute data/ paths rewritten to its own (device create, clone, saved restore, the pool).
 //!
 //! The simulator sees a device's data as /Volumes/SystemRoot<repo>/var/<device>/data, and many stores keep that path
-//! absolute: a copy of var/device-a64's data kept the base device's (lsd's csstore held every app's container there,
-//! so a clone's apps ran in the base phone's containers). containermanagerd and MobileInstallation resolve containers
+//! absolute: a copy of var/device-a64's data kept the base device's (lsd's csstore holds every app's container, so a
+//! clone's apps ran in the base phone's containers). containermanagerd and MobileInstallation resolve containers
 //! under HOME at run time; the rest are caches and preferences:
 //!   - plists (also ones nested as data: NSKeyedArchiver blobs, FrontBoard's values): rewritten value by value;
 //!   - sqlite dbs: text cells replaced, blob cells that are plists rewritten, then vacuumed (freed pages kept old rows);
 //!   - other text: replaced; symlinks with an absolute target (MobileAsset's *_latest.locker): relinked;
-//!   - lsd's csstores, CoreSpotlight indexes, e5rt caches, Biome stream segments and os_log archives: deleted (rebuilt,
-//!     or past events);
+//!   - lsd's csstores: strings and plists rewritten in them (crate::csstore), or deleted when that is not certain (lsd
+//!     builds the database again at the first boot: 45 CPU s);
+//!   - CoreSpotlight indexes, e5rt caches, Biome stream segments and os_log archives: deleted (rebuilt, or past events);
 //!   - anything else that still has the old path is reported.
 //!
 //! Only the copy's files are written (a reflinked file is copied on write; the base phone is never touched).
@@ -46,11 +47,24 @@ impl Repath {
 
     /// A plist (binary or XML) with its paths rewritten, in its own format; None when it has none or is unreadable
     fn plist(&self, b: &[u8]) -> Option<Vec<u8>> {
-        memmem::find(b, self.old.trim_end_matches('/').as_bytes())?;
+        crate::csstore::find(b, self.old.trim_end_matches('/'))?;
         let v = self.value(Value::from_reader(std::io::Cursor::new(b)).ok()?);
         let mut out = vec![];
         if b.starts_with(b"bplist") { v.to_writer_binary(&mut out) } else { v.to_writer_xml(&mut out) }.ok()?;
         Some(out)
+    }
+
+    /// lsd's database with its paths rewritten; None when that is not certain
+    fn csstore(&self, b: Vec<u8>) -> Option<Vec<u8>> {
+        crate::csstore::rewrite(b, &self.old, &self.new, &|d| {
+            // (LaunchServices puts "lnch" before a plist whose known keys it has shortened)
+            let (tag, plist) = d.split_at(if d.starts_with(b"lnchbplist00") { 4 } else { 0 });
+            if plist.starts_with(b"bplist00") {
+                Some([tag, &self.plist(plist)?].concat())
+            } else {
+                Some(self.str(std::str::from_utf8(d).ok()?).into_bytes())
+            }
+        })
     }
 
     fn sqlite(&self, db: &Path) -> Result<usize> {
@@ -141,8 +155,15 @@ pub fn repath_as(dir: &Path, dev: &Path, base: &Path, force: bool, log: &mut dyn
             continue;
         }
         if rel(p).starts_with("var/db/lsd/") && name.ends_with(".csstore") {
-            std::fs::remove_file(p)?;
-            writeln!(log, "  deleted {} (lsd rebuilds it)", rel(p))?;
+            // (lsd's marker of changes it had not saved: the next boot drops the database, boot's drop_unsaved_apps_db)
+            let unsaved = p.with_file_name("com.apple.LaunchServices.dirty").exists();
+            let kept = !unsaved && std::fs::read(p).ok().and_then(|b| r.csstore(b)).is_some_and(|b| put(p, &b).is_ok());
+            if kept {
+                writeln!(log, "  rewrote {}", rel(p))?;
+            } else {
+                std::fs::remove_file(p)?;
+                writeln!(log, "  deleted {} (lsd rebuilds it)", rel(p))?;
+            }
             continue;
         }
         // a Biome stream segment: a fixed-size framed event log (only past events go)
@@ -187,10 +208,7 @@ pub fn repath_as(dir: &Path, dev: &Path, base: &Path, force: bool, log: &mut dyn
                 }
             }
         };
-        let tmp = PathBuf::from(format!("{}.repath", p.display()));
-        std::fs::write(&tmp, nb)?;
-        copy_stat(&p, &tmp)?;
-        std::fs::rename(&tmp, &p)?;
+        put(&p, &nb)?;
         writeln!(log, "  rewrote {}", rel(&p))?;
     }
     dbs.sort();
@@ -223,6 +241,13 @@ fn replace(b: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The file `p` with the content `b`, its mode and times kept; as it was when that fails (a full disk)
+fn put(p: &Path, b: &[u8]) -> std::io::Result<()> {
+    let tmp = PathBuf::from(format!("{}.repath", p.display()));
+    let done = std::fs::write(&tmp, b).and_then(|()| copy_stat(p, &tmp)).and_then(|()| std::fs::rename(&tmp, p));
+    done.inspect_err(|_| drop(std::fs::remove_file(&tmp)))
+}
+
 /// `dst` gets `src`'s mode and times
 fn copy_stat(src: &Path, dst: &Path) -> std::io::Result<()> {
     let md = std::fs::metadata(src)?;
@@ -248,5 +273,39 @@ mod tests {
         let inner = Value::from_reader(std::io::Cursor::new(d.get("n").and_then(Value::as_data).unwrap())).unwrap();
         assert_eq!(inner, Value::Array(vec!["/V/a/dev-2/x".into()]));
         assert_eq!(replace(b"a/V/a/dev/b/V/a/dev/", b"/V/a/dev/", b"/N/"), b"a/N/b/N/");
+    }
+
+    /// lsd's database keeps its place with the clone's paths, and goes when it cannot be rewritten or had unsaved changes
+    #[test]
+    fn keeps_lsds_database_only_when_certain() {
+        let t = crate::dev::testutil::tmp("repath-csstore");
+        let (base, dev) = (t.join("device-tpl"), t.join("device-1"));
+        let lsd = dev.join("data/var/db/lsd");
+        let store = lsd.join("System-com.apple.LaunchServices-35651614-v2.csstore");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&lsd).unwrap();
+        let app = |d: &Path| format!("{}data/Containers/Data/Application/A", sim_path(d));
+        let plist = |d: &Path, plugin: &str| {
+            let mut b = b"lnch".to_vec();
+            Value::Dictionary([("Path".to_string(), Value::from(app(d) + plugin))].into_iter().collect()).to_writer_binary(&mut b).unwrap();
+            b
+        };
+        // (the second plist has its path in UTF-16)
+        let db = |d: &Path| crate::csstore::tests::db(&[app(d).as_bytes(), b"com.example.app"], &[&plist(d, "/X.appex"), &plist(d, "/Çizim 微信.app/X.appex")]);
+        let run = |b: &[u8]| {
+            std::fs::write(&store, b).unwrap();
+            assert_eq!(repath(&dev, &base, true, &mut std::io::sink()).unwrap(), Vec::<String>::new());
+            std::fs::read(&store).ok()
+        };
+        assert_eq!(crate::csstore::tests::read(&run(&db(&base)).unwrap()), crate::csstore::tests::read(&db(&dev)));
+        let mut damaged = db(&base);
+        damaged[6] ^= 1;
+        assert_eq!(run(&damaged), None);
+        std::fs::write(lsd.join("com.apple.LaunchServices.dirty"), "").unwrap();
+        assert_eq!(run(&db(&base)), None);
+        // a write that fails (here: over a folder) leaves no temporary file
+        assert!(put(&lsd, b"x").is_err());
+        assert_eq!(std::fs::read_dir(lsd.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(t).unwrap();
     }
 }

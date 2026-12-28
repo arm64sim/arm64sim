@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Mon, 28 Dec 2026 05:15:00 -0800
+Subject: [PATCH] rt platform: stub used_color_attachments absent from x86Sim's
+ metal2vulkan
+
+iDroid's cmdbuf-forward-used-color-attachment-mask-to-runtime.patch reads
+RenderPipeline::used_color_attachments() and sets
+RenderPassDescriptor::used_color_attachments, which live in iDroid's
+Runtime-prune-unused-trailing-Memoryless-color-attac.patch and are not
+yet in x86Sim's metal2vulkan (f10727a6).
+
+Keep the conservative default (u8::MAX, all attachments used) and leave
+the runtime pass descriptor's field unset until x86sim/metal2vulkan
+carries that pruning patch.
+
+Upstream-Status: Inappropriate [until x86sim/metal2vulkan carries iDroid's Runtime-prune-unused-trailing-Memoryless-color-attac.patch]
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs      | 2 +-
+ crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index d8de3dd..9ae538c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -495,7 +495,7 @@ impl PassFields {
+             raw => return Err(format!("the visibility result type {raw}")),
+         };
+         out.render_area_hint = pass.render_area_hint;
+-        out.used_color_attachments = pass.used_color_attachments;
++        let _ = pass.used_color_attachments;
+         Ok(out)
+     }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 918ee89..6dfcf5a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -865,7 +865,7 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+     }
+ 
+     fn used_color_attachments(&self) -> u8 {
+-        self.rt.used_color_attachments()
++        u8::MAX
+     }
+ 
+     /// The driver's creates of the state's main pipelines (its content's triangle or patch

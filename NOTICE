@@ -18,6 +18,22 @@ Darling              GPL-3.0 (parts APSL-2.0, BSD, MIT: see    https://github.co
                      darlingserver, launchd)
 dynarmic             0BSD                                      https://github.com/x86sim/dynarmic (branch x86sim)
 metal2vulkan         GPL-2.0-or-later OR LGPL-3.0-or-later     https://github.com/x86sim/metal2vulkan (branch x86sim)
+iDroid (ikernel,     GPL-3.0-or-later; no rights to the name   https://github.com/tiann/iDroid; x86Sim's changed
+fwprep, gpu-host,    "iDroid" or its picture (section 7(e))    version: branch x86sim of its fork (external/idroid in
+idroid-installd,                                               .gitmodules; docs/REPOS.md says what it changes)
+guest components:
+retail devices)
+reims-vgpu (retail   GPL-2.0-or-later OR LGPL-3.0-or-later     https://github.com/steelbrain/reims-vgpu, with the
+devices' graphics)                                             patches in external/idroid's gpu/patches/reims-vgpu;
+                                                               each commit shipped is a tag of our copy,
+                                                               https://github.com/x86sim/reims-vgpu
+iDroid's guest       GPL-3.0-or-later (iDroid);                iDroid's release v0.12.0 (its APK, pinned in
+programs (retail     GPL-2.0-or-later OR LGPL-3.0-or-later     build/retail.sh), built from that tag of
+devices: daemons,    (reims-vgpu's Metal driver)               https://github.com/tiann/iDroid; licenses/
+sound and Metal                                                idroid-guest-SOURCE says which file comes from
+drivers)                                                       where
+SDL3 (in             Zlib                                      https://github.com/libsdl-org/SDL (3.4.22, built
+libreims_vgpu.so)                                              by the sdl3-sys crate of reims-vgpu's Cargo.lock)
 astcenc              Apache-2.0                                linux/arm64jit/third_party/astcenc
 lzfse                BSD-3-Clause (Apple Inc.)                 linux/arm64jit/third_party/lzfse
 ipsw (tool)          MIT                                       https://github.com/blacktop/ipsw
@@ -26,8 +42,10 @@ rcodesign (tool)     MPL-2.0                                   https://github.co
 Web Inspector        BSD-2-Clause (WebKit; with CodeMirror MIT,    https://webkitgtk.org/releases/webkitgtk-2.54.3.tar.xz
 frontend             Esprima BSD-2-Clause, three.js MIT, CSS    (Source/WebInspectorUI; files taken from the
 (WebInspectorUI)     documentation MIT)                        built webkit2gtk-4.1 2.54.3-1 package)
-lavapipe             MIT and others (Mesa); LLVM linked in:      https://archive.mesa3d.org/mesa-26.2.5.tar.xz
+lavapipe             MIT and others (Mesa); LLVM linked in:      https://archive.mesa3d.org/mesa-26.2.8.tar.xz
 (libvulkan_lvp.so)   Apache-2.0 WITH LLVM-exception             (built by build/lavapipe.sh; licenses/lavapipe-LICENSE)
+vrooom               Apache-2.0; Cranelift linked in:           https://github.com/x86sim/vrooom (branch x86sim; built by
+(libvulkan_vrooom.so) Apache-2.0 WITH LLVM-exception             build/vrooom.sh; licenses/vrooom-LICENSE lists its crates)
 x86sim-dsc-builder   APSL-2.0 (Apple dyld, XNU, cctools);        https://github.com/apple-oss-distributions/dyld (dyld-1378;
 (and -1323)          GPL-3.0-or-later (linux/dsc-builder);       -1323: dyld-1323.3)
                      Apache-2.0 WITH LLVM-exception (LLVM);      (built by build/dsc-builder.sh;
@@ -48,11 +66,15 @@ openusd (adapted:    MIT                                       https://github.co
 the USD crate-file                                             (the license text is in the file's header)
 decoding in core
 devicemodel/usd.rs)
-Rust crates          MIT / Apache-2.0 and others: see each     tools/launcher/Cargo.lock, linux/mtlvk/Cargo.lock
-                     crate (crates.io)
+Rust crates          MIT / Apache-2.0 and others: see each     tools/launcher/Cargo.lock, linux/mtlvk/Cargo.lock,
+                     crate (crates.io)                         reims-vgpu's Cargo.lock (retail devices)
 
-Not included, never redistributed: Apple's iOS simulator runtimes, Xcode SDKs and macOS host data. x86Sim downloads
-the iOS runtime from Apple on the user's machine; pre-translated (AOT) images and caches made from it stay there.
+Not included, never redistributed: Apple's iOS simulator runtimes, Apple's device firmware, Xcode SDKs and macOS host
+data. x86Sim downloads the iOS runtime and a retail device's firmware from Apple on the user's machine; pre-translated
+(AOT) images, prepared firmware and caches made from them stay there.
+
+The name "iDroid" and the iDroid picture belong to the iDroid project. x86Sim is not iDroid, and the iDroid project
+neither made, tested nor endorses x86Sim or the changed parts of iDroid in it: report problems with them to x86Sim.
 
 Apple, iPhone, iPad, iOS, Xcode and Metal are trademarks of Apple Inc. x86Sim is not affiliated with or endorsed by
 Apple Inc.

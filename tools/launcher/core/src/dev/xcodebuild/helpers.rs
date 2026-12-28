@@ -1022,10 +1022,10 @@ pub fn metadata_main(argv: Vec<OsString>) -> Result<i32> {
             log_line(TOOL, ai::EMPTY);
             None
         }
-        Ok(Extraction::Found(data, at)) => {
+        Ok(Extraction::Found(data, at, package)) => {
             log_line(TOOL, "Writing Metadata.appintents");
             let root = o.output.join("Metadata.appintents");
-            ai::write_metadata(&root, &data, &o.xcode_version)?;
+            ai::write_metadata(&root, &data, package.as_ref(), &o.xcode_version)?;
             log_line(TOOL, &format!("Metadata root: {}", root.display()));
             Some((data, at))
         }

@@ -21,6 +21,7 @@ struct Report {
     update_available: Option<bool>,
     installed: Option<String>,
     restart_note: Option<String>,
+    image_note: Option<String>,
     error: Option<String>,
 }
 
@@ -38,7 +39,7 @@ impl Report {
         if let Some(path) = &self.installed {
             println!("Installed {} at {path}", self.latest.as_deref().unwrap_or_default());
         }
-        if let Some(note) = &self.restart_note {
+        for note in [&self.restart_note, &self.image_note].into_iter().flatten() {
             println!("{note}");
         }
         if let Some(error) = &self.error {
@@ -70,6 +71,7 @@ fn run(cmd: &Cmd, current: String, target: Option<&Path>, latest: impl FnOnce(&s
         Ok(path) => {
             report.installed = Some(path.display().to_string());
             report.restart_note = notes(update::restart_note(), x86sim_core::share::status().map(|st| st.pid));
+            report.image_note = update::image_note(&path);
             (0, report)
         }
         Err(e) => report.failed(1, format!("couldn't install {}: {e:#}", rel.tag)),
@@ -126,7 +128,7 @@ mod tests {
         assert_eq!(code, 3);
         assert_eq!(serde_json::to_value(report).unwrap(), serde_json::json!({
             "current": "0.12.9", "channel": "stable", "latest": "v0.13.0", "update_available": true,
-            "installed": null, "restart_note": null, "error": null
+            "installed": null, "restart_note": null, "image_note": null, "error": null
         }));
     }
 

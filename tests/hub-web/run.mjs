@@ -274,9 +274,31 @@ for (const [w, hh] of [[1280, 860], [800, 700], [390, 760]]) {
     await vp(w, hh);
   }
   await hoverAll(`in a device's own window ${w}×${hh}`, "[role=toolbar] [data-tip]");
+  // made lower than its tools: they go into columns beside each other, all inside the window and off the screen
+  for (const [lw, lh] of [[630, 344], [360, 260]]) {
+    await vp(lw, lh);
+    ok(await waitFor(`(() => { const s = document.querySelector('.screenwrap').getBoundingClientRect(), b = [...document.querySelectorAll('[role=toolbar] [data-tip]')].map(e => e.getBoundingClientRect()).filter(r => r.width > 0); // (not the closed menu's)
+      return b.length > 10 && new Set(b.map(r => Math.round(r.left))).size > 1 && b.every(r => r.top >= 40 && r.bottom <= innerHeight && r.right <= innerWidth && r.left >= s.right); })()`, 3000), `Own window ${lw}×${lh}: every tool inside it, beside the screen`);
+  }
   await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: fit.result.identifier });
 }
 await vp(1280, 860);
+
+{
+  const twin = join(T, "root/var/device-a64-twin");
+  mkdirSync(join(twin, "data/var/log"), { recursive: true });
+  writeFileSync(join(twin, "sim.env"), "SIMULATOR_UDID=00000000-0000-0000-0000-00000000AA02\n");
+  writeFileSync(join(twin, "name"), "device-a64-logtest\n");
+  const listed = async (n) => (await (await fetch(base + "/api/phones", { headers: h })).json()).phones.length === n;
+  const before = (await (await fetch(base + "/api/phones", { headers: h })).json()).phones.length;
+  for (let k = 0; k < 50 && !(await listed(before + 1)); k++) await sleep(100);
+  ok(await listed(before + 1), "Device page: a second device is listed, named like the first one's folder");
+  await cdp("Page.navigate", { url: base + "/?nodesync#/phone/device-a64-logtest" });
+  await cdp("Page.reload");
+  ok(await waitFor("document.querySelector('h1')?.textContent.trim() === 'logtest'", 8000), "Device page: the address's folder wins over another device's name");
+  rmSync(twin, { recursive: true, force: true });
+  for (let k = 0; k < 50 && (await listed(before + 1)); k++) await sleep(100);
+}
 
 // ---- the log panel (the fake device's log)
 await cdp("Page.navigate", { url: base + "/?nodesync#/phone/device-a64-logtest" });

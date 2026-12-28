@@ -8,8 +8,9 @@ use crate::exit::fail;
 use crate::instance::Instance;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Linux's / as seen inside Darling
@@ -48,8 +49,9 @@ impl Dev {
         Dev::new(crate::devlife::configured_device())
     }
 
+    /// Its data (crate::devlife::data): where host/openurl's queue and answers are
     pub fn data(&self) -> PathBuf {
-        self.dir.join("data")
+        crate::devlife::data(&self.dir)
     }
 
     /// A value of the device's sim.env (KEY=value lines)
@@ -63,10 +65,16 @@ impl Dev {
     }
 }
 
-/// The pid inside Darling's pid namespace of a Linux process (the last NSpid of its status)
+/// A Linux process's pids, from this namespace inwards (NSpid of its status). In nonroot mode Darling has no pid
+/// namespace of its own, so a phone's process has only the one.
+pub(crate) fn nspids(pid: u32) -> Vec<u32> {
+    let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    st.lines().find_map(|l| l.strip_prefix("NSpid:")).unwrap_or_default().split_whitespace().filter_map(|p| p.parse().ok()).collect()
+}
+
+/// The pid inside Darling's pid namespace of a Linux process
 pub(crate) fn nspid(pid: u32) -> Option<u32> {
-    let st = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    st.lines().find_map(|l| l.strip_prefix("NSpid:"))?.split_whitespace().next_back()?.parse().ok()
+    nspids(pid).pop()
 }
 
 /// `n` (up to 32) random lowercase hex digits
@@ -146,6 +154,10 @@ pub fn app_info(dev: &Dev, bid: &str) -> Result<Value> {
 
 /// Environment for an app whose os_log goes to <data>/var/log/oslog.<executable>.<pid>.log
 pub fn oslog_env(dev: &Dev) -> Map<String, Value> {
+    // (a retail device's data is its user's home in the device: crate::retail::guest)
+    if crate::retail::is_retail(&dev.dir) {
+        return crate::openurl::oslog_env_in(&format!("{}/var/log", crate::retail::guest::HOME));
+    }
     crate::openurl::oslog_env(&dev.data())
 }
 
@@ -164,14 +176,29 @@ pub fn simctl_child_env(env: &mut Map<String, Value>) {
 struct Guest {
     ns: PathBuf,
     scope: Option<PathBuf>,
+    inst: Instance,
 }
 
 impl Guest {
     fn of(dev: &Dev) -> Option<Self> {
+        let inst = crate::instance::load(&dev.dir);
         let pid = crate::devlife::launchd_pid(&dev.dir)?;
-        let ns = std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+        // (a retail device's processes are in the PID namespace of its ikernel, the boot's grandchild)
+        let in_ns = if inst.retail.is_some() { crate::retail::install::ikernel_pid(&inst)? } else { pid };
+        let ns = std::fs::read_link(format!("/proc/{in_ns}/ns/pid")).ok()?;
         let scope = crate::boot::proc::Proc(pid).cgroup().and_then(|cg| crate::oom::phone_scope(&cg));
-        Some(Self { ns, scope })
+        Some(Self { ns, scope, inst })
+    }
+
+    /// A process's command line: argv[0] to argv[2] (a retail device's: its executable, crate::procs::program)
+    fn argv(&self, pid: u32) -> Vec<String> {
+        if self.inst.retail.is_some() {
+            return vec![crate::procs::program(&self.inst, pid)];
+        }
+        let Ok(f) = std::fs::File::open(format!("/proc/{pid}/cmdline")) else { return vec![] };
+        let mut b = vec![];
+        let _ = f.take(8192).read_to_end(&mut b);
+        b.splitn(4, |c| *c == 0).take(3).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
     }
 
     fn find<T>(&self, mut check: impl FnMut(u32) -> Option<T>) -> Option<T> {
@@ -198,8 +225,8 @@ struct AppProcess {
 }
 
 impl AppProcess {
-    fn new(host: u32) -> Option<Self> {
-        Some(Self { host: ProcId::of(host)?, guest: nspid(host)? })
+    fn new(g: &Guest, host: u32) -> Option<Self> {
+        Some(Self { host: ProcId::of(host)?, guest: crate::appstate::guest_pid(&g.inst, host) })
     }
 
     fn alive(self) -> bool {
@@ -216,7 +243,7 @@ impl AppWatch {
         if let Some(p) = self.0.get().filter(|p| p.guest as i64 == pid) {
             return p.alive();
         }
-        let p = Guest::of(dev).and_then(|g| g.find(|d| AppProcess::new(d).filter(|p| p.guest as i64 == pid)));
+        let p = Guest::of(dev).and_then(|g| g.find(|d| AppProcess::new(&g, d).filter(|p| p.guest as i64 == pid)));
         self.0.set(p);
         p.is_some()
     }
@@ -262,11 +289,8 @@ fn app_process(dev: &Dev, bid: &str, wait: f64) -> Result<Option<AppProcess>> {
     let end = Instant::now() + Duration::from_secs_f64(wait.max(0.0));
     for tries in 1.. {
         let found = Guest::of(dev).and_then(|g| g.find(|d| {
-            let f = std::fs::File::open(format!("/proc/{d}/cmdline")).ok()?;
-            let mut b = vec![];
-            let _ = f.take(8192).read_to_end(&mut b);
-            let argv: Vec<String> = b.splitn(4, |c| *c == 0).take(3).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            is_app(&argv).then(|| AppProcess::new(d)).flatten()
+            let argv = g.argv(d);
+            (!argv.is_empty() && is_app(&argv)).then(|| AppProcess::new(&g, d)).flatten()
         }));
         if found.is_some() {
             return Ok(found);
@@ -383,7 +407,7 @@ pub fn terminate(dev: &Dev, bid: &str) -> Result<()> {
 /// get_app_container's lines: app, data, groups (id <tab> path each) or one group's
 pub fn container(dev: &Dev, bid: &str, kind: &str) -> Result<Vec<String>> {
     let info = app_info(dev, bid)?;
-    let s = |v: &Value| linux_path(v.as_str().unwrap_or(""));
+    let s = |v: &Value| host(dev, v.as_str().unwrap_or(""));
     let groups = info["GroupContainers"].as_object().cloned().unwrap_or_default();
     Ok(match kind {
         "app" => vec![s(&info["Path"])],
@@ -391,6 +415,11 @@ pub fn container(dev: &Dev, bid: &str, kind: &str) -> Result<Vec<String>> {
         "groups" => groups.iter().map(|(k, p)| format!("{k}\t{}", s(p))).collect(),
         g => vec![s(groups.get(g).with_context(|| format!("x86sim get_app_container: no group container {g} for {bid}"))?)],
     })
+}
+
+/// A path the device answered with as a path here (crate::devlife::host_path)
+fn host(dev: &Dev, p: &str) -> String {
+    crate::devlife::host_path(&dev.dir, p).display().to_string()
 }
 
 /// `x86sim listapps --json`: the installed apps
@@ -879,21 +908,25 @@ pub fn screenshot_png(ring: &Path) -> Result<Vec<u8>> {
 pub struct Record {
     pub codec: String,
     pub secs: Option<f64>,
-    pub fps: u32,
 }
 
-impl Default for Record {
-    fn default() -> Record {
-        Record { codec: "h264".into(), secs: None, fps: 60 }
-    }
+/// What a recording wrote
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Recorded {
+    pub frames: u64,
+    pub secs: f64,
+    /// frames the phone showed that are not in the file: the ring had dropped them before they were read, or the
+    /// screen had another size
+    pub lost: u64,
 }
 
-/// An MP4 from the frame ring (simctl io recordVideo): constant frame rate, the newest frame repeated while nothing
-/// changes; until `stop()` or `secs`. ffmpeg runs in a session of its own and finishes the file after its input
-/// closes, whatever ends the recording. `say`: the progress lines. Answers the frames written. The caller ignores
-/// SIGPIPE: an ffmpeg that gives up (an encoder that fails) closes its input, and the next frame must fail the write
-/// rather than end the process before it can say the recording failed.
-pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(&str)) -> Result<u64> {
+/// An MP4 from the frame ring (simctl io recordVideo): each frame the phone showed once, at the time it was shown, as
+/// Apple's; until `stop()` or `secs`. `dir`: the device's folder, whose clock the times are on (a slowed phone's file
+/// plays at the speed its motion has). ffmpeg runs in a session of its own and finishes the file after its input closes,
+/// whatever ends the recording. `say`: the progress lines. The caller ignores SIGPIPE: an ffmpeg that gives up (an
+/// encoder that fails) closes its input, and the next frame must fail the write rather than end the process before it
+/// can say the recording failed.
+pub fn record(ring: &Path, dir: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(&str)) -> Result<Recorded> {
     let (sw, hw) = match o.codec.as_str() {
         "h264" => ("libx264", "h264_nvenc"),
         "hevc" => ("libx265", "hevc_nvenc"),
@@ -901,10 +934,9 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     };
     let mut r = crate::ring::Ring::new(ring);
     let f = r.latest().context("x86sim io recordVideo: no frames (is the device booted?)")?;
-    let (w, h, stride) = (f.w, f.h, f.stride);
     let ffmpeg = |args: &[&str]| std::process::Command::new("ffmpeg").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
     let encoders = ffmpeg(&["-hide_banner", "-encoders"]).with_context(|| format!("x86sim io recordVideo: {}", crate::hosttools::missing("ffmpeg").unwrap_or_else(|| "ffmpeg".into())))?;
-    let (cw, ch) = (w - w % 2, h - h % 2);
+    let (cw, ch) = (f.w - f.w % 2, f.h - f.h % 2);
     // a one-frame encode at the recording's size and pixel format: what the encoder must manage for this file
     let works = |enc: &str| {
         let size = format!("color=c=black:s={cw}x{ch}");
@@ -916,9 +948,13 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     let forced = crate::config::get("X86SIM_RECORD_ENCODER");
     let enc = forced.as_deref().unwrap_or_else(|| pick_encoder(&String::from_utf8_lossy(&encoders.stdout), hw, sw, &works));
     let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{h}", stride / 4), "-r", &o.fps.to_string()])
-        .args(["-i", "-", "-vf", &format!("crop={cw}:{ch}:0:0,setparams=color_primaries=bt709:color_trc=bt709:colorspace=smpte170m:range=tv"), "-c:v", enc])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "matroska", "-i", "-"])
+        .args(["-vf", &format!("crop={cw}:{ch}:0:0,setparams=color_primaries=bt709:color_trc=bt709:colorspace=smpte170m:range=tv"), "-c:v", enc])
         .args(encoder_opts(enc))
+        // each frame once (an MP4's default is a constant rate) and its time not rounded to the rate. No B-frames: with
+        // frames reordered, ffmpeg's MP4 ends before a last frame that comes after a pause (and without them a scroll
+        // takes x264 a third less CPU for 2% more bytes and the same quality)
+        .args(["-fps_mode", "passthrough", "-enc_time_base", "1:1000000", "-bf", "0"])
         .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
         .arg(out)
         .stdin(std::process::Stdio::piped())
@@ -934,46 +970,81 @@ pub fn record(ring: &Path, out: &Path, o: &Record, stop: &dyn Fn() -> bool, say:
     }
     let mut ff = cmd.spawn().context("x86sim io recordVideo: ffmpeg")?;
     say(&format!("x86sim: recording {} (Ctrl-C to stop)", out.display()));
-    let mut stdin = ff.stdin.take();
-    let (mut frame, mut seq, mut n) = (f.bgra, f.seq, 0u64);
-    // ffmpeg closed its input (it gave up: an encoder that fails), as opposed to stop() before the first frame
-    let mut refused = false;
-    let period = Duration::from_secs_f64(1.0 / o.fps.max(1) as f64);
+    let mut stdin = ff.stdin.take().context("x86sim io recordVideo: ffmpeg's input")?;
     let t0 = Instant::now();
-    let mut next = t0;
-    while !stop() && o.secs.is_none_or(|s| t0.elapsed().as_secs_f64() < s) {
-        let s = r.seq();
-        if s != 0 && s != seq {
-            if let Some(g) = r.latest().filter(|g| g.stride == stride && g.h == h) {
-                (frame, seq) = (g.bgra, g.seq);
-            }
-        }
-        if stdin.as_mut().is_none_or(|i| i.write_all(&frame).is_err()) {
-            refused = true;
-            break;
-        }
-        n += 1;
-        next += period;
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        } else {
-            next = now;
-        }
-    }
+    // (an ffmpeg that gave up at once: a still screen has no next frame that would fail the write)
+    let mut done = || stop() || o.secs.is_some_and(|s| t0.elapsed().as_secs_f64() >= s) || !matches!(ff.try_wait(), Ok(None));
+    let fed = feed(&mut r, f, &mut stdin, &|| (crate::clock::date(dir) * 1e9) as u64, &mut done);
     drop(stdin);
     let status = ff.wait().context("x86sim io recordVideo: ffmpeg")?;
     // a failed encode leaves an empty file: say so instead of "wrote" (#371)
     let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-    anyhow::ensure!(n > 0 || refused, "x86sim io recordVideo: stopped before the first frame: nothing written to {}", out.display());
     anyhow::ensure!(
         status.success() && size > 0,
         "x86sim io recordVideo: ffmpeg ({enc}) wrote nothing to {} ({status}); X86SIM_RECORD_ENCODER={sw} takes the software encoder",
         out.display()
     );
-    // record::stop reads the length from the last "(<n> frames, <s> s)" of this line (wrote_secs)
-    say(&format!("x86sim: wrote {} with {enc} ({n} frames, {:.1} s)", out.display(), n as f64 / o.fps.max(1) as f64));
-    Ok(n)
+    let rec = fed?;
+    // record::stop reads the last "(<n> frames, <s> s, <n> lost)" of this line (record::wrote)
+    say(&format!("x86sim: wrote {} with {enc} ({} frames, {:.1} s, {} lost)", out.display(), rec.frames, rec.secs, rec.lost));
+    Ok(rec)
+}
+
+/// How many frames wait for ffmpeg at most (12 MB each on an iPhone 17 Pro). When it is behind by more, the ring moves on
+/// and the frames that fall out of it are counted as lost.
+const RECORD_AHEAD: usize = 32;
+
+/// `record`'s frames: what is on screen now, then each frame of `first`'s size the ring publishes, until `done()`.
+/// `now_ns`: the clock of the ring's times. The ring keeps a frame for two more, about 33 ms, so a thread of its own
+/// writes them to ffmpeg. An error: ffmpeg gave up.
+fn feed(r: &mut crate::ring::Ring, first: crate::ring::Frame, pipe: &mut (impl std::io::Write + Send), now_ns: &dyn Fn() -> u64, done: &mut dyn FnMut() -> bool) -> Result<Recorded> {
+    use crate::mkv::FRAME_US;
+    let size = (first.h, first.stride);
+    let asked = now_ns();
+    let first = r.latest().filter(|f| (f.h, f.stride) == size).unwrap_or(first);
+    // (shown while it was read: the file starts with it, so that the next one is not before the start)
+    let start = asked.max(first.t_ns);
+    let us = |t_ns: u64| t_ns.saturating_sub(start) / 1000;
+    crate::mkv::header(pipe, size.1 / 4, size.0)?;
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Vec<u8>>)>(RECORD_AHEAD);
+        let writer = s.spawn(move || rx.into_iter().try_for_each(|(t, px)| crate::mkv::frame(pipe, t, &px)));
+        let (mut seq, mut at, mut px, mut end) = (first.seq, 0, Arc::new(first.bgra), None);
+        let mut out = Recorded { frames: 1, secs: 0.0, lost: 0 };
+        let mut taken = tx.send((at, px.clone())).is_ok();
+        while taken {
+            if end.is_none() && done() {
+                end = Some(now_ns());
+            }
+            match r.next(seq) {
+                Some(f) if end.is_none_or(|e| f.t_ns <= e) => {
+                    out.lost += f.seq.saturating_sub(seq + 1);
+                    seq = f.seq;
+                    if (f.h, f.stride) != size {
+                        out.lost += 1;
+                        continue;
+                    }
+                    // (never back: the ring's times are the wall clock's)
+                    (at, px) = (us(f.t_ns).max(at + 1), Arc::new(f.bgra));
+                    taken = tx.send((at, px.clone())).is_ok();
+                    out.frames += 1;
+                }
+                _ if end.is_some() => break,
+                // (behind `seq`: a ring made anew, still without a frame)
+                _ if r.wait(seq, Duration::from_millis(50)) < seq => std::thread::sleep(Duration::from_millis(4)),
+                _ => {}
+            }
+        }
+        // the screen stood still at the end: its picture once more, so that the file is as long as the recording
+        let len = us(end.unwrap_or(0)).max(at + FRAME_US);
+        if len > at + 2 * FRAME_US && tx.send((len - FRAME_US, px)).is_ok() {
+            out.frames += 1;
+        }
+        drop(tx);
+        out.secs = len as f64 / 1e6;
+        writer.join().unwrap().context("ffmpeg closed its input")?;
+        Ok(out)
+    })
 }
 
 /// The encoder to record with: the hardware one when ffmpeg lists it and it `works` (encodes a frame), else the software
@@ -997,8 +1068,14 @@ fn encoder_opts(enc: &str) -> &'static [&'static str] {
 /// up in its PATH; the device path, None when there is none
 pub fn runtime_program(root: &str, prog: &str) -> Option<String> {
     let host = root.strip_prefix(DVIEW).filter(|r| r.starts_with('/'))?;
+    program_in(Path::new(host), prog).map(|c| format!("{root}{c}"))
+}
+
+/// A program in the system whose root is `host` here: `prog` itself (a path in it), or a name in its PATH; its path in
+/// that system
+fn program_in(host: &Path, prog: &str) -> Option<String> {
     let cands: Vec<String> = if prog.starts_with('/') { vec![prog.to_string()] } else { ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().map(|d| format!("{d}/{prog}")).collect() };
-    cands.into_iter().find(|c| !format!("{c}/").contains("/../") && Path::new(&format!("{host}{c}")).is_file()).map(|c| format!("{root}{c}"))
+    cands.into_iter().find(|c| !format!("{c}/").contains("/../") && host.join(c.trim_start_matches('/')).is_file())
 }
 
 /// Runs a program in the device (InDevice), its stdout + stderr passed to `out` as they come. Its wait status; None
@@ -1033,6 +1110,9 @@ pub fn spawn_exit(st: Option<i32>) -> i32 {
 /// name in its PATH, e.g. `spawn log stream`). An argument that is a host path (one here, not in the runtime) is
 /// passed through that view too, as a Mac's simulator sees the Mac's files. Its wait status (run_in_device).
 pub fn spawn(dev: &Dev, prog: &str, args: &[String], env: &Map<String, Value>, timeout: f64, out: &mut dyn FnMut(&[u8]), err: &mut dyn FnMut(&str)) -> Result<Option<i32>> {
+    if crate::retail::is_retail(&dev.dir) {
+        return spawn_retail(dev, prog, args, env, timeout, out, err);
+    }
     let root = dev.sim_env("SIMULATOR_ROOT").unwrap_or_default();
     let host = |a: &str| a.starts_with('/') && !a.starts_with(DVIEW) && Path::new(a).exists() && !Path::new(&format!("{}{a}", root.strip_prefix(DVIEW).unwrap_or(&root))).exists();
     let args: &[String] = &args.iter().map(|a| if host(a) { format!("{DVIEW}{a}") } else { a.clone() }).collect::<Vec<_>>();
@@ -1044,6 +1124,27 @@ pub fn spawn(dev: &Dev, prog: &str, args: &[String], env: &Map<String, Value>, t
     }
     let host = std::fs::canonicalize(prog).with_context(|| format!("x86sim spawn: {prog}"))?;
     run_in_device(dev, &format!("{DVIEW}{}", host.display()), args, env, timeout, out, err)
+}
+
+/// spawn on a retail device: a program of its system (a path in its root, or a name in its PATH), or a file here,
+/// copied into its openurl's HOME for the run (the device sees none of the host's files, nor the host paths among the
+/// arguments)
+fn spawn_retail(dev: &Dev, prog: &str, args: &[String], env: &Map<String, Value>, timeout: f64, out: &mut dyn FnMut(&[u8]), err: &mut dyn FnMut(&str)) -> Result<Option<i32>> {
+    need_booted(dev)?;
+    let root = crate::retail::install::root_view(&crate::instance::load(&dev.dir)).with_context(|| format!("x86sim spawn: {} is not running", dev.dir.display()))?;
+    if !Path::new(prog).is_file() {
+        let p = program_in(&root, prog).ok_or_else(|| fail(2, format!("x86sim spawn: no {prog} here or in the device")))?;
+        return run_in_device(dev, &p, args, env, timeout, out, err);
+    }
+    let name = Path::new(prog).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let rel = format!("tmp/x86sim-spawn-bin-{}", rand_hex(8));
+    let dir = dev.data().join(&rel);
+    std::fs::create_dir_all(&dir)?;
+    let r = std::fs::copy(prog, dir.join(&name)).with_context(|| format!("x86sim spawn: {prog}")).and_then(|_| {
+        run_in_device(dev, &format!("{}/{rel}/{name}", crate::retail::guest::HOME), args, env, timeout, out, err)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
 
 /// simctl's answer for a command that needs the device booted, when it is not: SimError 405, exit 149
@@ -1115,7 +1216,7 @@ pub fn bundle_strings(app: &Path, suffix: &str) -> plist::Dictionary {
 /// simctl appinfo's dictionary for an app, from host/openurl's LSApplicationProxy answer and the bundle's files
 /// (CFBundleName, SBAppTags, App Clip). Paths are this computer's, as get_app_container prints them.
 pub fn appinfo_dict(dev: &Dev, info: &Value) -> Value {
-    let path = linux_path(info["Path"].as_str().unwrap_or(""));
+    let path = host(dev, info["Path"].as_str().unwrap_or(""));
     let plist = crate::mksimdevice::read_dict(&Path::new(&path).join("Info.plist")).unwrap_or_default();
     let suffix = dev.sim_env("SIMULATOR_LEGACY_ASSET_SUFFIX").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "iphone".into());
     let loc = bundle_strings(Path::new(&path), &suffix);
@@ -1124,7 +1225,7 @@ pub fn appinfo_dict(dev: &Dev, info: &Value) -> Value {
     let bid = info["CFBundleIdentifier"].as_str().unwrap_or("");
     let tags: Vec<&str> = plist.get("SBAppTags").and_then(|t| t.as_array()).into_iter().flatten().filter_map(|t| t.as_string()).collect();
     let name = s(&loc, "CFBundleName").or_else(|| s(&plist, "CFBundleName")).map(Value::from).or_else(|| info.get("CFBundleExecutable").cloned());
-    let groups: Map<String, Value> = info["GroupContainers"].as_object().into_iter().flatten().map(|(g, p)| (g.clone(), json!(file_url(&linux_path(p.as_str().unwrap_or("")))))).collect();
+    let groups: Map<String, Value> = info["GroupContainers"].as_object().into_iter().flatten().map(|(g, p)| (g.clone(), json!(file_url(&host(dev, p.as_str().unwrap_or("")))))).collect();
     let user = kind == "User";
     let mut d = json!({
         "ApplicationType": kind, "Bundle": file_url(&path), "CFBundleIdentifier": bid, "GroupContainers": groups, "Path": path, "SBAppTags": tags,
@@ -1144,7 +1245,7 @@ pub fn appinfo_dict(dev: &Dev, info: &Value) -> Value {
         d["BundleContainer"] = json!(file_url(&Path::new(&path).parent().unwrap_or(Path::new("/")).to_string_lossy()));
     }
     if let Some(dc) = info["DataContainer"].as_str().filter(|s| !s.is_empty()) {
-        d["DataContainer"] = json!(file_url(&linux_path(dc)));
+        d["DataContainer"] = json!(file_url(&host(dev, dc)));
     }
     d
 }
@@ -1195,7 +1296,7 @@ pub fn install_app_data(dev: &Dev, pkg: &str) -> Result<()> {
             None,
         ));
     };
-    let dc = PathBuf::from(linux_path(dc));
+    let dc = PathBuf::from(host(dev, dc));
     if pidof(dev, &bid, 0.0)?.is_some() {
         let _ = request(dev, "terminate", json!({"bundle": bid}), 60);
         let end = Instant::now() + Duration::from_secs(10);
@@ -1251,13 +1352,13 @@ mod tests {
     #[test]
     fn watch_checks_guest_and_host_identity_and_falls_back_when_the_scope_misses() {
         let pid = std::process::id();
-        let p = AppProcess::new(pid).unwrap();
+        let ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
+        let guest = Guest { ns, scope: Some("/dev/null".into()), inst: crate::instance::load(Path::new("/no-device")) };
+        let p = AppProcess::new(&guest, pid).unwrap();
         assert!(p.alive());
         assert!(!AppProcess { host: ProcId { start: p.host.start + 1, ..p.host }, ..p }.alive());
-        let ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
-        let guest = Guest { ns, scope: Some("/dev/null".into()) };
         assert_eq!(guest.find(|d| (d == pid).then_some(d)), Some(pid));
-        let wrong = Guest { ns: "other guest".into(), scope: None };
+        let wrong = Guest { ns: "other guest".into(), scope: None, inst: crate::instance::load(Path::new("/no-device")) };
         assert!(wrong.find(|d| (d == pid).then_some(d)).is_none());
         let watch = AppWatch::default();
         watch.0.set(Some(p));
@@ -1282,6 +1383,50 @@ mod tests {
         assert_eq!(pick_encoder(" V....D libx264  libx264", "h264_nvenc", "libx264", &|_| panic!("probed an unlisted encoder")), "libx264");
         // a name that only contains it (h264_nvenc_x) is not it
         assert_eq!(pick_encoder(" V....D h264_nvenc_x  x", "h264_nvenc", "libx264", &|_| true), "libx264");
+    }
+
+    /// Each frame once and at its time; those the ring's 3 slots no longer held are counted. The frames are published
+    /// from `done`, which is asked before each read: the reader is late exactly when the test says so.
+    #[test]
+    fn record_keeps_each_frame_at_its_time() {
+        use std::os::unix::fs::FileExt;
+        // (the clock of a phone that was slowed: 10 s behind)
+        let (d, now) = (tmp("recordframes"), || ((crate::now() - 10.0) * 1e9) as u64);
+        let path = d.join("ring");
+        let f = std::fs::File::create_new(&path).unwrap();
+        f.set_len(4096 * 4).unwrap();
+        let u32s = |v: &[u32]| v.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+        f.write_all_at(&[&b"SFBR"[..], &u32s(&[3, 3, 4096, 2, 2, 8, 0])].concat(), 0).unwrap();
+        let publish = |seq: u64, t: u64| {
+            let slot = (seq % 3) as u32;
+            f.write_all_at(&[seq as u8; 16], 4096 * (1 + slot as u64)).unwrap();
+            f.write_all_at(&[&seq.to_le_bytes()[..], &t.to_le_bytes(), &u32s(&[2, 2, 8, 0])].concat(), 64 + 32 * slot as u64).unwrap();
+            f.write_all_at(&[&seq.to_le_bytes()[..], &u32s(&[slot])].concat(), 32).unwrap();
+        };
+        publish(1, now());
+        let first = crate::ring::Ring::new(&path).latest().unwrap();
+        // shown after the recorder looked at the clock: the file's times count from it
+        let t = now() + 20_000_000;
+        publish(2, t);
+        let asked = std::cell::Cell::new(0);
+        let mut done = || {
+            asked.set(asked.get() + 1);
+            match asked.get() {
+                1 => publish(3, t + 3_000_000),
+                2 => (4..=7).for_each(|n| publish(n, t + n * 1_000_000)), // 4 is overwritten by 7
+                6 => std::thread::sleep(Duration::from_millis(100)),      // still: 7 once more at the end
+                _ => {}
+            }
+            asked.get() == 6
+        };
+        let mut out = vec![];
+        let r = feed(&mut crate::ring::Ring::new(&path), first, &mut out, &now, &mut done).unwrap();
+        assert_eq!((r.frames, r.lost), (6, 1));
+        // the clusters, 58 bytes each: the time at 21, the 16 bytes of pixels last
+        let c: Vec<(u8, u64)> = out[out.len() - 6 * 58..].chunks(58).map(|c| (c[57], u64::from_be_bytes(c[21..29].try_into().unwrap()))).collect();
+        assert_eq!(c[..5], [(2, 0), (3, 3000), (5, 5000), (6, 6000), (7, 7000)]);
+        assert_eq!(c[5], (7, (r.secs * 1e6).round() as u64 - crate::mkv::FRAME_US));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

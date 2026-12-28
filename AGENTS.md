@@ -190,8 +190,9 @@ Paths are relative to `tools/launcher/core/src` (written "core/") unless they st
 | A workaround or stand-in | docs/WORKAROUNDS.md row (What / Where / Coverage, with the faithful fix) |
 | Behaviour vs Apple's Simulator | docs/PARITY.md |
 | Metal / GPU | docs/METAL.md |
-| Limits, queue, holders | docs/LIMITS.md |
-| A user-facing command or option | docs/USAGE.md (agents: docs/AGENT-TOOLS.md; builds: BUILDING-APPS.md; tests: TESTING.md) |
+| Limits, queue, holders | docs/reference/LIMITS.md |
+| A user-facing command or option | docs/reference/USAGE.md (agents: reference/AGENT-TOOLS.md; builds: reference/BUILDING-APPS.md; tests: reference/TESTING.md; debugging: reference/DEBUGGING.md; retail devices: reference/RETAIL.md) |
+| Something most users should know | also the short guide of the same name in docs/ (docs/USAGE.md, docs/RETAIL.md, ...): plain words and one example, with a link to the reference for the rest |
 | A `--json`, MCP or hub JSON output | docs/JSON.md + `docs/schema/<name>.json`. `X86SIM_BLESS=1 cargo test -p x86sim-core json::` rewrites them; the test fails otherwise |
 | A new component or data flow | the matching docs/ARCHITECTURE.md section; protocols in docs/protocols/ |
 | A config knob | key in `cli/lib/config.sh` (`_x86sim_keys` + default), a documented entry in `x86sim.env.example`, and the feature's doc. Nothing checks that these stay in sync |

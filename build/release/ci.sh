@@ -7,8 +7,9 @@
 #                          packs them; a run that restores <comp> does not check those submodules out), to parts/<comp>
 #   ci.sh stage <comp>     after restoring parts/<comp>: put its outputs where build.sh puts them
 # Components: darling (Darling + arm64host, which links with Darling's build tree; its output is destdir itself),
-# arm64jit, mtlvk, launcher, lavapipe, dscbuilder. An arm64 host has no arm64jit and no arm64host (build.sh), and its keys
-# differ from an x86-64 host's (the machine is part of each key). A key hashes HEAD's git objects for each input path (a tree, a blob or a submodule commit):
+# arm64jit, mtlvk, launcher, retail, lavapipe, vrooom, dscbuilder. An arm64 host has no arm64jit, arm64host or retail
+# (build.sh), and its keys differ from an x86-64 host's (the machine is part of each key). A key hashes HEAD's git objects
+# for each input path (a tree, a blob or a submodule commit):
 # it ignores uncommitted changes. When a component starts reading a file outside its inputs, add the path below;
 # bump KV to drop every cached component at once.
 #   OUT (default build/release/out), as build.sh
@@ -21,18 +22,20 @@ KV=1
 SELF=build/release/ci.sh
 ARCH=$(uname -m)
 case $ARCH in
-aarch64 | arm64) COMPONENTS="darling mtlvk launcher lavapipe dscbuilder" ;;
-*) COMPONENTS="darling arm64jit mtlvk launcher lavapipe dscbuilder" ;;
+aarch64 | arm64) COMPONENTS="darling mtlvk launcher lavapipe vrooom dscbuilder" ;;
+*) COMPONENTS="darling arm64jit mtlvk launcher retail lavapipe vrooom dscbuilder" ;;
 esac
 
 inputs() { case $1 in
 	darling) echo $SELF external/darling host/arm64host tools/debug/set_macho_platform.py build/release/build.sh build/release/deps-ubuntu.sh build/darling-options.sh build/submodules.sh ;;
 	arm64jit) echo $SELF external/dynarmic linux/arm64jit build/release/build.sh build/release/deps-ubuntu.sh build/submodules.sh ;;
 	mtlvk) echo $SELF external/metal2vulkan linux/mtlvk build/release/build.sh ;;
-	# include_str!/include_bytes! of files outside the crate: features.rs, desktop.rs
-	launcher) echo $SELF tools/launcher cli/libexec/arm64/features-def.json build/release/x86sim.desktop build/release/x86sim.png \
+	# include_str!/include_bytes! of files outside the crate: features.rs, desktop.rs, skill.rs
+	launcher) echo $SELF tools/launcher cli/libexec/arm64/features-def.json build/release/x86sim.desktop build/release/x86sim.png skills/x86sim/SKILL.md \
 		build/release/build.sh ;;
-	lavapipe) echo $SELF build/lavapipe.sh build/release/build.sh build/release/deps-ubuntu.sh ;;
+	retail) echo $SELF external/idroid external/dynarmic external/metal2vulkan build/retail.sh build/release/build.sh build/release/deps-ubuntu.sh ;;
+	lavapipe) echo $SELF build/lavapipe.sh build/lavapipe-check.c build/release/build.sh build/release/deps-ubuntu.sh ;;
+	vrooom) echo $SELF build/vrooom.sh build/release/build.sh ;;
 	dscbuilder) echo $SELF linux/dsc-builder build/dsc-builder.sh build/release/build.sh build/release/deps-ubuntu.sh ;;
 	*) echo "ci: unknown component $1" >&2; exit 1 ;;
 esac; }
@@ -68,12 +71,20 @@ collect)
 		for f in "$X"/external/metal2vulkan/LICENSE*; do cp "$f" "$P/licenses/metal2vulkan-$(basename "$f")"; done ;;
 	# x86sim: the one program (appimage.sh copies only it)
 	launcher) cp -p "$OUT/cargo-launcher/release/x86sim" "$P/" ;;
+	retail)
+		# all of build/retail.sh's output (appimage.sh packs it): the programs, gpu/, the guest's parts and its licenses/
+		cp -a "$OUT/retail/ikernel" "$OUT/retail/fwprep" "$OUT/retail/gpu" "$OUT/retail/guest" "$OUT/retail/guest-mac" "$P/"
+		cp -a "$OUT/retail/licenses/." "$P/licenses/"
+		cp "$X/external/idroid/LICENSE" "$P/licenses/idroid-LICENSE"
+		cp "$X/external/dynarmic/LICENSE.txt" "$P/licenses/dynarmic-LICENSE" ;;
 	lavapipe) cp -a "$OUT/lavapipe" "$P/lavapipe" ;;  # its LICENSE is inside
+	vrooom) cp -a "$OUT/vrooom" "$P/vrooom" ;;  # its LICENSE is inside
 	dscbuilder) cp -a "$OUT/dscbuilder" "$P/dscbuilder" ;;  # its LICENSE is inside
 	esac
-	# mtlvk's and the launcher's debug info (appimage.sh strips it too): a smaller cache. Nothing in destdir: appimage.sh
-	# strips only some of it, and DARLING_ID hashes the rest as built
-	case $2 in mtlvk|launcher) find "$P" -maxdepth 1 -type f -perm -u+x -exec strip --strip-debug {} + ;; esac
+	# mtlvk's, the launcher's and retail's debug info (appimage.sh strips it too): a smaller cache. Nothing in destdir:
+	# appimage.sh strips only some of it, and DARLING_ID hashes the rest as built
+	case $2 in mtlvk|launcher) find "$P" -maxdepth 1 -type f -perm -u+x -exec strip --strip-debug {} + ;;
+	retail) strip --strip-debug "$P/ikernel" "$P/gpu/bin/gpu-host" "$P/gpu/bin/reims-vgpu-compile" "$P/gpu/lib/libreims_vgpu.so" ;; esac
 	echo "ci: $2: $(du -sh "$P" | cut -f1) collected"
 	;;
 stage)
@@ -86,7 +97,11 @@ stage)
 	arm64jit) mkdir -p "$L" && cp -p "$P/libarm64jit.so" "$P/a64hugecopy" "$L/" ;;
 	mtlvk) mkdir -p "$OUT/cargo-mtlvk/release" && cp -p "$P/mtlvk" "$OUT/cargo-mtlvk/release/" ;;
 	launcher) mkdir -p "$OUT/cargo-launcher/release" && cp -p "$P/x86sim" "$OUT/cargo-launcher/release/" ;;
+	retail)
+		mkdir -p "$OUT/retail/licenses" && cp -a "$P/ikernel" "$P/fwprep" "$P/gpu" "$P/guest" "$P/guest-mac" "$OUT/retail/"
+		cp -a "$P/licenses/." "$OUT/retail/licenses/" ;;
 	lavapipe) rm -rf "$OUT/lavapipe" && cp -a "$P/lavapipe" "$OUT/lavapipe" ;;
+	vrooom) rm -rf "$OUT/vrooom" && cp -a "$P/vrooom" "$OUT/vrooom" ;;
 	dscbuilder) rm -rf "$OUT/dscbuilder" && cp -a "$P/dscbuilder" "$OUT/dscbuilder" ;;
 	esac
 	echo "ci: $2: staged from the cache"

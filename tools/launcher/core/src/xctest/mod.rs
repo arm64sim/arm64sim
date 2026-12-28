@@ -315,6 +315,17 @@ pub(crate) fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to).or_else(|_| std::fs::copy(from, to).and_then(|_| std::fs::remove_file(from)))
 }
 
+/// A path in `dir` that is not taken: <stem><ext>, else <stem>-2<ext>, <stem>-3<ext>, ... (a test's folder is shared by
+/// its attachments and x86sim test's own, by its repetitions and by the test plan's configurations)
+pub(crate) fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let (mut p, mut n) = (dir.join(format!("{stem}{ext}")), 1);
+    while p.exists() {
+        n += 1;
+        p = dir.join(format!("{stem}-{n}{ext}"));
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

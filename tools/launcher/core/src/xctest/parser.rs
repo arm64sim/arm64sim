@@ -195,19 +195,24 @@ impl Parser {
 
     /// The run's end: each repeated test's last run joins its iterations, the test takes Xcode's verdict (retry on
     /// failure: its last run's; otherwise failed when any run failed) and all the runs' issues
-    pub fn close(&mut self, mode: Option<&str>) {
+    pub fn close(&mut self, rep: Option<super::config::Repetition>) {
+        let mode = rep.map(|r| r.name);
+        let retry = mode == Some("RunRetryOnFailure");
         for t in &mut self.tests {
+            t.arguments.iter_mut().for_each(|c| c.close(retry));
             let Some((k, total)) = t.iter_now.take() else { continue };
-            let r = Self::run_of(t, k);
-            t.iterations.push(r);
-            t.repetition = Some(Repetition { mode: mode.map(String::from), total: Some(total), relaunch: false });
-            let last = t.iterations.last().map(|r| r.result.clone()).unwrap_or_default();
-            if mode == Some("RunRetryOnFailure") {
-                t.result = last;
-            } else if t.iterations.iter().any(|r| r.result == "failed") {
-                t.result = "failed".into();
+            let mut r = Self::run_of(t, k);
+            // (Swift Testing: the last run's own times are there already, the test's is its whole time)
+            if let Some(x) = t.iterations.pop_if(|x| x.iteration == k) {
+                (r.started, r.duration) = (x.started, x.duration);
             }
-            t.duration = Some(super::round(super::fsum(t.iterations.iter().map(|r| r.duration.unwrap_or(0.0))), 6));
+            t.iterations.push(r);
+            let total = if t.swift_testing { rep.map_or(k, |r| r.total) } else { total };
+            t.repetition = Some(Repetition { mode: mode.map(String::from), total: Some(total), relaunch: false });
+            t.result = repeated_verdict(&t.iterations, retry);
+            if !t.swift_testing {
+                t.duration = Some(super::round(super::fsum(t.iterations.iter().map(|r| r.duration.unwrap_or(0.0))), 6));
+            }
             t.failures = t.iterations.iter().flat_map(|r| r.failures.clone()).collect();
             let xf: Vec<Issue> = t.iterations.iter().flat_map(|r| r.expected_failures.clone()).collect();
             if !xf.is_empty() {
@@ -235,21 +240,21 @@ impl Parser {
         let Some(mut tests) = swift_testing_results(&lines) else { return };
         // (no backtrace, a known issue that was not recorded: no frames, as Xcode; frames none of which symbolicates:
         // left out, the bundle then has the test's own frame)
-        let mut stacks = vec![];
-        for t in &tests {
-            for f in t.failures.iter().chain(&t.expected_failures).chain(t.arguments.iter().flat_map(|c| c.failures.iter().chain(&c.expected_failures))) {
-                stacks.push(frames_of(&f.frames));
-            }
+        fn issues_of<'a>(failures: &'a mut [Issue], expected: &'a mut [Issue], runs: &'a mut [Iteration]) -> impl Iterator<Item = &'a mut Issue> {
+            failures.iter_mut().chain(expected).chain(runs.iter_mut().flat_map(|r| r.failures.iter_mut().chain(&mut r.expected_failures)))
         }
-        let mut done = call_stacks(&stacks, products, sym).into_iter();
-        for t in &mut tests {
-            let Test { failures, expected_failures, arguments, .. } = t;
-            for f in failures.iter_mut().chain(expected_failures.iter_mut()).chain(arguments.iter_mut().flat_map(|c| c.failures.iter_mut().chain(c.expected_failures.iter_mut()))) {
-                let st = done.next().unwrap_or_default();
-                f.frames = None;
-                if st.is_empty() || symbolicated(&st) {
-                    f.stack = Some(st);
-                }
+        let issues: Vec<&mut Issue> = tests
+            .iter_mut()
+            .flat_map(|t| {
+                let cases = t.arguments.iter_mut().flat_map(|c| issues_of(&mut c.failures, &mut c.expected_failures, &mut c.runs));
+                issues_of(&mut t.failures, &mut t.expected_failures, &mut t.iterations).chain(cases)
+            })
+            .collect();
+        let stacks: Vec<Vec<Value>> = issues.iter().map(|f| frames_of(&f.frames)).collect();
+        for (f, st) in issues.into_iter().zip(call_stacks(&stacks, products, sym)) {
+            f.frames = None;
+            if st.is_empty() || symbolicated(&st) {
+                f.stack = Some(st);
             }
         }
         self.tests.retain(|t| t.class != "SwiftTesting");
@@ -350,6 +355,46 @@ impl Test {
             self.result = "expected_failure".into();
         }
     }
+}
+
+impl Iteration {
+    fn add(&mut self, expected: bool, f: Issue) {
+        let v = if expected { &mut self.expected_failures } else { &mut self.failures };
+        v.push(f);
+    }
+}
+
+impl Case {
+    /// The run's end: a repeated case takes its verdict as its test does. A retried one is its last run (the test's
+    /// iterations have the others' issues), else all its runs' issues and time.
+    fn close(&mut self, retry: bool) {
+        let mut runs = std::mem::take(&mut self.runs);
+        if runs.is_empty() || retry {
+            return;
+        }
+        runs.push(Iteration {
+            result: std::mem::take(&mut self.result),
+            duration: self.duration,
+            failures: std::mem::take(&mut self.failures),
+            expected_failures: std::mem::take(&mut self.expected_failures),
+            ..Default::default()
+        });
+        self.result = repeated_verdict(&runs, retry);
+        self.started = runs[0].started;
+        self.duration = Some(super::round(super::fsum(runs.iter().map(|r| r.duration.unwrap_or(0.0))), 6));
+        for r in runs {
+            self.failures.extend(r.failures);
+            self.expected_failures.extend(r.expected_failures);
+        }
+    }
+}
+
+/// Xcode's verdict of a repeated test: with retries its last run's, otherwise failed when any run failed
+fn repeated_verdict(runs: &[Iteration], retry: bool) -> String {
+    if !retry && runs.iter().any(|r| r.result == "failed") {
+        return "failed".into();
+    }
+    runs.last().map(|r| r.result.clone()).unwrap_or_default()
 }
 
 /// libsimswt's frames ([path, offset(, address)] each) as a list
@@ -497,15 +542,69 @@ fn traits(snap: &Value) -> Traits {
     Traits { display: Some(snap["displayName"].as_str().filter(|d| !d.is_empty()).map(String::from)), tags: Some(tags), bugs: Some(bugs), comments: Some(comments) }
 }
 
+/// The runs of a Swift Testing test, or of one of its cases, as its events come: each with the instant it began
+#[derive(Default)]
+struct StRuns(Vec<(Iteration, Option<f64>)>);
+
+impl StRuns {
+    /// run k (from 1)
+    fn at(&mut self, k: i64) -> &mut Iteration {
+        let i = self.0.iter().position(|r| r.0.iteration == k).unwrap_or_else(|| {
+            self.0.push((Iteration { iteration: k, result: "running".into(), ..Default::default() }, None));
+            self.0.len() - 1
+        });
+        &mut self.0[i].0
+    }
+
+    fn begin(&mut self, k: i64, now: f64, time: Option<f64>) {
+        self.at(k);
+        if let Some((r, start @ None)) = self.0.iter_mut().find(|r| r.0.iteration == k) {
+            *start = Some(now);
+            r.started = time.map(|t| super::round(t, 6));
+        }
+    }
+
+    fn end(&mut self, k: i64, now: f64) {
+        if let Some((r, Some(start))) = self.0.iter_mut().find(|r| r.0.iteration == k) {
+            r.duration = Some(super::round(now - *start, 6));
+        }
+    }
+
+    /// how run k ended (one that needed fewer runs: its last)
+    fn result(&self, k: i64) -> &str {
+        self.0.iter().find(|r| r.0.iteration == k).or(self.0.last()).map_or("", |r| &r.0.result)
+    }
+}
+
 /// Results from libsimswt's event lines: one per test function, identified as Xcode does (its suite path), class
 /// "<Module>.<Suite>...", result, duration, failures, skips, known issues as expected failures (with their comment as
 /// reason), a parameterized test's cases as its arguments. None when no event could be read.
+/// Repetitions: Swift Testing repeats each case on its own (testCaseStarted again, within one testStarted) or the whole
+/// plan (testStarted again), and its events do not number them. Run k of a test is run k of each of its cases (they
+/// can run in parallel). A repeated test has its last run's results and the runs before it in its iterations, until
+/// Parser::close.
 pub fn swift_testing_results(lines: &[&str]) -> Option<Vec<Test>> {
     struct St {
         t: Test,
-        cases: indexmap::IndexMap<String, (Case, Option<f64>)>,
+        cases: indexmap::IndexMap<String, (Case, StRuns)>,
         args: HashMap<String, Vec<CaseArg>>,
         start: Option<f64>,
+        runs: StRuns,
+        /// the runs before the last testStarted
+        before: i64,
+        /// how often each case started since then (two equal arguments differ in their discriminator)
+        tries: HashMap<(Option<String>, Option<i64>), i64>,
+        /// issues of the test itself, in no case: no retry of a case makes up for them
+        own: Vec<(bool, Issue)>,
+    }
+    impl St {
+        /// the test's own issues, in its last run
+        fn settle(&mut self) {
+            let k = self.runs.0.len().max(1) as i64;
+            for (known, f) in self.own.drain(..) {
+                self.runs.at(k).add(known, f);
+            }
+        }
     }
     let mut tests: indexmap::IndexMap<(String, Vec<String>), St> = indexmap::IndexMap::new();
     let mut suites: HashMap<(String, Vec<String>), Traits> = HashMap::new();
@@ -573,37 +672,47 @@ pub fn swift_testing_results(lines: &[&str]) -> Option<Vec<Test>> {
                     args.insert(h, a);
                 }
             }
-            tests.insert(key.clone(), St { t, cases: Default::default(), args, start: None });
+            tests.insert(key.clone(), St { t, cases: Default::default(), args, start: None, runs: Default::default(), before: 0, tries: Default::default(), own: vec![] });
         }
         let st = tests.get_mut(&key).unwrap();
         let case = hex_ids(&ev["testCaseID"]["argIDs"]).inspect(|h| {
             if !st.cases.contains_key(h) {
                 let args = st.args.get(h).cloned().unwrap_or_default();
                 let name = args.iter().map(|a| a.value.clone()).collect::<Vec<_>>().join(", ");
-                st.cases.insert(h.clone(), (Case { name, id: h.clone(), args, result: "running".into(), ..Default::default() }, None));
+                st.cases.insert(h.clone(), (Case { name, id: h.clone(), args, result: "running".into(), ..Default::default() }, Default::default()));
             }
         });
         let now = st_seconds(&ev["instant"]);
         let time = d["time"].as_f64().filter(|x| *x != 0.0);
+        let id = (case.clone(), ev["testCaseID"]["discriminator"].as_i64());
+        let run = st.before + st.tries.get(&id).copied().unwrap_or(1); // the case's run now
+        let mut runs = case.as_ref().and_then(|h| st.cases.get_mut(h)).map(|c| &mut c.1);
         match k.as_str() {
             "testStarted" => {
-                st.start = Some(now);
-                if let Some(t) = time {
+                if st.start.replace(now).is_some() {
+                    st.settle();
+                    st.before = st.runs.0.len() as i64;
+                    st.tries.clear();
+                }
+                st.runs.at(st.before + 1);
+                if let (None, Some(t)) = (st.t.started, time) {
                     st.t.started = Some(super::round(t, 6)); // wall clock (libsimswt's), where the bundle places it
                 }
             }
-            "testCaseStarted" if case.is_some() => {
-                let c = st.cases.get_mut(case.as_ref().unwrap()).unwrap();
-                c.1 = Some(now);
-                if let Some(t) = time {
-                    c.0.started = Some(super::round(t, 6));
+            "testCaseStarted" => {
+                let n = st.tries.entry(id).or_default();
+                *n += 1;
+                st.runs.begin(st.before + *n, now, time);
+                if let Some(c) = runs {
+                    c.begin(st.before + *n, now, time);
                 }
             }
-            "testCaseEnded" if case.is_some() => {
-                let (c, s) = st.cases.get_mut(case.as_ref().unwrap()).unwrap();
-                c.result = verdict(&c.failures, &c.expected_failures);
-                if let Some(s) = s {
-                    c.duration = Some(super::round(now - *s, 6));
+            "testCaseEnded" => {
+                st.runs.end(run, now);
+                if let Some(c) = runs {
+                    c.end(run, now);
+                    let r = c.at(run);
+                    r.result = verdict(&r.failures, &r.expected_failures);
                 }
             }
             "issueRecorded" => {
@@ -624,17 +733,12 @@ pub fn swift_testing_results(lines: &[&str]) -> Option<Vec<Test>> {
                     f.reason = Some(d["known"].as_str().filter(|x| !x.is_empty()).map(String::from));
                     // withKnownIssue's comment
                 }
-                let c = case.as_ref().and_then(|h| st.cases.get_mut(h)).map(|c| &mut c.0);
-                if known {
-                    if let Some(c) = c {
-                        c.expected_failures.push(f.clone());
-                    }
-                    st.t.expected_failures.push(f);
-                } else {
-                    if let Some(c) = c {
-                        c.failures.push(f.clone());
-                    }
-                    st.t.failures.push(f);
+                if !ev["testCaseID"].is_object() {
+                    st.own.push((known, f));
+                    continue;
+                }
+                for r in runs.take().into_iter().chain([&mut st.runs]).map(|r| r.at(run)) {
+                    r.add(known, f.clone());
                 }
             }
             "testSkipped" => {
@@ -647,16 +751,17 @@ pub fn swift_testing_results(lines: &[&str]) -> Option<Vec<Test>> {
                 st.t.duration = Some(0.0);
             }
             "testEnded" => {
-                if st.t.result != "skipped" {
-                    st.t.result = verdict(&st.t.failures, &st.t.expected_failures);
+                st.settle();
+                for (r, _) in st.runs.0.iter_mut().filter(|r| r.0.iteration > st.before) {
+                    r.result = verdict(&r.failures, &r.expected_failures);
                     // a parameterized test's result is its cases' (Xcode): one passed case among known-issue ones
                     // makes it passed, not an expected failure
-                    if st.t.result == "expected_failure" && st.cases.values().any(|c| c.0.result == "passed") {
-                        st.t.result = "passed".into();
+                    if r.result == "expected_failure" && st.cases.values().any(|c| c.1.result(r.iteration) == "passed") {
+                        r.result = "passed".into();
                     }
                 }
                 if let Some(s) = st.start {
-                    st.t.duration = Some(super::round(now - s, 6));
+                    st.t.duration = Some(super::round(st.t.duration.unwrap_or(0.0) + now - s, 6));
                 }
             }
             _ => {}
@@ -668,14 +773,40 @@ pub fn swift_testing_results(lines: &[&str]) -> Option<Vec<Test>> {
     Some(
         tests
             .into_iter()
-            .map(|((module, comps), st)| {
+            .map(|((module, comps), mut st)| {
+                st.settle();
                 let mut t = st.t;
+                let mut runs = st.runs.0;
+                if let Some((r, _)) = runs.last_mut() {
+                    (t.failures, t.expected_failures) = (std::mem::take(&mut r.failures), std::mem::take(&mut r.expected_failures));
+                    if t.result != "skipped" {
+                        t.result = r.result.clone();
+                    }
+                }
+                if runs.len() > 1 {
+                    t.iter_now = Some((runs.len() as i64, 0)); // (its last run's times stay in its iterations)
+                    t.iterations = runs.into_iter().map(|r| r.0).collect();
+                    // (the process ended before testEnded, or an issue came after it: the runs before the last one ended)
+                    for r in t.iterations.iter_mut().rev().skip(1).filter(|r| r.result == "running" || !r.failures.is_empty()) {
+                        r.result = verdict(&r.failures, &r.expected_failures);
+                    }
+                }
                 // each suite of its path: its display name and tags (the result bundle's groups have them)
                 let tr: Vec<Traits> = (0..t.suite().len()).map(|i| suites.get(&(module.clone(), comps[..=i].to_vec())).cloned().unwrap_or_default()).collect();
                 if tr.iter().any(|x| x.display().is_some() || !x.tags().is_empty()) {
                     t.suite_traits = tr;
                 }
-                t.arguments = st.cases.into_values().map(|c| c.0).collect();
+                t.arguments = st
+                    .cases
+                    .into_values()
+                    .map(|(mut c, mut runs)| {
+                        if let Some((r, _)) = runs.0.pop() {
+                            (c.result, c.duration, c.started, c.failures, c.expected_failures) = (r.result, r.duration, r.started, r.failures, r.expected_failures);
+                        }
+                        c.runs = runs.0.into_iter().map(|r| r.0).collect();
+                        c
+                    })
+                    .collect();
                 t
             })
             .collect(),
@@ -762,7 +893,6 @@ pub fn attachments(raw: &Path, tests: &mut [Test]) -> Vec<Attachment> {
     start_times(raw, tests);
     metrics(raw, tests);
     let mut loose = vec![];
-    let mut used = std::collections::HashSet::new();
     for e in jsonl(&raw.join("index.jsonl")) {
         let Some(file) = e["file"].as_str().filter(|f| !f.is_empty()) else { continue };
         let k = find_test(tests, &e, true);
@@ -773,13 +903,7 @@ pub fn attachments(raw: &Path, tests: &mut [Test]) -> Vec<Attachment> {
         let name = e["name"].as_str();
         let stem = Some(super::safe_name(name.unwrap_or(""))).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("attachment-{}", e["seq"].as_i64().unwrap_or(0)));
         let ext = Path::new(file).extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
-        let mut dst = base.join(&folder).join(format!("{stem}{ext}"));
-        let mut n = 1;
-        while used.contains(&dst) || dst.exists() {
-            n += 1;
-            dst = base.join(&folder).join(format!("{stem}-{n}{ext}"));
-        }
-        used.insert(dst.clone());
+        let dst = super::free_path(&base.join(&folder), &stem, &ext);
         let _ = std::fs::create_dir_all(dst.parent().unwrap());
         if std::fs::rename(raw.join(file), &dst).is_err() {
             continue;
@@ -1092,14 +1216,129 @@ mod tests {
             log.lines().for_each(|l| {
                 p.line(l);
             });
-            p.close(Some(mode));
+            p.close(rep(mode));
             p.tests
         };
-        let t = run("RunRetryOnFailure");
+        let t = run(2);
         assert_eq!(t[0].iterations.iter().map(|r| (r.iteration, r.result.as_str(), r.failures.len())).collect::<Vec<_>>(), vec![(1, "failed", 1), (2, "passed", 0)]);
         assert_eq!((t[0].result.as_str(), t[0].repetition.as_ref().unwrap().total), ("passed", Some(3)));
         assert_eq!(t[1].result, "passed");
-        assert_eq!(run("FixedIterations")[0].result, "failed");
+        assert_eq!(run(3)[0].result, "failed");
+    }
+
+    /// up to 3 runs: 1 until failure, 2 retry, 3 fixed
+    fn rep(mode: i64) -> Option<super::super::config::Repetition> {
+        super::super::config::repetition(&super::super::config::RunOpts { iterations: Some(3), retry: mode == 2, until_failure: mode == 1, ..Default::default() }, None)
+    }
+
+    struct No;
+    impl Sym for No {
+        fn symbolize(&self, _: &Path, o: &[i64]) -> Vec<Option<super::super::symbols::Loc>> {
+            vec![None; o.len()]
+        }
+        fn names(&self, _: &Path, o: &[i64]) -> Vec<Option<String>> {
+            vec![None; o.len()]
+        }
+        fn demangle(&self, _: &[String]) -> HashMap<String, String> {
+            HashMap::new()
+        }
+    }
+
+    /// A Swift Testing test's results from its events, one a second: "test" / "/test" (started / ended), and for a case
+    /// "+" / "-" (started / ended), "!" an issue, "?" a known one, then its argument ("" for a test without any; "#1":
+    /// the second of two equal ones); "!!" an issue in no case
+    fn swt(mode: i64, events: &str) -> Test {
+        let f = fn_(&["t(x:)"], 7);
+        let ls: Vec<String> = events
+            .split(' ')
+            .enumerate()
+            .map(|(k, e)| {
+                let (kind, arg) = match e {
+                    "test" => ("testStarted", None),
+                    "/test" => ("testEnded", None),
+                    "!!" => ("issueRecorded", None),
+                    _ => (if e.starts_with('+') { "testCaseStarted" } else if e.starts_with('-') { "testCaseEnded" } else { "issueRecorded" }, Some(&e[1..])),
+                };
+                let id = arg.map(|a| match a.split_once('#').unwrap_or((a, "0")) {
+                    ("", _) => serde_json::json!({"isStable": true}),
+                    (a, n) => serde_json::json!({"argIDs": [{"bytes": a.as_bytes()}], "discriminator": n.parse::<i64>().unwrap(), "isStable": true}),
+                });
+                let mut x = expectation("ok", &[], &[]);
+                x["isKnown"] = e.starts_with('?').into();
+                ev(kind, &["t(x:)"], if kind == "issueRecorded" { serde_json::json!({"_0": x}) } else { serde_json::json!({}) }, k as f64 + 1.0, f.clone(), id)
+            })
+            .collect();
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!("xct-swt-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::write(&p, ls.join("\n")).unwrap();
+        let mut parser = Parser::default();
+        parser.swift_testing(&p, None, None, &No);
+        let _ = std::fs::remove_file(&p);
+        parser.finish("Crash");
+        parser.close(if mode == 0 { None } else { rep(mode) });
+        parser.tests.remove(0)
+    }
+
+    fn runs(t: &Test) -> Vec<(i64, &str, usize)> {
+        t.iterations.iter().map(|r| (r.iteration, r.result.as_str(), r.failures.len())).collect()
+    }
+
+    fn cases(t: &Test) -> Vec<(&str, usize)> {
+        t.arguments.iter().map(|c| (c.result.as_str(), c.failures.len())).collect()
+    }
+
+    /// a repeated Swift Testing test has XCTest's verdicts (`repetitions`) and keeps each run
+    #[test]
+    fn swift_testing_repetitions() {
+        // one run: as without repetitions
+        for (events, result) in [("test + - /test", "passed"), ("test + ! - /test", "failed"), ("test + ? - /test", "expected_failure")] {
+            for mode in 0..4 {
+                let t = swt(mode, events);
+                assert_eq!((t.result.as_str(), t.iterations.len(), t.duration), (result, 0, Some(events.split(' ').count() as f64 - 1.0)), "{events}");
+            }
+        }
+        let t = swt(2, "test + ! - + - /test");
+        assert_eq!((t.result.as_str(), runs(&t), t.failures.len()), ("passed", vec![(1, "failed", 1), (2, "passed", 0)], 1));
+        let r = t.repetition.as_ref().unwrap();
+        assert_eq!((r.mode.as_deref(), r.total), (Some("RunRetryOnFailure"), Some(3)));
+        assert_eq!(t.iterations.iter().map(|r| (r.started, r.duration)).collect::<Vec<_>>(), [(Some(2.0), Some(2.0)), (Some(5.0), Some(1.0))]);
+        assert_eq!((t.started, t.duration), (Some(1.0), Some(6.0)));
+        assert!(t.iterations[0].failures[0].stack.is_some()); // (each run's issues have their call stacks)
+        let t = swt(2, "test + ! - + ! - + ! - /test");
+        assert_eq!((t.result.as_str(), runs(&t), t.failures.len()), ("failed", vec![(1, "failed", 1), (2, "failed", 1), (3, "failed", 1)], 3));
+        // a retry with only a known issue
+        assert_eq!(swt(2, "test + ! - + ? - /test").result, "expected_failure");
+        // until failure, a fixed number: one failed run fails the test
+        assert_eq!(swt(1, "test + - + ! - /test").result, "failed");
+        assert_eq!(swt(3, "test + ! - + - + - /test").result, "failed");
+        assert_eq!(swt(3, "test + - + - + - /test").result, "passed");
+        // the whole plan again, not the case
+        let t = swt(2, "test + ! - /test test + - /test");
+        assert_eq!((t.result.as_str(), runs(&t), t.duration), ("passed", vec![(1, "failed", 1), (2, "passed", 0)], Some(7.0)));
+        // the process ended in the retry
+        let t = swt(2, "test + ! - +");
+        assert_eq!((t.result.as_str(), runs(&t)), ("failed", vec![(1, "failed", 1), (2, "failed", 1)]));
+        assert_eq!(t.iterations[1].failures[0].message, "Crash");
+        // an issue of the test itself: no retry makes up for it
+        assert_eq!(swt(2, "test !! + ! - + - /test").result, "failed");
+    }
+
+    /// a parameterized test's cases are repeated each on its own, in parallel or not
+    #[test]
+    fn swift_testing_case_repetitions() {
+        let t = swt(2, "test +a -a +b !b -b +b -b /test");
+        assert_eq!((t.result.as_str(), cases(&t), runs(&t)), ("passed", vec![("passed", 0), ("passed", 0)], vec![(1, "failed", 1), (2, "passed", 0)]));
+        let t = swt(2, "test +a !a -a +a -a +b !b -b +b !b -b +b !b -b /test");
+        assert_eq!((t.result.as_str(), cases(&t), runs(&t)), ("failed", vec![("passed", 0), ("failed", 1)], vec![(1, "failed", 2), (2, "failed", 1), (3, "failed", 1)]));
+        let t = swt(2, "test +a +b !a -a +a !b -b -a +b -b /test");
+        assert_eq!((t.result.as_str(), cases(&t), runs(&t)), ("passed", vec![("passed", 0), ("passed", 0)], vec![(1, "failed", 2), (2, "passed", 0)]));
+        // the case with the last run has a known issue, the other passed (#208)
+        assert_eq!(swt(2, "test +a -a +b !b -b +b ?b -b /test").result, "passed");
+        let t = swt(3, "test +a !a -a +a -a +b -b +b -b /test");
+        assert_eq!((t.result.as_str(), cases(&t), t.arguments[0].duration), ("failed", vec![("failed", 1), ("passed", 0)], Some(3.0)));
+        // two equal arguments are two cases, not a retry
+        let t = swt(2, "test +a#0 !a#0 -a#0 +a#1 -a#1 /test");
+        assert_eq!((t.result.as_str(), t.iterations.len()), ("failed", 0));
     }
 
     /// row 14: XCTExpectFailure and known issues on the console, reasons split
@@ -1263,18 +1502,6 @@ mod tests {
         for l in ["Test Suite 'All tests' started at 2026-11-30 03:40:00.000.", "Test Case '-[GammaTests.Legacy testOld]' started.", "Test Case '-[GammaTests.Legacy testOld]' passed (0.010 seconds)."]
         {
             p.line(l);
-        }
-        struct No;
-        impl Sym for No {
-            fn symbolize(&self, _: &Path, o: &[i64]) -> Vec<Option<super::super::symbols::Loc>> {
-                vec![None; o.len()]
-            }
-            fn names(&self, _: &Path, o: &[i64]) -> Vec<Option<String>> {
-                vec![None; o.len()]
-            }
-            fn demangle(&self, _: &[String]) -> HashMap<String, String> {
-                HashMap::new()
-            }
         }
         p.swift_testing(&d.join("e.jsonl"), None, None, &No);
         p.finish("the run did not complete: the device did not answer (x)");

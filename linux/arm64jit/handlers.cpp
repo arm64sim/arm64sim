@@ -176,6 +176,28 @@ static StartArg *start_arg(u64 fn, u64 arg, u64 attr) {
     }
     return new StartArg{fn, arg, ss, ++g_start_serial};
 }
+// The attr for the native thread. Guest code runs on a stack of its own (GuestThread's), and the native one of the size the app
+// asked for held a guest's calls (16 bytes each, the smallest frame a guest call has) and nothing else: a thread with a 16 KB
+// stack that called 768 deep ended the program when the translator then had a block to look up. So it gets room for the
+// translator on top (address space: only what is used takes memory). Not a stack that the app brings itself. A copy, as other
+// threads can create with the same attr.
+class NativeAttr {
+    u64 copy_[8] = {};  // pthread_attr_t: a signature and 56 bytes
+    u64 attr_;
+public:
+    explicit NativeAttr(u64 attr) : attr_(attr) {
+        constexpr size_t kRoom = 256 << 10;
+        static auto *size = (int (*)(u64, size_t *))dsym("pthread_attr_getstacksize");
+        static auto *addr = (int (*)(u64, void **))dsym("pthread_attr_getstackaddr");
+        static auto *set = (int (*)(void *, size_t))dsym("pthread_attr_setstacksize");
+        size_t n = 0;
+        void *own = nullptr;
+        if (!attr || !size || !addr || !set || size(attr, &n) != 0 || addr(attr, &own) != 0 || own) return;
+        memcpy(copy_, (const void *)attr, sizeof copy_);
+        if (set(copy_, n + kRoom) == 0) attr_ = (u64)copy_;
+    }
+    u64 get() const { return attr_; }
+};
 // pthread_create(thread, attr, start, arg) and the variants with the same arguments
 // A created thread's handle is marked pending (see g_stacks) unless it starts suspended: that one may not run for a
 // long time, and asking about it falls back to Darling's answer at once.
@@ -187,7 +209,8 @@ static void h_pthread_create(GuestThread &t, u32 i) {
     const u64 out = t.x(0);
     StartArg *a = start_arg(t.x(2), t.x(3), t.x(1));
     const u64 serial = a->serial;  // the child may have freed `a` by the time create returns
-    const int r = fn(out, t.x(1), thread_start, a);
+    const NativeAttr attr(t.x(1));
+    const int r = fn(out, attr.get(), thread_start, a);
     if (r != 0) delete a;
     created(out, r, g_thunks[i].name == "_pthread_create_suspended_np", serial);
     t.set_x(0, (u32)r);
@@ -197,7 +220,8 @@ static void h_pthread_create_with_workgroup(GuestThread &t, u32) {  // (thread, 
     const u64 out = t.x(0);
     StartArg *a = start_arg(t.x(3), t.x(4), t.x(2));
     const u64 serial = a->serial;
-    const int r = fn(out, t.x(2), thread_start, a);
+    const NativeAttr attr(t.x(2));
+    const int r = fn(out, attr.get(), thread_start, a);
     if (r != 0) delete a;
     created(out, r, false, serial);
     t.set_x(0, (u32)r);
@@ -253,14 +277,15 @@ constexpr int kAnywhere = 1, kOverwrite = 0x4000;
 // requests are placed first-fit from a cursor in [12 GB, 63 GB), above the shared cache, below the commpage.
 static std::atomic<u64> g_low_cursor{0x300000000ull};
 constexpr u64 kLowEnd = 0xFC0000000ull;
-static u64 reserve_low(u64 len) {
+static u64 reserve_low(u64 len, int prot) {
     len = (len + 0x3fff) & ~0x3fffull;  // keep the cursor 16K-aligned (an unaligned one made every later mmap EINVAL)
     for (int wrapped = 0; wrapped < 2; wrapped++) {
         for (;;) {
             u64 at = g_low_cursor.load();
             if (at + len > kLowEnd) break;
-            void *p = mmap((void *)at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-            if (p == (void *)at) { u64 want = at; g_low_cursor.compare_exchange_strong(want, at + len); return at; }
+            void *p = mmap((void *)at, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            // 16K stay free after each: an overrun faults instead of reaching the next one
+            if (p == (void *)at) { u64 want = at; g_low_cursor.compare_exchange_strong(want, at + len + 0x4000); return at; }
             if (p != MAP_FAILED) munmap(p, len);
             u64 want = at; g_low_cursor.compare_exchange_strong(want, at + 0x100000);  // taken: step 1 MB
         }
@@ -268,14 +293,15 @@ static u64 reserve_low(u64 len) {
     }
     return 0;
 }
-static u64 reserve_aligned_span(u64 size, u64 mask, u64 keep) {
+static u64 reserve_aligned_span(u64 size, u64 mask, u64 keep, int prot = PROT_NONE) {
     if (!size || size > kLowEnd) return 0;
     u64 align = (mask | 0x3fff) + 1;
     if (!align || align > kLowEnd - size) return 0;
     // reserve_low() rounds len up to 16 KB; use the same rounded size for `end` so the trailing 4-12 KB
     // overhang of non-16K requests is unmapped instead of leaked as a permanent PROT_NONE VMA.
-    u64 req = (size + align + 0x3fff) & ~0x3fffull;
-    u64 r = reserve_low(req);
+    // Every slot is 16K-aligned already: only a larger alignment needs room to move.
+    u64 req = (size + (align > 0x4000 ? align : 0) + 0x3fff) & ~0x3fffull;
+    u64 r = reserve_low(req, prot);
     if (!r) return 0;
     u64 a = (r + align - 1) & ~(align - 1);
     if (a > r) munmap((void *)r, a - r);
@@ -283,8 +309,8 @@ static u64 reserve_aligned_span(u64 size, u64 mask, u64 keep) {
     if (end > aend) munmap((void *)aend, end - aend);
     return a;
 }
-u64 reserve_aligned(u64 size, u64 mask) {
-    return reserve_aligned_span(size, mask, (size + 0x3fff) & ~0x3fffull);
+u64 reserve_aligned(u64 size, u64 mask, int prot) {
+    return reserve_aligned_span(size, mask, (size + 0x3fff) & ~0x3fffull, prot);
 }
 // Speed 5: guest pages are 16K, Darling's are 4K. Memory that native code maps for the guest in the host range
 // (Mach out-of-line message data, Darling's own vm_allocate) is 4K-granular, and the guest frees it in 16K pages:
@@ -297,32 +323,36 @@ u64 reserve_aligned(u64 size, u64 mask) {
 // allocations) is also kept inside the mapping that contains its start.
 std::atomic<bool> g_stub_guard_armed{false};  // set once dyld_sim has mapped every image (host.cpp)
 constexpr u64 kHostRangeLo = 0x100000000000ull;
-// Out-of-line memory Darling maps into a received Mach message (4K-granular, host range): its true size, so a later
-// guest deallocate in 16K pages can be clipped to it (OOL data is the main source of those regions).
-static std::unordered_map<u64, u64> g_ool;
-static std::mutex g_ool_mu;
-static void record_ool(const uint8_t *msg) {
-    uint32_t bits, size;
-    memcpy(&bits, msg, 4);
-    memcpy(&size, msg + 4, 4);
-    if (!(bits & 0x80000000u) || size < 28) return;  // MACH_MSGH_BITS_COMPLEX
-    uint32_t n;
-    memcpy(&n, msg + 24, 4);
-    const uint8_t *d = msg + 28, *end = msg + size;
-    std::lock_guard<std::mutex> l(g_ool_mu);
-    if (g_ool.size() > 65536) g_ool.clear();  // stale entries (freed some other way)
-    for (uint32_t k = 0; k < n && d + 12 <= end; k++) {
-        const uint8_t type = d[11];
-        if (type == 0) { d += 12; continue; }  // port
-        if (d + 16 > end) break;
-        u64 addr; uint32_t cnt;
-        memcpy(&addr, d, 8);
-        memcpy(&cnt, d + 12, 4);
-        const u64 bytes = type == 2 ? (u64)cnt * 4 : cnt;  // OOL ports: count names
-        if ((type == 1 || type == 2 || type == 3) && addr >= kHostRangeLo && bytes)
-            g_ool[addr] = (bytes + 0xfff) & ~0xfffull;
-        d += 16;
+// What darlingserver mapped into the process where it liked (a message's out-of-line data, vm_read's copy: 4K-granular,
+// host range), with its size: a guest free in 16K pages ends there. The mapping itself doesn't tell: Linux makes one of
+// two anonymous ones that touch, and the guest then freed the start of whatever came next (GitHub issue #885: libkqueue's
+// array for a thread's events). Libsystem_kernel says so on any thread, in signal handlers too: a table without locks. An
+// entry that finds no room replaces one; its memory is then freed by the rules of clip_unmap.
+struct Handed { std::atomic<u64> addr{0}, len{0}; };
+static Handed g_handed[4096];
+constexpr int kHandedWays = 8;
+static Handed &handed_slot(u64 a, int way) { return g_handed[(((a >> 12) * 0x9E3779B97F4A7C15ull >> 52) + way) & 4095]; }
+static void note_handed(u64 a, u64 len) {
+    Handed *to = &handed_slot(a, 0);
+    for (int k = 0; k < kHandedWays; k++) {
+        const u64 has = handed_slot(a, k).addr.load();
+        if (has == 0 || has == a) { to = &handed_slot(a, k); if (has == a) break; }
     }
+    to->addr = 0;
+    to->len = len;
+    to->addr = a;
+}
+static u64 take_handed(u64 a) {  // 0: not known
+    for (int k = 0; k < kHandedWays; k++) {
+        Handed &h = handed_slot(a, k);
+        const u64 len = h.len.load();
+        u64 want = a;
+        if (h.addr.load() == a && h.addr.compare_exchange_strong(want, 0)) return len;
+    }
+    return 0;
+}
+void install_handed_hook() {
+    if (auto **hook = (void (**)(u64, u64))dsym("__darling_server_mapped")) *hook = note_handed;
 }
 // Services 1: the mappings in [a, end) one at a time from the kernel (PROCMAP_QUERY, Linux 6.11) instead of reading
 // /proc/self/maps up to `a`: host-range addresses (every received out-of-line buffer) sit near the top of the
@@ -369,15 +399,10 @@ static int clip_unmap_query(u64 a, u64 *endp) {
 static u64 clip_unmap(u64 a, u64 len) {
     u64 end = a + len;
     if (!g_stub_guard_armed.load(std::memory_order_relaxed) || a < kHostRangeLo || !len) return end;
-    {
-        std::lock_guard<std::mutex> l(g_ool_mu);
-        if (auto it = g_ool.find(a); it != g_ool.end()) {
-            // Services 1: out-of-line data Darling mapped for a received message: [a, a + its 4K-rounded size) is
-            // that one mapping, so nothing past it is freed and there is nothing to look up
-            if (it->second < len) end = a + it->second;
-            g_ool.erase(it);
-            return end;
-        }
+    if (const u64 had = take_handed(a)) {
+        const u64 len4 = (len + 0xfff) & ~0xfffull;
+        if (had > len4) note_handed(a + len4, had - len4);  // the rest is still the guest's
+        return std::min(end, a + had);
     }
     if (clip_unmap_query(a, &end) == 0) return end;
     FILE *f = fopen("/proc/self/maps", "r");
@@ -654,15 +679,7 @@ static void h_msg_overwrite(GuestThread &t, u32 i) {
     u64 fps[8] = {}; NRet r;
     a64_ncall(g_thunks[i].native, ints, fps, &r);
     t.set_x(0, (u32)r.rax);
-    if ((u32)r.rax == 0 && (ints[1] & 2 /* MACH_RCV_MSG */)) record_ool((const uint8_t *)(ints[7] ? ints[7] : ints[0]));
 }
-// mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
-static void h_mach_msg(GuestThread &t, u32 i) {
-    const u64 msg = t.x(0), opt = t.x(1);
-    h_generic(t, i);
-    if ((u32)t.x(0) == 0 && (opt & 2 /* MACH_RCV_MSG */) && msg) record_ool((const uint8_t *)msg);
-}
-
 // Generic >8-argument functions: the 9th+ arguments are packed by natural size/alignment on the Apple arm64 stack
 // (each 8-byte slot on SysV). Sizes are given for each stack argument (manyargs audit).
 template <int... Sz> static void h_stack_args(GuestThread &t, u32 i) {
@@ -692,8 +709,7 @@ static void h_dyld_cache_info(GuestThread &t, u32 i) {
 static void h_libkernel_init(GuestThread &t, u32) {
     native_malloc_install();
     native_objc_install();  // shared-cache text is mapped; patch before any guest objc runs
-    objc_cache_gc_guard(t);
-    sim_service_patches(t);
+    sim_service_patches();
     t.set_x(0, 0);
 }
 
@@ -844,6 +860,7 @@ void print_stats();
 static void h_exit(GuestThread &t, u32 i) {  // __exit: the guest process ends here
     if (getenv("X86SIM_A64_AOT_BUILD")) jitcache_aot_build(t);
     print_stats();
+    stop_background_translation();
     jitcache_save_on_exit();
     dbg_exit_code((int)t.x(0));  // a debugger attached: "process exited with status"
     ((void (*)(int))g_thunks[i].native)((int)t.x(0));
@@ -896,6 +913,10 @@ template <int... Args> static void h_tb_in(GuestThread &t, u32 i) {  // mach-tim
     ((t.set_x(Args, tb_ticks_to_ns(t.x(Args)))), ...);
     h_generic(t, i);
 }
+static void h_tb_ulock_wait2(GuestThread &t, u32 i) {  // (op, addr, value, timeout, value2): ns, or a deadline with ULF_DEADLINE
+    if (t.x(0) & 0x02000000) t.set_x(3, tb_ticks_to_ns(t.x(3)));
+    h_generic(t, i);
+}
 // EVFILT_TIMER with NOTE_MACHTIME: data (and the NOTE_LEEWAY leeway in ext[1]) are mach ticks. The changelist is
 // copied (callers may reuse theirs). Layouts are the same on both architectures.
 template <size_t Size, size_t FflagsOff, size_t DataOff, int ExtLeewayOff>
@@ -942,6 +963,7 @@ static void h_tb_kevent(GuestThread &t, u32 i) {
 // 8 processes (its event log: the same EVFILT_TIMER idents ~400k times a second). Converted in place after the
 // callback (the list is the thread's own buffer; Darling finds it again by its address).
 void tb_convert_qos_changes(void *list, int n) {
+    clock_qos_changes(list, n);
     constexpr int16_t kTimer = -7;
     constexpr uint32_t kMachTime = 0x100, kLeeway = 0x10;
     for (int k = 0; list && k < n; k++) {
@@ -1011,6 +1033,8 @@ static Handler timebase_handler(const std::string &n) {
         // 24 MHz guest deadline was already past in Darling's ns clock and every render wait timed out at once
         {"_mach_eventlink_wait_until", h_tb_in<4>}, {"_mach_eventlink_signal_wait_until", h_tb_in<5>},
         {"___mach_eventlink_wait_until", h_tb_in<2>}, {"___mach_eventlink_signal_wait_until", h_tb_in<3>},
+        // unconverted, a deadline had always passed: the wait timed out at once
+        {"___ulock_wait2", h_tb_ulock_wait2},
         {"_proc_pid_rusage", h_tb_rusage},
         {"_kevent", h_tb_kevent<32, 12, 16, -1>}, {"_kevent64", h_tb_kevent<48, 12, 16, 40>},
         {"_kevent_qos", h_tb_kevent<72, 24, 32, 48>}, {"_kevent_id", h_tb_kevent<72, 24, 32, 48>},
@@ -1389,7 +1413,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
         {"_mach_msg_server_importance", h_callbacks<0>}, {"___sigaction", h_sigaction}, {"___platform_sigaction", h_platform_sigaction},
         {"_sigaltstack", h_sigaltstack}, {"___sigaltstack", h_sigaltstack},
         {"_pthread_sigmask", h_sigmask}, {"___pthread_sigmask", h_sigmask}, {"_sigprocmask", h_sigmask},
-        {"___disable_threadsignal", h_disable_threadsignal},
+        {"___disable_threadsignal", h_disable_threadsignal}, {"___posix_spawn", h_posix_spawn}, {"_posix_spawn", h_posix_spawn},
         {"_mach_vm_map", h_cachelock<h_vm_map>}, {"_vm_map", h_cachelock<h_vm_map>}, {"_mach_vm_remap", h_cachelock<h_vm_remap>},
         {"_vm_remap", h_cachelock<h_vm_remap>}, {"_mach_vm_remap_new", h_cachelock<h_vm_remap>},
         {"_vm_remap_new", h_cachelock<h_vm_remap>}, {"_mach_vm_allocate", h_cachelock<h_vm_allocate>},
@@ -1399,7 +1423,7 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
         {"_mach_vm_deallocate", h_vm_deallocate}, {"_vm_deallocate", h_vm_deallocate}, {"___mmap", h_cachelock<h_mmap>},
         {"_mprotect", h_cachelock<h_generic>}, {"___mprotect", h_cachelock<h_generic>},
         {"_mach_vm_protect", h_cachelock<h_generic>}, {"_vm_protect", h_cachelock<h_generic>},
-        {"__kernelrpc_mach_vm_protect_trap", h_cachelock<h_generic>}, {"_mach_msg_overwrite", h_msg_overwrite}, {"_mach_msg", h_mach_msg},
+        {"__kernelrpc_mach_vm_protect_trap", h_cachelock<h_generic>}, {"_mach_msg_overwrite", h_msg_overwrite},
         {"__exit", h_exit}, {"___exit", h_exit}, {"_abort_with_payload", h_abort_with}, {"_abort_with_reason", h_abort_with}, {"_pthread_exit", h_pthread_exit}, {"___pthread_kill", h_kill_like}, {"_pthread_kill", h_kill_like},
         {"___kill", h_kill_like}, {"_kill", h_kill_like},
         {"_thread_get_state", h_thread_get_state}, {"_thread_set_state", h_thread_set_state}, {"_thread_get_register_pointer_values", h_thread_get_register_pointer_values},
@@ -1425,7 +1449,8 @@ Handler special_handler(const std::string &n, int *nfixed, const char **native_n
 }
 
 // ---- setjmp family as guest code -----------------------------------------------------------------------------------
-// jmp_buf (ours, private to these functions): x19-x28, x29, x30, sp, d8-d15. The signal mask is not saved.
+// jmp_buf (ours, private to these functions): x19-x28, x29, x30, sp, d8-d15, and at 104 the signal mask with a flag
+// at 108. As on Darwin setjmp and sigsetjmp(buf, 1) save the mask, _setjmp does not (h_setjmp, h_longjmp: signals.cpp).
 // pthread_getspecific/setspecific/_pthread_setspecific_static: guest code on the guest's TSD array (jit.cpp).
 bool is_guest_code_export(const std::string &n) {
     if (is_guest_libc_export(n)) return true;
@@ -1461,16 +1486,16 @@ size_t emit_guest_code(const std::string &n, uint32_t *o, u32 slow) {
         0xA9036819,  // stp x25, x26, [x0, #48]
         0xA904701B,  // stp x27, x28, [x0, #64]
         0xA905781D,  // stp x29, x30, [x0, #80]
-        0x910003E1,  // mov x1, sp
-        0xF9003001,  // str x1, [x0, #96]
+        0x910003E2,  // mov x2, sp
+        0xF9003002,  // str x2, [x0, #96]
         0x6D07A408,  // stp d8, d9, [x0, #120]
         0x6D08AC0A,  // stp d10, d11, [x0, #136]
         0x6D09B40C,  // stp d12, d13, [x0, #152]
         0x6D0ABC0E,  // stp d14, d15, [x0, #168]
-        0x52800000,  // mov w0, #0
-        0xD65F03C0,  // ret
     };
     static const uint32_t longjmp_code[] = {
+        0x10000002,  // adr x2, #0 (where a jump out of a handler starts again)
+        0xD4000001,  // svc #slow: h_longjmp
         0xA9405013,  // ldp x19, x20, [x0]
         0xA9415815,  // ldp x21, x22, [x0, #16]
         0xA9426017,  // ldp x23, x24, [x0, #32]
@@ -1487,11 +1512,23 @@ size_t emit_guest_code(const std::string &n, uint32_t *o, u32 slow) {
         0x1A9F1420,  // csinc w0, w1, wzr, ne
         0xD65F03C0,  // ret
     };
-    bool lj = n.find("longjmp") != std::string::npos;
-    const uint32_t *src = lj ? longjmp_code : setjmp_code;
-    size_t cnt = lj ? sizeof longjmp_code / 4 : sizeof setjmp_code / 4;
-    memcpy(o, src, cnt * 4);
-    return cnt;
+    if (n.find("longjmp") != std::string::npos) {
+        memcpy(o, longjmp_code, sizeof longjmp_code);
+        o[1] |= slow << 5;
+        return sizeof longjmp_code / 4;
+    }
+    memcpy(o, setjmp_code, sizeof setjmp_code);
+    o += sizeof setjmp_code / 4;
+    size_t cnt = sizeof setjmp_code / 4;
+    if (n == "__setjmp") {
+        o[0] = 0xB9006C1F;  // str wzr, [x0, #108]
+        o[1] = 0x52800000;  // mov w0, #0
+    } else {
+        o[0] = n == "_setjmp" ? 0x52800021 : 0xD503201F;  // mov w1, #1 (sigsetjmp: its own argument; nop)
+        o[1] = 0xD4000001 | slow << 5;                    // svc #slow: h_setjmp
+    }
+    o[2] = 0xD65F03C0;  // ret
+    return cnt + 3;
 }
 
 }  // namespace a64

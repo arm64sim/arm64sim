@@ -106,9 +106,9 @@ These changes also fix x86-64 hosts and are candidates for upstream:
 
 libarm64jit is more than a translator: it answers some of what the guest sees (system calls, Mach traps, dyld and
 the shared region, signals) and adds features (crash records, a debugger, a profiler). Each of those needs the same on
-the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = bc63ea8c** (the whole of
+the native path, in the layer that owns it. Reviewed up to x86Sim **`<reviewed>` = 2a75af19** (the whole of
 libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e218c and a264b09e; then 736eebb5 and
-1443b6b8; then 8ec3d964; then 953bf735; then 5508985e and cf2658a7; then 0b4214c0, 664721ce, 8eaa6de8, 2a606550, 42948ef7, 9326d561, f917261b and d188bbb3; none from there to bc63ea8c); "Keeping up with x86Sim" step 3 moves it.
+1443b6b8; then 8ec3d964; then 953bf735; then 5508985e and cf2658a7; then 0b4214c0, 664721ce, 8eaa6de8, 2a606550, 42948ef7, 9326d561, f917261b and d188bbb3; none from there to bc63ea8c; then, up to 2a75af19, 7ef859be, e9aa53b4, 94760330 and its follow-ups, 0dec97eb, 3a2f5305, 66374382 and the audio and clock commits: rows below; the rest of that range is the translator's own speed and code); "Keeping up with x86Sim" step 3 moves it.
 
 | libarm64jit | Native | Where |
 |---|---|---|
@@ -133,6 +133,12 @@ libarm64jit at the fork's base, 973c9fd36, then 7e220274 and 40304c82; then ad9e
 | The dyld atlas (compact image info) in `TASK_DYLD_INFO`'s struct, which the host dyld keeps on a Mac (x86Sim 2a606550, `atlas.cpp`; `X86SIM_A64_ATLAS`): CoreSymbolication finds owners in the shared cache (UIKitCore, libsystem_malloc) | **Differs** (Known gaps): no atlas. CoreSymbolication finds the program's own images through the image list, but no owner for an address in the shared cache | (none; probe `cssymself` prints the owners) |
 | `x86sim debug`: the gdb stub lldb attaches to (`gdbstub.cpp`), `X86SIM_A64_DEBUG=wait` for `--launch` | Same packets and answers, from outside with ptrace; mldr waits for the tracer at `wait`. No hardware watchpoints (0 slots, as libarm64jit reports) | core `native/gdbstub.rs` (`x86sim ctl gdbstub`), mldr; "Debugging and profiling" |
 | `x86sim profile`: the sampler (`prof.cpp`) | Same raw file, from perf events on each thread | core `native/sampler.rs` (`x86sim ctl sampler`); "Debugging and profiling" |
+| `dyld_shared_cache_file_path()` is the cache's path, not NULL (x86Sim 7ef859be, x86sim#946: CloudKit's cloudd ended at every start on iOS 26.5) | Same: opening a `dyld_sim_shared_cache_*` file remembers its ID for `fsgetpath` | darling-xnu `openat.c` `remember_shared_cache` (probe `cachepath`) |
+| CoreAudio's entries redirected to libsimaudio by the translator, from a table the shim hands over with `svc #0xffe8` (`audio.cpp`) | The fork's libsimaudio keeps `__interpose` tuples, made from the same `entries.h`; dyld does it. Natively that `svc` would be a Linux call, and there would be no sound | `host/simaudio/simaudio.c`, `build/mac-build-arm64-shims.sh` |
+| `x86sim clock`: a slowed clock for the whole device (`X86SIM_A64_CLOCK`) | **Differs** (Known gaps): refused | core `clock.rs`, `mksimdevice.rs` |
+| A signal's handler runs although its thread waits in a system call (x86Sim 94760330, 750b3ece, e594b221, ca5977ee) | Same without any work: Linux delivers it to the native thread. **Differs** for `sem_wait` and `__ulock_wait` under `SA_RESTART` (Known gaps) | (none; probes `sigblock`, `sigpause`, `sigjmp`) |
+| `__ulock_wait2` waits until its deadline (x86Sim 0dec97eb); freeing out-of-line data takes no neighbour with it (3a2f5305); key destructors in XNU's order (66374382) | Same without any work: one clock, Darling's own frees and libpthread | (none; probes `clockprobe`, `oolfree`, `tsdorder`) |
+| xpcproxy_sim runs without the injected libraries (x86Sim e9aa53b4; `X86SIM_A64_PROXY_INSERT`) | **Not done** (Known gaps) | (none; probe `proxyinsert`) |
 | The process's image list starts with its main executable (libarm64jit's copy of `dyld_all_image_infos`) | Same, in Darling's dyld's own list: lldb finds the program, `task_info(TASK_DYLD_INFO)` readers too | Darling dyld `dyld2.cpp` `useSimulatorDyld` (probe `dyldinfo`) |
 | An app held for lldb or stopped at a breakpoint can still be ended, suspended or reinstalled (libarm64jit's stub is inside the process: Darling's signal handlers still run) | Same: the stub lets a stopped thread run Darling's handler and stops it again where it comes back | core `native/gdbstub.rs` (`park`); check `tests/arm64/debughold.sh` |
 
@@ -156,7 +162,7 @@ guest program. It gets a check script instead, `tests/arm64/<name>.sh PHONE`, wi
 and exit status, checked both ways in the same way (`debughold.sh`). native.sh runs only the `.sim` probes.
 
 `tests/arm64/native.sh PHONE [PROBE...]` runs every probe on an iOS phone and compares each exit status with the native
-result. Every one passes, except for results that are the hardware's or another platform's (native.sh expects them): `hello` exits 7 on purpose; `icstress` gets
+result. Three are known gaps ("Known gaps": `procident`, `proxyinsert`, `sigblock`). Every other one passes, except for results that are the hardware's or another platform's (native.sh expects them): `hello` exits 7 on purpose; `icstress` gets
 SIGILL for `ic iallu`, which EL0 may not run (a device does the same); its `-tvos`, `-watchos` and `-xros` builds need
 that platform's phone; `memshare`'s 4 KB `MAP_FIXED` fails on 16 KB pages, as on a Mac; `stackovf` dies of SIGBUS at
 the guard page; `threadstack`'s sizes are 12 KB above what it asks, Apple's `PTHREAD_T_OFFSET` (libpthread keeps the
@@ -208,6 +214,14 @@ tools, the hub's Profile button) is x86Sim's, unchanged.
 - `_dyld_get_image_header(0)` is libsimshim, not the main executable (x86Sim's probe `procident` fails natively on it:
   its UUID check compares the process's UUID, which is right, with image 0's). On a Mac image 0 is always the program,
   and code that finds its own executable that way (crash reporters) gets the wrong image here.
+- xpcproxy_sim, which launchd_sim starts every job as, loads the device's injected libraries (probe `proxyinsert`): the
+  job is right, its start costs more CPU than on x86-64. The fix would be mldr hiding `DYLD_INSERT_LIBRARIES` from dyld
+  there and putting it back before main.
+- `sem_wait` and an untimed `__ulock_wait` go on waiting after a handler with `SA_RESTART`, where XNU answers EINTR
+  (probe `sigblock`, 2 lines): Linux restarts the futex. Making them answer EINTR would also show programs the signals
+  Darling suspends threads with, which XNU never does.
+- `x86sim clock` can't slow a phone: native code reads the hardware's counter. The command says so.
+- No retail devices (docs/RETAIL.md): the fork neither builds nor ships that part on arm64, and it isn't tried there.
 - No dyld atlas (compact image info) in `TASK_DYLD_INFO`'s struct: on a Mac the host dyld keeps one for every
   simulator process, and x86Sim's translator writes it (2a606550). Without it CoreSymbolication finds no owner for an
   address in the shared cache (probe `cssymself`: `malloc` has none; the program's own images are found), so stack
@@ -239,9 +253,10 @@ MCP tool names, the source tree and x86Sim's docs.
 | [arm64sim/darling-xnu](https://github.com/arm64sim/darling-xnu) | x86sim/darling-xnu | `arm64sim`, on x86Sim's `x86sim` |
 | [arm64sim/darlingserver](https://github.com/arm64sim/darlingserver) | x86sim/darlingserver | `arm64sim`, on x86Sim's `x86sim` |
 | [arm64sim/darling-libkqueue](https://github.com/arm64sim/darling-libkqueue) | x86sim/darling-libkqueue | `arm64sim`, on x86Sim's `x86sim` |
+| [arm64sim/darling-dyld](https://github.com/arm64sim/darling-dyld) | x86sim/darling-dyld | `arm64sim`, on x86Sim's `x86sim` |
 
 metal2vulkan and dynarmic are x86Sim's own (unchanged). `.gitmodules` (here and Darling's) point at the forks; push
-the innermost first (darling-xnu, darlingserver, darling-libkqueue, then darling, then arm64sim) so every pinned commit
+the innermost first (darling-xnu, darlingserver, darling-libkqueue, darling-dyld, then darling, then arm64sim) so every pinned commit
 is on GitHub before the one that pins it.
 
 - **CI** (`ci.yml`) builds every component for x86_64 (`ubuntu-24.04`) and aarch64 (`ubuntu-24.04-arm`, GitHub's
@@ -251,7 +266,8 @@ is on GitHub before the one that pins it.
   arm64: the fork builds it there (`build/web.sh`), and cargo hashes rustc's host triple into the page's symbol names,
   so an x86-64 build of the same source differs. Rebuild it after taking x86Sim's changes (its dist is built on x86-64
   and carries x86Sim's name). `build/release/deps-ubuntu.sh` leaves the arm64
-  runner's apt mirrors alone (arm64 is on ports.ubuntu.com). `build/release/ci.sh` picks each machine's components (no arm64jit or arm64host on aarch64) and
+  runner's apt mirrors alone (arm64 is on ports.ubuntu.com). `build/release/ci.sh` picks each machine's components (no arm64jit, arm64host or retail on aarch64; vrooom and
+  lavapipe are on both) and
   keys their caches by machine; `build.yml` takes the machine as `arch`.
 - **Releases** (`release.yml`, on a `v*` tag) are the aarch64 AppImage only. x86-64 is x86Sim's own: on x86-64, use
   x86Sim's releases. The x86_64 build stays in CI so that the fork's shared changes keep working there and can go back
@@ -283,7 +299,7 @@ is on GitHub before the one that pins it.
 
 The fork keeps x86Sim's layout, names, commands and settings (`x86sim`, `X86SIM_*`; see Names) so that x86Sim's
 changes merge with few conflicts. Branches follow x86Sim's own fork convention (docs/REPOS.md): `main` mirrors `upstream/main`,
-the fork's work is on `arm64sim`. Each changed submodule (Darling and its darling-xnu, darlingserver and libkqueue so far)
+the fork's work is on `arm64sim`. Each changed submodule (Darling and its darling-xnu, darlingserver, libkqueue and dyld so far)
 has an `arm64sim` branch on top of x86Sim's `x86sim` branch.
 
 To take an update:

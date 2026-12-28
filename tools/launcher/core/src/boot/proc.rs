@@ -96,7 +96,7 @@ impl Proc {
     }
 
     fn file(&self, f: &str) -> Vec<u8> {
-        std::fs::read(format!("/proc/{}/{f}", self.0)).unwrap_or_default()
+        crate::fsx::read_small(format!("/proc/{}/{f}", self.0)).unwrap_or_default()
     }
 
     pub fn comm(&self) -> String {
@@ -133,6 +133,12 @@ impl Proc {
 
     pub fn ppid(&self) -> u32 {
         self.stat().map_or(0, |s| s.ppid)
+    }
+
+    /// The process this id belongs to: /proc/<id> answers for a thread's id too (only a listing of /proc leaves threads
+    /// out). The id itself when it is gone.
+    pub fn tgid(&self) -> u32 {
+        String::from_utf8_lossy(&self.file("status")).lines().find_map(|l| l.strip_prefix("Tgid:")?.trim().parse().ok()).unwrap_or(self.0)
     }
 
     pub fn stat(&self) -> Option<Stat> {
@@ -203,6 +209,19 @@ pub fn nofile_limits() -> Option<(u64, u64)> {
     let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: a plain libc call on a local struct
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } == 0).then_some((r.rlim_cur as u64, r.rlim_max as u64))
+}
+
+/// For a process that lives as long as a phone or an agent's session: the large blocks it frees go back to the system at
+/// once. glibc raises its mmap threshold to the largest block freed (up to 32 MB), so after the first
+/// framebuffer (12.6 MB) or pagemap read the next ones came from the arenas (one a thread), each of which then kept up
+/// to twice that free for good; malloc_trim does not give back an arena's free end, but for the main one. A fixed
+/// threshold keeps large blocks in mappings of their own (as linux/mtlvk's tune_malloc). Its cost is their page faults
+/// at each use: a buffer used for every frame is better kept (share/video.rs `I420Scaler`).
+/// Not for the hub: NVIDIA's encoder runs in it, and a thread of libnvcuvid read a 2.3 MB block of its session after
+/// the session had freed it (driver 595.112.07). In a mapping of its own that block is gone at once: SIGSEGV.
+pub fn free_to_system() {
+    // SAFETY: a plain libc call
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10) };
 }
 
 pub fn kill(pid: u32, sig: i32) {
@@ -304,6 +323,21 @@ pub(super) fn enable_stop_signal() -> std::io::Result<()> {
     Ok(())
 }
 
+/// `cmd` gets SIGTERM when the thread that starts it ends, or this process does (its execs keep that)
+pub(super) fn end_with_us(cmd: &mut Command) {
+    let me = std::process::id();
+    // SAFETY: async-signal-safe libc calls between fork and exec
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != me {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Starts `cmd` so that it is not this process's child (no zombie, and a stop that ends this process's children
 /// spares it): fork twice, the grandchild runs `cmd`, `setsid` makes it a session of its own, `oom` gives it (and
 /// what it starts) the highest OOM score. Returns its pid.
@@ -359,6 +393,19 @@ pub fn spawn_detached(cmd: &mut Command, setsid: bool, oom: bool) -> std::io::Re
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn a_threads_id_names_its_process() {
+        let me = std::process::id();
+        let tid = std::thread::spawn(|| {
+            // SAFETY: gettid has no preconditions
+            let tid = unsafe { libc::gettid() } as u32;
+            assert_eq!(Proc(tid).tgid(), std::process::id());
+            tid
+        });
+        assert_ne!(tid.join().unwrap(), me);
+        assert_eq!(Proc(me).tgid(), me);
+    }
 
     #[test]
     fn proc_ids_tell_a_reused_pid_and_read_back_their_text() {

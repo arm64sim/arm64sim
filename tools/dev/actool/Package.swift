@@ -34,7 +34,9 @@ let package = Package(
         // Icon Composer as actool 27.3: fill-specializations and preset fills in dark, "appearance" entries, automatic
         // gradients, a layer's image and glass per appearance, a color's lightness as written, a group's defaults per
         // appearance, SVG layers that are light, and the flat icon's color, shading and geometry (x86sim/AssetKit#9-#19).
-        .package(url: "https://github.com/x86sim/AssetKit", revision: "89c669a98f4326f85ae054f721f72e7b29754ba0"),
+        // The flat icon pixel for pixel as actool 27.3 draws it, HEIC layers, and positions of their own for iOS, macOS and
+        // watchOS (x86sim/AssetKit#21, #22).
+        .package(url: "https://github.com/x86sim/AssetKit", revision: "8ba8c616ff9f3b7d2fcc12c63342d15c398a26f4"),
         .package(url: "https://github.com/tayloraswift/swift-png", from: "4.5.0"),
     ],
     targets: [

@@ -104,6 +104,9 @@ fn AddDevice(onclose: EventHandler<()>) -> Element {
                     FormField { label: "{pname} version", for_id: "add-version",
                         {version_field(mm.clone(), pick.clone(), rt, models)}
                     }
+                    if mm.as_ref().is_some_and(|m| m["retail"] == true && m["download"].is_null()) {
+                        p { class: "text-xs text-zinc-600 dark:text-zinc-400", "Experimental: Apple's own firmware, run by iDroid's ikernel. A new device's first start takes a few minutes." }
+                    }
                     FormField { label: "Name", for_id: "add-name",
                         input { id: "add-name", class: "input", placeholder: "Optional", maxlength: "60", autocomplete: "off", spellcheck: "false", value: "{name}", oninput: move |e| name.set(e.value()),
                             "aria-invalid": "{!err.is_empty()}", "aria-describedby": (!err.is_empty()).then_some("add-err") }
@@ -117,6 +120,9 @@ fn AddDevice(onclose: EventHandler<()>) -> Element {
 
 /// A model's family, as the picker groups and filters them
 fn family(x: &Value) -> &'static str {
+    if x["retail"] == true {
+        return "retail";
+    }
     match x["platform"].as_str() {
         Some("tvos") => "tv",
         Some("watchos") => "watch",
@@ -126,7 +132,8 @@ fn family(x: &Value) -> &'static str {
     }
 }
 
-const FAMILIES: [(&str, &str, &str); 5] = [("iphone", "iPhone", "iPhone"), ("ipad", "iPad", "iPad"), ("tv", "TV", "Apple TV"), ("watch", "Watch", "Apple Watch"), ("vision", "Vision", "Apple Vision Pro")];
+const FAMILIES: [(&str, &str, &str); 6] =
+    [("iphone", "iPhone", "iPhone"), ("ipad", "iPad", "iPad"), ("tv", "TV", "Apple TV"), ("watch", "Watch", "Apple Watch"), ("vision", "Vision", "Apple Vision Pro"), ("retail", "Retail", "Apple's firmware (retail, experimental)")];
 
 /// The model to add: a search, the family, and the models (one radio group, by family); a model no installed version
 /// takes says Not downloaded (the version field offers the download)
@@ -148,7 +155,18 @@ fn ModelPicker(list: Vec<Value>, value: String, onchange: EventHandler<String>) 
             div { class: "flex flex-wrap items-center gap-2",
                 input { r#type: "search", class: "input min-w-0 flex-[1_1_12rem]", placeholder: "Search models", "aria-label": "Search models", "aria-controls": "{lid}",
                     autocomplete: "off", spellcheck: "false", autofocus: true, value: "{q}", oninput: move |e| q.set(e.value()) }
-                Seg { items: seg, value: fam(), label: "Family", onchange: move |f: String| fam.set(f) }
+                Seg { items: seg, value: fam(), label: "Family", onchange: {
+                    let (list, value) = (list.clone(), value.clone());
+                    move |f: String| {
+                        // the picked model is not in the family now shown: the family's first is
+                        if f != "all" && !list.iter().any(|x| x["name"] == value.as_str() && family(x) == f) {
+                            if let Some(n) = list.iter().find(|x| family(x) == f).and_then(|x| x["name"].as_str()) {
+                                onchange.call(n.to_string());
+                            }
+                        }
+                        fam.set(f)
+                    }
+                } }
             }
             div { id: "{lid}", role: "radiogroup", "aria-labelledby": "{lid}-label", class: "max-h-72 overflow-y-auto rounded-lg border", "data-scroll": "1",
                 if groups.is_empty() { Empty { text: "No model matches" } }
@@ -203,12 +221,20 @@ fn version_field(m: Option<Value>, pick: String, mut rt: Signal<String>, models:
         let line = match (phase, pct) { ("downloading", Some(p)) => format!("Downloading · {}%", p.round()), ("decrypting", _) => "Decrypting…".into(), ("unpacking", _) => "Unpacking…".into(), _ => "Downloading…".into() };
         return rsx! { div { id: "add-version", class: "flex w-full flex-col gap-1.5 rounded-lg border bg-zinc-50/80 px-3 py-2.5 text-xs text-zinc-600 dark:bg-zinc-950/50 dark:text-zinc-400", span { class: "tabular-nums", "{label} · {line}" } Bar { value: pct.map(|p| p / 100.0), label: "Downloading {label}" } } };
     }
+    // a retail firmware's: experimental, and the download's and the disk's size, said before it starts; why the last
+    // one failed
+    let note = d["note"].as_str().unwrap_or("").to_string();
+    let failed = d["error"].as_str().unwrap_or("").to_string();
     rsx! {
-        div { id: "add-version", class: "flex items-center justify-between gap-3 rounded-lg border bg-zinc-50/80 px-3 py-2 dark:bg-zinc-950/50",
-            span { class: "text-sm text-zinc-600 dark:text-zinc-400", "Not downloaded" }
-            button { class: "btn outline sm", r#type: "button", onclick: move |_| { let (b, l) = (build.clone(), label.clone()); spawn(async move { if let Err(e) = api::post("/api/hub/runtimes/fetch", json!({"build": b, "label": l})).await { toast_err(e) } models.reload(); }); },
-                Icon { name: "download" } "Download {label}"
+        div { class: "grid gap-2",
+            div { id: "add-version", class: "flex items-center justify-between gap-3 rounded-lg border bg-zinc-50/80 px-3 py-2 dark:bg-zinc-950/50",
+                span { class: "text-sm text-zinc-600 dark:text-zinc-400", "Not downloaded" }
+                button { class: "btn outline sm", r#type: "button", "aria-describedby": (!note.is_empty()).then_some("add-note"), onclick: move |_| { let (b, l) = (build.clone(), label.clone()); spawn(async move { if let Err(e) = api::post("/api/hub/runtimes/fetch", json!({"build": b, "label": l})).await { toast_err(e) } models.reload(); }); },
+                    Icon { name: "download" } "Download {label}"
+                }
             }
+            if !note.is_empty() { p { id: "add-note", class: "text-xs text-zinc-600 dark:text-zinc-400", "{note}" } }
+            if !failed.is_empty() { ErrorLine { text: "The last download failed: {failed}" } }
         }
     }
 }

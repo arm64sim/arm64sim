@@ -17,7 +17,7 @@ The default run does the same scenarios here: the fixture built once per platfor
 (cached by source hash), one x86Sim phone per platform (booted by the stand-in if off, stopped at the end unless
 --keep-phone), our bundles copied to the Mac in one rsync and read by Apple's xcresulttool in one ssh, the same
 normalizer, then a strict diff against the goldens. A difference passes only when the field is volatile on Apple or
-an allowlist entry (allowlist.py) names it, each entry tied to a docs/TESTING.md "Differences from Xcode" item.
+an allowlist entry (allowlist.py) names it, each entry tied to a docs/reference/TESTING.md "Differences from Xcode" item.
 Report: ~/scratch/xctparity/report/<time>/ (report.txt: each differing field per scenario; <plat>-<scenario>.diff).
 """
 import argparse
@@ -1044,7 +1044,7 @@ def main():
         for s in SCENARIOS:
             print("%-28s %-6s %-6s %s" % (s["id"], s["tier"], s["fixture"], ",".join(s["plats"])))
         return 0
-    AL.check_docs(os.path.join(ROOT, "docs/TESTING.md"))
+    AL.check_docs(os.path.join(ROOT, "docs/reference/TESTING.md"))
     if args.inventory:
         import inventory
         inventory.update(os.path.join(HERE, "INVENTORY.md"), os.path.join(SCR, "report"), [s["id"] for s in SCENARIOS])

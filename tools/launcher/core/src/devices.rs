@@ -109,7 +109,12 @@ pub fn list() -> Vec<[String; 6]> {
             let g = |k: &str| env.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("").to_string();
             let model = g("SIMULATOR_MODEL_IDENTIFIER");
             let (plat, ver) = crate::sim::parse_runtime_dir(&runtime_dir(&p)).map(|(p, v, _)| (platform_name(p), v)).unwrap_or(("iOS", "?".into()));
-            [d, names.get(&model).cloned().unwrap_or(model), format!("{}x{}", g("SIMULATOR_MAINSCREEN_WIDTH"), g("SIMULATOR_MAINSCREEN_HEIGHT")), plat.into(), ver, g("SIMULATOR_DEVICE_NAME")]
+            // a retail device: its firmware's model and version (and "retail" for the kind)
+            let (plat, ver, name) = match crate::retail::of_dir(&p) {
+                Some(fw) => (format!("{} (retail)", fw.system), fw.version.to_string(), fw.model.to_string()),
+                None => (plat.to_string(), ver, names.get(&model).cloned().unwrap_or(model)),
+            };
+            [d, name, format!("{}x{}", g("SIMULATOR_MAINSCREEN_WIDTH"), g("SIMULATOR_MAINSCREEN_HEIGHT")), plat, ver, g("SIMULATOR_DEVICE_NAME")]
         })
         .collect()
 }
@@ -204,6 +209,10 @@ pub fn create(model: &str, os: Option<&str>, name: Option<&str>, log: &mut dyn s
         }
         crate::devlife::clean_copy(&dev).map_err(|(p, e)| anyhow::anyhow!("{}: {e}", p.display()))?;
         fresh_keyboard(&dev.join("data"));
+        // another model's lsd may register the apps otherwise (an iPad reads other Info.plist keys): it does that itself
+        if crate::fsx::read(base.join("model")).trim() != model {
+            crate::boot::drop_apps_db(&dev.join("data"));
+        }
         // the copy's stores keep var/device-a64's absolute paths (lsd's csstore: every app's container)
         if let Err(e) = crate::repath::repath(&dev, &base, false, log) {
             writeln!(log, "device-repath: {e:#}")?;

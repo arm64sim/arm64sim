@@ -195,6 +195,11 @@ pub fn tap_focus(inst: &Instance, target: &str) -> Result<(El, Value)> {
 /// already have it. The text goes in as ax::type_text sends it; the answer names the field that got it and its value.
 /// The focus moving elsewhere while typing (an app moving it on its own) is an error, not silent.
 pub fn type_into(inst: &Instance, target: Option<&str>, text: &str, clear: bool, submit: bool, keys: bool, after: After) -> Result<Outcome> {
+    if crate::caps::lacks(inst, crate::caps::Cap::Ax).is_some() {
+        // no reader of ours in it: the keys go to whatever has the focus
+        anyhow::ensure!(target.is_none() && !clear, "this device names no fields (no accessibility reader in it): tap the field, then type without a target");
+        return ax::type_text(inst, text, false, submit, true, After::None);
+    }
     let (el, f) = match target.filter(|t| !t.trim().is_empty()) {
         Some(t) => {
             let (e, f) = tap_focus(inst, t)?;
@@ -516,9 +521,9 @@ pub fn drag(inst: &Instance, from: &str, to: &str, hold_ms: u64, ms: u64, after:
     let mut h = ax::hid_for(inst, sp);
     let still = |h: &mut crate::hid::Hid, p: (f32, f32), d: u64| {
         // a still finger keeps reporting (a digitizer does at its scan rate)
-        let end = Instant::now() + Duration::from_millis(d);
+        let end = Instant::now() + h.time(Duration::from_millis(d));
         while Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(30));
+            h.rest(Duration::from_millis(30));
             h.touch("move", p.0, p.1, None);
         }
     };
@@ -526,7 +531,7 @@ pub fn drag(inst: &Instance, from: &str, to: &str, hold_ms: u64, ms: u64, after:
     still(&mut h, na, hold_ms);
     let n = (ms / 16).max(4);
     for i in 1..=n {
-        std::thread::sleep(Duration::from_millis(ms / n));
+        h.rest(Duration::from_millis(ms / n));
         // ease in and out: a lifted item follows a finger that starts and stops gently
         let t = i as f32 / n as f32;
         let f = t * t * (3.0 - 2.0 * t);

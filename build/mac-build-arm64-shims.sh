@@ -4,9 +4,11 @@
 # x86Sim's own SimulatorHID (simhid),
 # metalhostd (+vkmtl), iosurfaced, mtlprobe, openurl, simbridge, netconfig, fpsim2host, nisimhost, bluetoothsim, fseventsd, mmhost, pairsimhost. Output under host/<name>/arm64/ (mksimdevice picks
 # them up).
-# Usage: build/mac-build-arm64-shims.sh [simshim simax simnet simmotion simcam simbg simaudio simfb indigohid simhid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost bluetoothsim fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc simbridge]
+# Usage: build/mac-build-arm64-shims.sh [simshim simax simnet simmotion simcam simbg simaudio simfb indigohid simhid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost bluetoothsim fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc simbridge idroid-installd]
 # Platforms 1: X86SIM_PLATFORM=tvos|watchos builds the same for the tvOS / watchOS simulator (dyld_sim takes only
 # Mach-Os of its own platform) into host/<name>/arm64-tvos|arm64-watchos (default ios: host/<name>/arm64).
+# X86SIM_PLATFORM=iphoneos: for real iOS, a retail device's guest parts (openurl, simax, simnet, simshim's loader part:
+# core retail/guest.rs) and iDroid's app installer from external/idroid (idroid-installd: build/retail.sh), against sdks/iPhoneOS.sdk (x86sim dev setup sdks --firmware), into host/<name>/arm64-iphoneos.
 set -e
 . "$(dirname "$0")/mac-env.sh"
 case ${X86SIM_PLATFORM:-ios} in
@@ -15,7 +17,8 @@ tvos) SIMSDK=appletvsimulator; T="-target arm64-apple-tvos17.0-simulator"; SUF=-
 watchos) SIMSDK=watchsimulator; T="-target arm64-apple-watchos10.0-simulator"; SUF=-watchos ;;
 # Platforms 2: visionOS
 xros) SIMSDK=xrsimulator; T="-target arm64-apple-xros1.0-simulator"; SUF=-xros ;;
-*) echo "X86SIM_PLATFORM: ios, tvos, watchos or xros" >&2; exit 1 ;;
+iphoneos) SIMSDK=iphoneos; T="-target arm64-apple-ios17.0"; SUF=-iphoneos ;;
+*) echo "X86SIM_PLATFORM: ios, tvos, watchos, xros or iphoneos" >&2; exit 1 ;;
 esac
 W=$(mktemp -d "$X86SIM_SCRATCH/macbuild.XXXXXX"); trap 'rm -rf "$W"' EXIT
 # one run at a time: the build dirs below are fixed (#495)
@@ -37,20 +40,42 @@ build() {
 	mkdir -p "$(dirname "$2")" && mv "$W/$name" "$2"
 }
 build_exe() { build "$@" && chmod +x "$2"; }
+# devsign exe|lib FILE [ENTITLEMENTS] (iphoneos): a real iOS reads the entitlements from the code signature, not from
+# __TEXT,__entitlements. A library also gets an arm64e slice: dyld loads only arm64e libraries into an arm64e process
+# (Apple's own programs), and ld64.lld links arm64. It is the same code under an arm64e header (CPU_SUBTYPE_ARM64E with
+# the pointer authentication ABI's bit, version 0): it signs no pointers, and ikernel runs arm64e code with the keys off.
+devsign() {
+	[ "$SUF" = -iphoneos ] || return 0
+	if [ "$1" = lib ]; then
+		cp "$2" "$W/e" && printf '\002\000\000\200' | dd of="$W/e" bs=1 seek=8 conv=notrunc status=none &&
+			lipo -create "$2" "$W/e" -output "$W/fat" && mv "$W/fat" "$2" || { echo "devsign: no arm64e slice for $2" >&2; exit 1; }
+	fi
+	codesign -s - -f ${3:+--entitlements "$3"} "$2"
+}
 what=${*:-simshim simfb indigohid}
 for w in $what; do case $w in
 simshim)
-	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c simshim_haptics.c simshim_arkit.c simshim_ringtone.c simshim_nfc.c simshim_real.h simshim_log.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h |
+	if [ "$SUF" = -iphoneos ]; then
+		# a retail device's: the part that loads x86Sim's libraries where they are wanted, the os_log formatter of
+		# `launch --oslog` / `logs --relaunch`, network capture's part and webinspectord's listener (the rest is
+		# Darling's). In every process, launchd too: nothing more than libobjc, which libdispatch loads into each already
+		tar cf - -C "$X/host/simshim/compat" simshim_load.c simshim_net.c simshim_rwi.c simshim_real.h simshim_log.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h | build a64sh "$X/host/simshim/arm64$SUF/libsimshim.dylib" "$CC \
+			-O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations -dynamiclib -install_name /usr/lib/x86sim/libsimshim.dylib -DSIMSHIM_OSLOG -lobjc -o libsimshim.dylib simshim_load.c simshim_net.c simshim_rwi.c oslogdiag.m"
+		devsign lib "$X/host/simshim/arm64$SUF/libsimshim.dylib"
+		continue
+	fi
+	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_load.c simshim_net.c simshim_abort.c simshim_xct.c simshim_haptics.c simshim_arkit.c simshim_ringtone.c simshim_nfc.c simshim_decmpfs.c simshim_diagd.c simshim_iosurface.c simshim_aps.c simshim_real.h simshim_log.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h -C "$X/host/simaudio" playing.h -C "$X/host/common" iosurfkeys.h |
 	build a64sh "$X/host/simshim/arm64$SUF/compat/libsimshim.dylib" "
 		cc() { $CC -O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations \"\$@\"; } &&
-		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -o haptics.o simshim_haptics.c && cc -c -o arkit.o simshim_arkit.c && cc -c -o ringtone.o simshim_ringtone.c && cc -c -o nfc.o simshim_nfc.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
-		cc -dynamiclib -framework IOKit -framework CoreFoundation -lobjc -lsqlite3 -Wl,-U,_BSPathExistsOnSystemPartition -o libsimshim.dylib simshim.o simshim_net.o oslog.o abort.o xct.o haptics.o arkit.o ringtone.o nfc.o" ;;
+		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -o haptics.o simshim_haptics.c && cc -c -o arkit.o simshim_arkit.c && cc -c -o ringtone.o simshim_ringtone.c && cc -c -o nfc.o simshim_nfc.c && cc -c -o diagd.o simshim_diagd.c && cc -c -o iosurface.o simshim_iosurface.c && cc -c -o aps.o simshim_aps.c && cc -c -o decmpfs.o simshim_decmpfs.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
+		cc -dynamiclib -framework IOKit -framework CoreFoundation -lobjc -lsqlite3 -lcompression -Wl,-U,_BSPathExistsOnSystemPartition -Wl,-U,_IOSurfaceLookup -Wl,-U,_IOSurfaceGetID -Wl,-U,_IOSurfaceRemoveValue -o libsimshim.dylib simshim.o simshim_net.o oslog.o abort.o xct.o haptics.o arkit.o ringtone.o nfc.o decmpfs.o diagd.o iosurface.o aps.o" ;;
 simnet)
 	# network capture for agents (net_capture / net_log / net_mock): libsimshim dlopens it only into third-party apps
 	# whose capture is on (docs/protocols/NET.md)
 	tar cf - -C "$X/host/simnet" simnet.m | build a64net "$X/host/simnet/arm64$SUF/libsimnet.dylib" "$CC \
 		-O1 -Wall -Wno-unused-function -Wno-deprecated-declarations -Wno-unguarded-availability-new -fobjc-arc -dynamiclib \
-		-framework Foundation -o libsimnet.dylib simnet.m" ;;
+		-framework Foundation -o libsimnet.dylib simnet.m"
+	devsign lib "$X/host/simnet/arm64$SUF/libsimnet.dylib" ;;
 simmotion)
 	# CoreMotion's sensors for apps (x86sim motion; docs/protocols/MOTION.md): libsimshim dlopens it into a third-party
 	# app that has CoreMotion. iOS only: tvOS has no CMMotionManager, and watchOS's is not wired up
@@ -79,11 +104,13 @@ simax)
 		xros) axsdk="SDK_XROS=$X/sdks/XRSimulator-xcode.sdk" ;; esac
 	tar cf - -C "$X/host/simax" simax.h simax.m simax_engines.m simax_unity.m simax_pixels.m simax_actions.m simax_controls.m simax_lists.m | build a64ax "$X/host/simax/arm64$SUF/libsimax.dylib" "$axsdk $CC \
 		-O1 -Wall -Wno-unused-function -Wno-deprecated-declarations -Wno-unguarded-availability-new -fobjc-arc -dynamiclib \
-		-framework Foundation -framework CoreGraphics -framework QuartzCore -framework UIKit $axweb -o libsimax.dylib simax.m simax_engines.m simax_unity.m simax_pixels.m simax_actions.m simax_controls.m simax_lists.m" ;;
+		-framework Foundation -framework CoreGraphics -framework QuartzCore -framework UIKit $axweb -o libsimax.dylib simax.m simax_engines.m simax_unity.m simax_pixels.m simax_actions.m simax_controls.m simax_lists.m"
+	devsign lib "$X/host/simax/arm64$SUF/libsimax.dylib" ;;
 simaudio)
 	# Speed 27: the audio devices (CoreAudio HAL stand-in, host/simaudio) for arm64 processes:
-	# flat namespace + dynamic lookup, CoreAudio references weak (inert in processes without CoreAudio)
-	tar cf - -C "$X/host/simaudio" simaudio.c | build a64sa "$X/host/simaudio/arm64$SUF/libsimaudio.dylib" "$CC \
+	# flat namespace + dynamic lookup, CoreAudio references weak (inert in processes without CoreAudio): arm64sim keeps the
+	# __interpose tuples (simaudio.c)
+	tar cf - -C "$X/host/simaudio" simaudio.c playing.h entries.h | build a64sa "$X/host/simaudio/arm64$SUF/libsimaudio.dylib" "$CC \
 		-O2 -Wall -Wno-unused-function -dynamiclib -framework CoreFoundation -Wl,-flat_namespace -Wl,-undefined,dynamic_lookup \
 		-o libsimaudio.dylib simaudio.c" ;;
 simfb)
@@ -98,18 +125,27 @@ metalhostd)
 		-fno-objc-arc -framework Foundation -framework Metal -framework IOSurface -lobjc -o metalhostd metalhostd.m vkmtl.m" ;;
 iosurfaced)
 	# Foundation + IOKit (IOCFSerialize), not IOSurface.framework.
-	tar cf - -C "$X/host/iosurfaced" iosurfaced.m -C "$X/host/common" machcompat.h | build_exe a64ios "$X/host/iosurfaced/arm64$SUF/iosurfaced" "$CC \
+	tar cf - -C "$X/host/iosurfaced" iosurfaced.m -C "$X/host/common" machcompat.h iosurfkeys.h | build_exe a64ios "$X/host/iosurfaced/arm64$SUF/iosurfaced" "$CC \
 		-O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new \
 		-fno-objc-arc -framework Foundation -framework IOKit -lobjc -o iosurfaced iosurfaced.m" ;;
 mtlprobe)
 	tar cf - -C "$X/tests/metal" mtlprobe.m shaders/probe_metallib.h shaders/probe_source.h |
 	build_exe a64probe "$X/tests/metal/arm64$SUF/mtlprobe" "$CC -O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new \
 		-fobjc-arc -framework Foundation -framework Metal -framework IOSurface -o mtlprobe mtlprobe.m" ;;
+idroid-installd)
+	# iDroid's app installer for a retail iPhone or iPad (guest/installer of x86Sim's fork, external/idroid), built here
+	# instead of taken from iDroid's APK for the fork's changes (it registers an app alone: core retail/install.rs);
+	# build/retail.sh puts it in the guest's /usr/libexec
+	[ "$SUF" = -iphoneos ] || { echo "idroid-installd: real iOS only (X86SIM_PLATFORM=iphoneos)" >&2; exit 1; }
+	tar cf - -C "$X/external/idroid/guest/installer" . | build_exe a64installd "$X/host/idroid/arm64$SUF/idroid-installd" "$CC \
+		-O1 -Wall -fobjc-arc -framework Foundation -o idroid-installd idroid-installd.m"
+	devsign exe "$X/host/idroid/arm64$SUF/idroid-installd" "$X/external/idroid/guest/installer/entitlements.plist" ;;
 openurl)
 	# arm64 sim target. Linux inotify via svc #0xfffe.
 	tar cf - -C "$X/host/openurl" openurl.m devctl.m bridge.m own.m openurl.entitlements -C "$X/host/common" machcompat.h hswire.h | build_exe a64openurl "$X/host/openurl/arm64$SUF/openurl" "$CC \
 		-O1 -g -Wall -Wno-deprecated-declarations \
-		-fobjc-arc -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,openurl.entitlements -o openurl openurl.m" ;;
+		-fobjc-arc -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,openurl.entitlements -o openurl openurl.m"
+	devsign exe "$X/host/openurl/arm64$SUF/openurl" "$X/host/openurl/openurl.entitlements" ;;
 simbridge)
 	# x86Sim's stand-in for Apple's CoreSimulatorBridge (X86SIM_BRIDGE=standin: the com.apple.CoreSimulator.bridge job,
 	# answering host_support; docs/protocols/BRIDGE.md). Frameworks by name at run time: one source for every platform.

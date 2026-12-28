@@ -23,7 +23,7 @@ pub const EXIT_LIMIT: i32 = 3;
 const CLAIM_TTL_S: u64 = 120;
 
 /// Host-wide settings (limits.env): name, default, what it is (tooltips, MCP)
-pub const GLOBAL: [(&str, &str, &str); 10] = [
+pub const GLOBAL: [(&str, &str, &str); 11] = [
     ("X86SIM_MAX_DEVICES", "0", "Devices running at once, from every entry point (0 = no limit)"),
     ("X86SIM_COUNT_WATCHES", "1", "A running Apple Watch counts toward the device limit (1) or not (0)"),
     ("X86SIM_MIN_FREE_MEM", "3G", "Free memory (MemAvailable) a boot needs, e.g. 5G (0 = off)"),
@@ -34,10 +34,11 @@ pub const GLOBAL: [(&str, &str, &str); 10] = [
     ("X86SIM_CPU_WEIGHT", "40", "Default CPU weight of each device (desktop apps: 100)"),
     ("X86SIM_IO_MAX", IO_MAX, "Default disk read/write cap of each device, bytes/s (0 = no scope at all)"),
     ("X86SIM_DEVICE_SWAP", "auto", "May devices swap: auto (only when every active swap is zram), on, off"),
+    ("X86SIM_PAUSED_SWAP", "on", "A paused device's memory goes to compressed swap (zram) after a minute, where devices may swap: on, off"),
 ];
 
 /// The host-wide limits the gate reads
-pub const GLOBAL_KEYS: [&str; 6] = ["X86SIM_MAX_DEVICES", "X86SIM_COUNT_WATCHES", "X86SIM_MIN_FREE_MEM", "X86SIM_MAX_LOAD", "X86SIM_TOTAL_MEM_MAX", "X86SIM_DEVICE_SWAP"];
+pub const GLOBAL_KEYS: [&str; 7] = ["X86SIM_MAX_DEVICES", "X86SIM_COUNT_WATCHES", "X86SIM_MIN_FREE_MEM", "X86SIM_MAX_LOAD", "X86SIM_TOTAL_MEM_MAX", "X86SIM_DEVICE_SWAP", "X86SIM_PAUSED_SWAP"];
 /// launcher.json field -> variable (the boot's scope / the boot)
 pub const DEVICE_KEYS: [(&str, &str); 5] =
     [("mem_max", "X86SIM_MEM_MAX"), ("cpu_quota", "X86SIM_CPU_QUOTA"), ("cpu_weight", "X86SIM_CPU_WEIGHT"), ("io_max", "X86SIM_IO_MAX"), ("io_iops", "X86SIM_IO_IOPS")];
@@ -119,7 +120,7 @@ pub fn limits_from(cfg: &HashMap<String, String>) -> Limits {
     let nproc = nproc();
     Limits {
         max_devices: raw["X86SIM_MAX_DEVICES"].trim().parse().unwrap_or(0),
-        count_watches: !matches!(raw["X86SIM_COUNT_WATCHES"].as_str(), "0" | "no" | "false" | "off"),
+        count_watches: !is_off(&raw["X86SIM_COUNT_WATCHES"]),
         min_free_mb: size_mb(&raw["X86SIM_MIN_FREE_MEM"]).unwrap_or(0.0),
         max_load: load_max(&raw["X86SIM_MAX_LOAD"], nproc).unwrap_or(0.0),
         total_mem_max: raw["X86SIM_TOTAL_MEM_MAX"].clone(),
@@ -228,6 +229,10 @@ pub struct Claim {
     pub t: f64,
     #[serde(default)]
     pub ttl: f64,
+    /// when the device was first let through: kept as its boot takes the claim over from the launcher (`t` starts anew),
+    /// so phones that start together keep their order (`starting_before`)
+    #[serde(default)]
+    pub since: f64,
 }
 
 impl Claim {
@@ -243,6 +248,24 @@ type Claims = BTreeMap<String, Claim>;
 pub(crate) fn starting() -> std::collections::HashSet<String> {
     let t = crate::now();
     read_claims(&state_dir()).into_iter().filter(|(_, c)| c.valid(t)).map(|(d, _)| d).collect()
+}
+
+/// The devices (real paths) of this checkout let through before `device` and still starting, the first one first: the
+/// phones that start together share what the first of them brings up (crate::instance::helper_starter). They all see
+/// one order, so no two wait for each other. Read without the lock: a claim older than `device`'s was in the file
+/// before `device`'s was written. None when `device` has no claim (X86SIM_LIMITS=0).
+pub(crate) fn starting_before(device: &Path) -> Vec<String> {
+    let mut v = before(read_claims(&state_dir()), &realpath(device).display().to_string(), crate::now());
+    v.retain(|d| ours(d));
+    v
+}
+
+fn before(claims: Claims, device: &str, now: f64) -> Vec<String> {
+    let Some(mine) = claims.get(device).map(|c| c.since) else { return vec![] };
+    let mut v: Vec<(String, Claim)> = claims.into_iter().filter(|(d, c)| (c.since, d.as_str()) < (mine, device) && c.valid(now)).collect();
+    // (stable: devices let through together, a phone with its watch, stay in the order of their paths)
+    v.sort_by(|a, b| a.1.since.total_cmp(&b.1.since));
+    v.into_iter().map(|(d, _)| d).collect()
 }
 
 fn read_claims(d: &Path) -> Claims {
@@ -284,11 +307,20 @@ fn usage(lim: &Limits, claims: Claims, q: &Queue, run: &BTreeMap<String, u32>) -
     (live, counted)
 }
 
+fn meminfo_mb(key: &str) -> f64 {
+    let s = crate::fsx::read_small_text("/proc/meminfo").unwrap_or_default();
+    s.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.split_whitespace().next()?.parse::<f64>().ok()).map_or(0.0, |k| k / 1024.0)
+}
+
 /// The host's MemAvailable (/proc/meminfo) in MB, 0 when unreadable; [`limits`]' gates read it through
 /// X86SIM_LIMITS_MEMAVAIL_MB (tests), a pool's sizing as it is
 pub fn mem_available_mb() -> f64 {
-    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<f64>().ok()).map_or(0.0, |k| k / 1024.0)
+    meminfo_mb("MemAvailable")
+}
+
+/// The host's available memory and all it has, MB
+pub fn mem_free_of_total() -> (f64, f64) {
+    (mem_avail(), meminfo_mb("MemTotal"))
 }
 
 fn mem_avail() -> f64 {
@@ -428,7 +460,8 @@ pub fn try_gate(a: &Ask) -> Result<Gate> {
         if let (true, Some(start)) = (g.why.is_empty(), ProcId::start_of(a.owner)) {
             // (one let through already is taken over: the boot's own gate after the launcher's)
             for x in a.devices {
-                live.insert(x.clone(), Claim { pid: a.owner, start, t, ttl: a.ttl });
+                let since = live.get(x).map_or(t, |c| c.since);
+                live.insert(x.clone(), Claim { pid: a.owner, start, t, ttl: a.ttl, since });
             }
         }
         // (ended claims go)
@@ -495,18 +528,29 @@ pub fn release(device: &str, owner: Option<i64>) -> Result<()> {
     Ok(())
 }
 
+/// (free, total) swap in MB
+pub(crate) fn swap_mb() -> (f64, f64) {
+    (meminfo_mb("SwapFree"), meminfo_mb("SwapTotal"))
+}
+
 /// Active swap devices from /proc/swaps: (name, is zram)
 pub fn swaps() -> Vec<(String, bool)> {
     let s = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
     s.lines().skip(1).filter_map(|l| l.split_whitespace().next()).map(|n| (n.to_string(), n.starts_with("/dev/zram"))).collect()
 }
 
+/// A setting that says off
+pub(crate) fn is_off(setting: &str) -> bool {
+    matches!(setting.trim().to_lowercase().as_str(), "off" | "no" | "0" | "false")
+}
+
 /// (devices may swap, why) for X86SIM_DEVICE_SWAP auto|on|off (the boot's scope decides the same way)
 pub fn device_swap(setting: &str) -> (bool, String) {
-    match setting.trim().to_lowercase().as_str() {
-        "on" | "yes" | "1" | "true" => return (true, "on".into()),
-        "off" | "no" | "0" | "false" => return (false, "off".into()),
-        _ => {}
+    if is_off(setting) {
+        return (false, "off".into());
+    }
+    if matches!(setting.trim().to_lowercase().as_str(), "on" | "yes" | "1" | "true") {
+        return (true, "on".into());
     }
     let sw = swaps();
     let disk: Vec<&str> = sw.iter().filter(|s| !s.1).map(|s| s.0.as_str()).collect();
@@ -917,6 +961,22 @@ mod tests {
         assert!(!valid_value("5G; rm -rf /") && !valid_value("$(id)") && !valid_value("a b"));
     }
 
+    /// Phones that start together: each sees those let through before it, in one order for all; a claim whose owner is
+    /// gone does not count
+    #[test]
+    fn starts_in_one_order() {
+        let me = std::process::id() as i64;
+        let c = |since: f64, start: i64| Claim { pid: me, start, t: 100.0, ttl: 0.0, since };
+        let start = ProcId::start_of(me).unwrap();
+        // b and c together (a phone with its watch), a after them, d's owner gone
+        let claims: Claims = [("/a", c(3.0, start)), ("/b", c(2.0, start)), ("/c", c(2.0, start)), ("/d", c(1.0, start + 1))].into_iter().map(|(d, c)| (d.to_string(), c)).collect();
+        let of = |d: &str| before(claims.clone(), d, 101.0);
+        assert_eq!(of("/a"), ["/b", "/c"]);
+        assert_eq!(of("/c"), ["/b"]);
+        assert!(of("/b").is_empty());
+        assert!(of("/off").is_empty(), "no claim: nothing to wait for");
+    }
+
     #[test]
     fn sizes_and_loads() {
         assert_eq!(size_mb("5G"), Some(5120.0));
@@ -943,7 +1003,7 @@ mod tests {
     fn claims() {
         let me = std::process::id() as i64;
         let start = ProcId::start_of(me).unwrap();
-        let c = |ttl: f64, t: f64| Claim { pid: me, start, t, ttl };
+        let c = |ttl: f64, t: f64| Claim { pid: me, start, t, ttl, since: t };
         assert!(c(0.0, 0.0).valid(crate::now()));
         assert!(c(30.0, crate::now() - 10.0).valid(crate::now()));
         assert!(!c(30.0, crate::now() - 40.0).valid(crate::now()));

@@ -55,7 +55,7 @@ named as the goldens' when compared).
 6. **Comparing**: each artifact field by field (JSON flattened to paths; lists of keyed objects addressed by key;
    console line by line). A difference passes only when the field is volatile on Apple itself (it differed between
    Apple's two runs, `volatile.json`) or an allowlist entry (`allowlist.py`) names it; every allowlist entry quotes the
-   docs/TESTING.md "Differences from Xcode" item it stands for, and the suite refuses to run when one does not.
+   docs/reference/TESTING.md "Differences from Xcode" item it stands for, and the suite refuses to run when one does not.
    Report: `~/scratch/xctparity/report/<time>/report.txt` (each differing field per scenario) and one
    `<platform>-<scenario>.diff` per scenario.
 

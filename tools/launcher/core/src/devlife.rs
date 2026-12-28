@@ -21,6 +21,36 @@ pub fn realpath(p: &Path) -> PathBuf {
     norm.ancestors().find_map(resolved).unwrap_or(norm)
 }
 
+/// The device's data, where core reads and writes what is in it (preferences, logs, openurl's queue, staged files): a
+/// simulator device's `data/` (its user's home, and /private/var, in Darling); a retail device's user's home,
+/// /private/var/mobile (crate::retail::guest)
+pub fn data(dev: &Path) -> PathBuf {
+    if crate::retail::is_retail(dev) {
+        return crate::retail::guest::data(dev);
+    }
+    dev.join("data")
+}
+
+/// The folder of the apps installed on the device, one container folder each (a simulator's in its data, a real iOS's
+/// /private/var/containers/Bundle/Application)
+pub fn installed_apps(dev: &Path) -> PathBuf {
+    if crate::retail::is_retail(dev) {
+        return crate::retail::guest::at_root(dev, "/private/var/containers/Bundle/Application");
+    }
+    dev.join("data/Containers/Bundle/Application")
+}
+
+/// A path in the device as a path here: a simulator's are Darling's view of the host's (/Volumes/SystemRoot/...); a
+/// retail device's are in its root (crate::retail::guest)
+pub fn host_path(dev: &Path, p: &str) -> PathBuf {
+    if crate::retail::is_retail(dev) && p.starts_with('/') {
+        // (iOS answers /var/...: /var is a link to private/var)
+        let p = if p.starts_with("/var/") { format!("/private{p}") } else { p.to_string() };
+        return crate::retail::guest::at_root(dev, &p);
+    }
+    PathBuf::from(crate::appstate::linux_path(p))
+}
+
 /// The device's launchd_sim is alive (as the launcher's Monitor finds it)
 pub fn running(dev: &Path) -> bool {
     launchd_pid(dev).is_some()
@@ -43,6 +73,10 @@ pub(crate) fn launchd_dir(cmdline: &str) -> Option<&str> {
 /// a restarted device its last boot's, and the kernel can reuse a pid.
 /// Check the same comm and bootstrap path as in the full scan every time.
 pub(crate) fn launchd_pid(dev: &Path) -> Option<u32> {
+    // a retail device: its boot (crate::retail::run), whose tree is the device's processes
+    if crate::retail::is_retail(dev) {
+        return crate::retail::boot_pid(&crate::instance::load(dev).state_dir, dev);
+    }
     let real = realpath(dev);
     let marks = [real.as_path(), dev].map(|d| launchd_marker(d.display()));
     let matches = |pid: &u32| {
@@ -50,7 +84,23 @@ pub(crate) fn launchd_pid(dev: &Path) -> Option<u32> {
             && crate::fsx::text(format!("/proc/{pid}/cmdline")).is_some_and(|cl| marks.iter().any(|m| cl.contains(m.as_str())))
     };
     let hint = crate::boot::proc::pidfile(&crate::instance::home_marker(dev));
-    resolve_launchd(hint, matches, || crate::boot::proc::Proc::all().map(|p| p.0))
+    let proc = crate::boot::proc::Proc;
+    resolve_launchd(hint, matches, || crate::boot::proc::Proc::all().map(|p| p.0)).map(|pid| oldest(pid, matches, |p| proc(p).tgid(), |p| proc(p).ppid()))
+}
+
+/// launchd_sim itself, not one of its threads and not a job it is just starting. /proc/<pid> answers for a thread's id too,
+/// with launchd_sim's comm and arguments, and a job has both until its exec, and keeps its pid and start time after it. The
+/// last boot's pid (the hint) can name either: a phone in a container gets nearly the same pids at every start. The boot then
+/// watched a thread or a service in place of the phone and stopped the phone when that ended (its launchd_sim (pid 262)
+/// ended, 38 s after the start; launchd_sim was 251).
+fn oldest(pid: u32, matches: impl Fn(&u32) -> bool, process: impl Fn(u32) -> u32, parent: impl Fn(u32) -> u32) -> u32 {
+    let mut pid = process(pid);
+    loop {
+        match parent(pid) {
+            p if p > 1 && p != pid && matches(&p) => pid = p,
+            _ => return pid,
+        }
+    }
 }
 
 fn resolve_launchd<I: Iterator<Item = u32>>(hint: Option<u32>, matches: impl Fn(&u32) -> bool, all: impl FnOnce() -> I) -> Option<u32> {
@@ -177,6 +227,9 @@ pub fn runtime_dir(dev: &Path) -> String {
 /// sim.env, capabilities and LaunchDaemons made anew for a device (crate::mksimdevice, as device create runs it;
 /// erase, clone, saved restore), on its own runtime
 pub fn regenerate(dev: &Path, root: &Path) -> anyhow::Result<()> {
+    if crate::retail::is_retail(dev) {
+        return crate::retail::copies::renew(dev);
+    }
     let env = crate::mksimdevice::Env::process()
         .set("X86SIM_ARCH", "arm64")
         .set("X86SIM_DEVICE", dev)
@@ -281,6 +334,13 @@ mod tests {
         assert_eq!(resolve_launchd(Some(42), matches, || 39..48), Some(43));
         assert_eq!(resolve_launchd(None, matches, || 39..48), Some(43));
         assert_eq!(resolve_launchd(Some(42), matches, || 39..43), None);
+        // 252 launchd_sim, 255 its thread, 257 a job before its exec, 260 that job's own fork; 200 what started launchd_sim
+        let phone = |p: &u32| [252, 255, 257, 260].contains(p);
+        let process = |p: u32| if p == 255 { 252 } else { p };
+        let parent = |p: u32| match p { 260 => 257, 257 => 252, 252 | 255 => 200, _ => 1 };
+        for pid in [252, 255, 257, 260] {
+            assert_eq!(oldest(pid, phone, process, parent), 252);
+        }
     }
 
     #[test]

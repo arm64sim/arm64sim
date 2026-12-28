@@ -5,6 +5,7 @@
 //!   x86sim aot translator [--json]                      can the installed translator use the images x86sim aot names
 //!                                                        (one line; exit 2 when not; the boot logs it)
 //!   x86sim aot [--jc DIR] update [--workers N]          rebuild only stale and missing chunks, then assemble
+//!                                [--if-due]             (the boot's) only when status says "rebuild due"
 //!   x86sim aot [--jc DIR] build [--full] [--workers N] [--only NAME]
 //!   x86sim aot [--jc DIR] measure [--workers N]         every chunk of the scope, unlimited, sizes only
 //!   x86sim aot [--jc DIR] config [KEY VALUE]            scope (hot|loaded|all), budget_mb, follow_features, training
@@ -56,7 +57,8 @@ fn fmt_s(s: f64) -> String {
 const USAGE: &str = "usage: x86sim aot [--jc DIR] [--device D] COMMAND [--json]
   status [--all]          the pre-translated image of the device's iOS version: current, stale or missing chunks
   update | build [--full] | measure [--scope S] [--budget MB] [--workers N] [--only A,B] [--force]
-                          rebuild what is stale or missing (build --full: everything)
+                          rebuild what is stale or missing (build --full: everything; update --if-due: only when
+                          status says rebuild due, as a boot does)
   features [list] | get ID | set ID on|off | preset full|lean|minimal
                           the device's feature toggles (features.json; they apply at its next boot)
   sim status | start [--wait S] | stop | restart
@@ -65,6 +67,24 @@ const USAGE: &str = "usage: x86sim aot [--jc DIR] [--device D] COMMAND [--json]
   config [KEY VALUE] | translator | check [--no-aot] | setup check|install-darling|install-missing [--dry-run]|link-runtime DIR|done
   app install APP... | app prune [DATA_DIR] | app drain | maintain | gc | export-training [--out F] [--cache DIR]
 D: a device's folder, name or path; --jc: another cache dir";
+
+/// The iOS version `aot` works on without --device: the configured device's. When that device does not exist, the one
+/// version of the devices there are (it used to be 27.2's then: an install with only a 27.3 phone built an image for a
+/// runtime it did not have, or one no phone of it reads); several: name one.
+fn implicit_runtime() -> Result<PathBuf> {
+    let dev = x86sim_core::devlife::configured_device();
+    if dev.join("runtime").exists() {
+        return Ok(sim::device_runtime(&dev));
+    }
+    let mut all: Vec<PathBuf> = instance::list().iter().filter(|i| i.dir.join("runtime").exists()).map(|i| sim::device_runtime(&i.dir)).collect();
+    all.sort();
+    all.dedup();
+    match all.len() {
+        0 => Ok(sim::device_runtime(&dev)),
+        1 => Ok(all.remove(0)),
+        _ => Err(x86sim_core::exit::fail(2, format!("the devices here run {} versions: name one with --device (x86sim device list)", all.len()))),
+    }
+}
 
 fn run(mut args: Vec<String>) -> Result<()> {
     if matches!(args.first().map(String::as_str), Some("help" | "--help" | "-h")) {
@@ -90,7 +110,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
     // #225: with neither --jc nor --device, the configured phone's iOS version and its cache dir (the one its boot
     // uses). The default dir is 27.0's: on a 27.2 install `aot update` rebuilt an image there that no phone reads
     // ($X86SIM_A64_JITCACHE_DIR still names the dir)
-    let implicit_rt = (dev.is_none() && jc_arg.is_none() && std::env::var_os("X86SIM_A64_JITCACHE_DIR").is_none()).then(|| sim::device_runtime(&x86sim_core::devlife::configured_device()));
+    let implicit_rt = (dev.is_none() && jc_arg.is_none() && std::env::var_os("X86SIM_A64_JITCACHE_DIR").is_none()).then(implicit_runtime).transpose()?;
     let jc = jc_arg.or_else(|| rt.as_deref().or(implicit_rt.as_deref()).map(sim::jc_for)).unwrap_or_else(aot::Paths::default_jc);
     let p = aot::Paths::new(&jc);
     let mut cfg = p.load_config();
@@ -161,6 +181,9 @@ fn run(mut args: Vec<String>) -> Result<()> {
             if let Some(w) = &st.coverage_low {
                 println!("warning: {w}");
             }
+            if let Some(why) = st.rebuild_due() {
+                println!("{}{why}", aot::REBUILD_DUE);
+            }
             let need = st.stale + st.missing;
             if need > 0 {
                 println!("{need} of {} chunks need rebuilding (x86sim aot update)", st.total);
@@ -184,6 +207,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
                 o.workers = w.parse()?;
             }
             o.full = cmd == "build" && has(&mut args, "--full");
+            o.if_due = cmd == "update" && has(&mut args, "--if-due");
             o.measure = cmd == "measure";
             o.only = take(&mut args, "--only").map(|s| s.split(',').map(String::from).collect());
             o.force = has(&mut args, "--force");

@@ -4,6 +4,8 @@
 // a file written there from Linux, into the overlay's upper directory, is not seen inside.) The app commands go to
 // Apple's CoreSimulatorBridge (bridge.m) or, on a phone without it, to x86Sim's own code (own.m): the boot's choice
 // (core applesim::bridge) comes as this job's X86SIM_BRIDGE.
+// A retail device (real iOS under iDroid's ikernel: core retail/guest.rs) runs the same job, built for iOS, with own.m
+// and HOME the mobile user's, /private/var/mobile, which the host reaches through the device's root.
 //
 // x86Sim's own opens a URL through FrontBoard (FBSOpenApplicationService, SpringBoard's open-application
 // service, with the URL as the payload), which is what lsd itself does once it has picked the app. Going through
@@ -18,6 +20,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <errno.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <objc/runtime.h>
@@ -63,6 +67,27 @@ static void answer(NSString* rid, NSDictionary* r) {
 
 static NSString* devPath(NSString* p) { return [p hasPrefix:@"/"] ? p : [home_ stringByAppendingPathComponent:p]; }
 
+// x86Sim: an install and an uninstall answer once LaunchServices has saved what they changed. lsd saves on a timer, a
+// second or two later; a phone stopped before that came up with the old database, where the app was still what it had
+// been: the next install of an uninstalled app was then made as an update of it, and installd failed on the bundle that
+// is not there ("Failed to install parallel placeholder for staged update"). The save took 25-80 ms; it waits 2 s at
+// most. (A phone killed in that second: the boot drops lsd's database, core boot drop_unsaved_apps_db.)
+static void saveApps(void) {
+	id w = MSG(id, id, SEL)(NSClassFromString(@"LSApplicationWorkspace"), sel_getUid("defaultWorkspace"));
+	SEL save = sel_getUid("forceDatabaseSaveForTestingWithError:");
+	if (![w respondsToSelector:save]) return;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	__block NSString* why = @"no answer in 2 s";
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	dispatch_async(dispatch_get_global_queue(0, 0), ^{
+		NSError* err = nil;
+		why = MSG(BOOL, id, SEL, NSError**)(w, save, &err) ? nil : err.description ?: @"?";
+		dispatch_semaphore_signal(done);
+	});
+	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+	fprintf(logf_, "LaunchServices saved after %llu ms%s%s\n", (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1000000, why ? ": " : "", why.UTF8String ?: ""); fflush(logf_);
+}
+
 // x86Sim: CoreSimulator's side of Apple's CoreSimulatorBridge (host_support MIG): simctl's app commands, location
 #include "bridge.m"
 // x86Sim: the same commands with x86Sim's own code, for a phone without Apple's Bridge (X86SIM_BRIDGE=own: ownParts)
@@ -70,8 +95,7 @@ static NSString* devPath(NSString* p) { return [p hasPrefix:@"/"] ? p : [home_ s
 
 // Inputs 2: simctl spawn. {path, args, env, stdout, stderr}: posix_spawn in the device (this job's bootstrap, so the
 // program reaches the device's services), stdout / stderr to those files (device paths, relative to the data
-// directory); when it ends, "<stdout>.exit" gets its wait status. Answer: pid (at once: requests are handled one at a
-// time). The program's entitlements come from its own __TEXT,__entitlements, as for any simulator binary.
+// directory); when it ends, "<stdout>.exit" gets its wait status. Answer: pid (at once: the request loop runs this). The program's entitlements come from its own __TEXT,__entitlements, as for any simulator binary.
 // (tvOS / watchOS headers mark posix_spawn unavailable; libsystem has it in every simulator runtime)
 #undef __API_UNAVAILABLE
 #define __API_UNAVAILABLE(...)
@@ -311,6 +335,13 @@ static NSDictionary* addMedia(NSArray* paths) {
 
 static NSDictionary* dispatchRequest(NSDictionary* q);
 
+// x86Sim: work that waits for another process (installd, FrontBoard, RunningBoard, LaunchServices) runs beside the
+// request loop. On it, an install held up every other request until installd was done, 7 s for a small app: `x86sim
+// spawn` and launch looked like slow process starts, and past 10 s the host wrote over a request still in the file.
+static void offLoop(void (^work)(void)) {
+	dispatch_async(dispatch_get_global_queue(0, 0), ^{ @autoreleasepool { work(); } });
+}
+
 static void request(NSString* rest) {
 	NSRange sp = [rest rangeOfString:@" "];
 	if (sp.location == NSNotFound) return;
@@ -318,15 +349,20 @@ static void request(NSString* rest) {
 	NSData* j = [[rest substringFromIndex:sp.location + 1] dataUsingEncoding:NSUTF8StringEncoding];
 	NSDictionary* q = [NSJSONSerialization JSONObjectWithData:j options:0 error:nil];
 	if (![q isKindOfClass:NSDictionary.class]) { answer(rid, @{ @"ok": @NO, @"error": @"bad request" }); return; }
-	// a request a handler can't take (a field of the wrong type: an Objective-C exception) is answered as an error;
-	// uncaught it ended this job, and every app command after it went unanswered until the next boot
-	NSDictionary* r;
-	@try {
-		r = dispatchRequest(q);
-	} @catch (NSException* e) {
-		r = @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@: %@ (%@)", q[@"cmd"], e.reason ?: @"?", e.name] };
-	}
-	answer(rid, r);
+	void (^handle)(void) = ^{
+		// a request a handler can't take (a field of the wrong type: an Objective-C exception) is answered as an error;
+		// uncaught it ended this job, and every app command after it went unanswered until the next boot
+		NSDictionary* r;
+		@try {
+			r = dispatchRequest(q);
+		} @catch (NSException* e) {
+			r = @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@: %@ (%@)", q[@"cmd"], e.reason ?: @"?", e.name] };
+		}
+		answer(rid, r);
+	};
+	// (location and devctl.m's settings keep objects that belong to the loop's thread)
+	NSArray* waits = @[ @"launch", @"terminate", @"container", @"listapps", @"push", @"openurl", @"addmedia", @"bridge" ];
+	if ([waits containsObject:q[@"cmd"] ?: @""]) offLoop(handle); else handle();
 }
 
 static NSDictionary* dispatchRequest(NSDictionary* q) {
@@ -345,6 +381,7 @@ static NSDictionary* dispatchRequest(NSDictionary* q) {
 	else if ([c isEqual:@"addmedia"]) r = addMedia(q[@"paths"]);
 	else if ([c isEqual:@"spawn"]) r = spawnProgram(q);
 	else if ([c isEqual:@"bridge"]) r = bridgeCall(q);
+	else if ([c isEqual:@"canopen"]) r = ownCanOpen(q[@"bundle"], [q[@"wait"] doubleValue]);
 	else if ([c isEqual:@"kill"]) {   // x86Sim: {pid, signal}: a test process past its time allowance (x86sim test)
 		int pid = [q[@"pid"] intValue], sig = q[@"signal"] ? [q[@"signal"] intValue] : SIGKILL;
 		r = pid > 1 && kill(pid, sig) == 0 ? @{ @"ok": @YES } :
@@ -355,6 +392,7 @@ static NSDictionary* dispatchRequest(NSDictionary* q) {
 	return r;
 }
 
+#if TARGET_OS_SIMULATOR
 // x86Sim: a Linux system call (Darling processes are Linux processes), x8 = the arm64 Linux syscall number (as in
 // simfb: "svc #0xffe9" runs as it is on an arm64 Linux host, libarm64jit maps the number on an x86_64 one)
 static long linux_syscall3(long n, long a, long b, long c) {
@@ -363,6 +401,7 @@ static long linux_syscall3(long n, long a, long b, long c) {
 	__asm__ volatile("svc #0xffe9" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
 	return x0;
 }
+#endif
 
 static volatile BOOL wake;
 
@@ -449,9 +488,15 @@ static void* watchThread(void* arg) {
 	long ifd = (long)arg;
 	char buf[4096];
 	for (;;) {
+#if TARGET_OS_SIMULATOR
 		long r = linux_syscall3(63 /* read */, ifd, (long)buf, sizeof(buf));
 		if (r == -4 /* EINTR */)
 			continue;
+#else
+		long r = read((int)ifd, buf, sizeof(buf));
+		if (r < 0 && errno == EINTR)
+			continue;
+#endif
 		if (r <= 0)
 			return NULL; // the 5 s fallback poll stays
 		wake = YES;
@@ -480,6 +525,7 @@ int main(void) {
 		// registered under Darling's libkqueue.) The run loop still runs between requests (CoreLocation
 		// delivers on the main queue); a 5 s poll stays as a fallback, 0.3 s if the watch can't be set up.
 
+#if TARGET_OS_SIMULATOR
 		int dirfd = open([home stringByAppendingString:@"/tmp"].UTF8String, O_RDONLY);
 		long ifd = dirfd >= 0 ? linux_syscall3(26 /* inotify_init1 */, 02000000 /* IN_CLOEXEC; blocking: watchThread reads it */, 0, 0) : -1;
 		if (ifd >= 0) {
@@ -488,6 +534,17 @@ int main(void) {
 			if (linux_syscall3(27 /* inotify_add_watch */, ifd, (long)fdpath, 0x80 | 0x8 /* IN_MOVED_TO|IN_CLOSE_WRITE */) < 0)
 				ifd = -1;
 		}
+#else
+		// x86Sim (retail): no inotify in a real iOS; the host writes a byte into the FIFO <queue>.wake after each request
+		// (core openurl.rs), as into idroid-installd's inbox. Opened for writing too, so that read() waits for the next
+		// byte instead of returning 0 once a writer has gone.
+		NSString* wakePath = [@(path) stringByAppendingString:@".wake"];
+		long (^makeWake)(void) = ^long {
+			unlink(wakePath.UTF8String);
+			return mkfifo(wakePath.UTF8String, 0600) == 0 ? open(wakePath.UTF8String, O_RDWR | O_CLOEXEC) : -1;
+		};
+		long ifd = makeWake();
+#endif
 		if (ifd >= 0) {
 			// x86Sim: a thread of its own blocks in read() on the inotify descriptor. A dispatch read source on it (on
 			// the main queue, later on a serial queue) delivered the first event only: libdispatch never got the next
@@ -496,7 +553,7 @@ int main(void) {
 			pthread_t th;
 			pthread_create(&th, NULL, watchThread, (void*)ifd);
 			pthread_detach(th);
-			fprintf(logf_, "openurl: watching %s/tmp (inotify)\n", home.UTF8String); fflush(logf_);
+			fprintf(logf_, "openurl: watching %s/tmp (%s)\n", home.UTF8String, TARGET_OS_SIMULATOR ? "inotify" : "FIFO"); fflush(logf_);
 		}
 		for (;;) {
 			@autoreleasepool {
@@ -505,6 +562,14 @@ int main(void) {
 					[[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
 						beforeDate:[NSDate dateWithTimeIntervalSinceNow:ifd >= 0 ? 5.0 : 0.3]];
 				wake = NO;
+#if !TARGET_OS_SIMULATOR
+				// (iOS empties this tmp early in a boot, perhaps after this job started: the FIFO again, a reader with it)
+				if (ifd >= 0 && access(wakePath.UTF8String, F_OK) != 0 && (ifd = makeWake()) >= 0) {
+					pthread_t th;
+					pthread_create(&th, NULL, watchThread, (void*)ifd);
+					pthread_detach(th);
+				}
+#endif
 				NSString* freq = [home stringByAppendingString:@"/tmp/x86sim-frontmost.req"];
 				NSString* fr = [NSString stringWithContentsOfFile:freq encoding:NSUTF8StringEncoding error:nil];
 				if (unlink(freq.UTF8String) == 0)
@@ -520,20 +585,22 @@ int main(void) {
 						NSArray* f = [[u substringFromIndex:4] componentsSeparatedByString:@"\t"];
 						NSString* bid = [f[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
 						NSDictionary* q = @{ @"bundle": bid, @"args": [f subarrayWithRange:NSMakeRange(1, f.count - 1)] };
-						NSDictionary* r = ownParts() ? ownLaunch(q) : bridgeLaunch(q);
-						fprintf(logf_, "openurl %s -> %s: %s\n", bid.UTF8String, bid.UTF8String, [r[@"ok"] boolValue] ? "ok" : [r[@"error"] description].UTF8String);
-						fflush(logf_);
+						offLoop(^{
+							NSDictionary* r = ownParts() ? ownLaunch(q) : bridgeLaunch(q);
+							fprintf(logf_, "openurl %s -> %s: %s\n", bid.UTF8String, bid.UTF8String, [r[@"ok"] boolValue] ? "ok" : [r[@"error"] description].UTF8String);
+							fflush(logf_);
+						});
 						continue;
 					}
 					// "install <path>" (absolute, or relative to the device's data directory), "uninstall <bundle id>"
 					if ([u hasPrefix:@"install "]) {
 						NSString* p = devPath([[u substringFromIndex:8] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]);
-						if (ownParts()) ownInstall(p); else bridgeInstall(p);
+						offLoop(^{ if (ownParts()) ownInstall(p); else bridgeInstall(p); });
 						continue;
 					}
 					if ([u hasPrefix:@"uninstall "]) {
 						NSString* bid = [[u substringFromIndex:10] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-						if (ownParts()) ownUninstall(bid); else bridgeUninstall(bid);
+						offLoop(^{ if (ownParts()) ownUninstall(bid); else bridgeUninstall(bid); });
 						continue;
 					}
 					BOOL ls = [u hasPrefix:@"ls "];
@@ -543,9 +610,11 @@ int main(void) {
 					if (!url) { fprintf(logf_, "openurl %s: not a URL\n", u.UTF8String); fflush(logf_); continue; }
 					if (ls) { openViaLS(url, u); continue; }
 					// (a bare URL line: the old way, answered only in the log; core simctl.rs open_url sends "openurl")
-					NSDictionary* r = ownParts() ? ownOpenURL(u) : bridgeOpenURL(u);
-					fprintf(logf_, "openurl %s: %s\n", u.UTF8String, [r[@"ok"] boolValue] ? "ok" : [@"error " stringByAppendingString:[r[@"error"] description]].UTF8String);
-					fflush(logf_);
+					offLoop(^{
+						NSDictionary* r = ownParts() ? ownOpenURL(u) : bridgeOpenURL(u);
+						fprintf(logf_, "openurl %s: %s\n", u.UTF8String, [r[@"ok"] boolValue] ? "ok" : [@"error " stringByAppendingString:[r[@"error"] description]].UTF8String);
+						fflush(logf_);
+					});
 				}
 			}
 		}

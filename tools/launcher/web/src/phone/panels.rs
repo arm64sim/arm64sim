@@ -88,6 +88,8 @@ pub fn SidePanels() -> Element {
     let platform = hl["platform"].as_str().map(String::from).or(phone.as_ref().map(|p| p.platform.clone())).unwrap_or_default();
     let two = hl["two_screens"] == true;
     let link_one = h.me.read().phone.is_some();
+    // what the device can do (core caps.rs): a retail device has the groups its guest parts serve so far
+    let has = |c: &str| phone.as_ref().is_some_and(|p| p.caps.iter().any(|x| x == c));
     let owner = h.owner();
     rsx! {
         Overview {}
@@ -95,17 +97,17 @@ pub fn SidePanels() -> Element {
         if control && platform == "ios" && two { Fold { id: "hinge", title: "Hinge", default_open: true, HingePanel {} } }
         Group { title: "Inspect",
             if control { Logs {} }
-            if control && platform == "ios" { Network {} }
-            Fold { id: "ax", title: "Accessibility", AxPanel {} }
-            if control && platform != "watchos" { Fold { id: "web", title: "Web Inspector", WebPanel {} } }
+            if control && platform == "ios" && has("network") { Network {} }
+            if has("ax") { Fold { id: "ax", title: "Accessibility", AxPanel {} } }
+            if control && platform != "watchos" && has("web_inspector") { Fold { id: "web", title: "Web Inspector", WebPanel {} } }
             Fold { id: "perf", title: "Performance", Perf {} }
         }
         if control {
             Group { title: "Device",
-                if platform == "ios" { Features {} }
+                if platform == "ios" && has("features") { Features {} }
                 Gpu {}
-                Simulate {}
-                if platform == "ios" || platform == "watchos" { Location {} }
+                if has("simulate") { Simulate {} }
+                if (platform == "ios" || platform == "watchos") && has("settings") { Location {} }
                 crate::pages::limits::DeviceLimits {}
                 if owner { Advanced { phone: phone.clone() } }
                 if !link_one && phone.as_ref().is_some_and(|p| p.pairable) { PairFold { phone: phone.clone().unwrap_or_default() } }
@@ -114,7 +116,7 @@ pub fn SidePanels() -> Element {
         Group { title: "This browser",
             if owner { ShareFold {} }
             Fold { id: "av", title: "Sound and stream", SoundStream {} }
-            if control { Fold { id: "keys", title: "Keyboard and mouse", Keys { platform: platform.clone() } } }
+            if control { Fold { id: "keys", title: "Keyboard and mouse", Keys { platform: platform.clone(), mouse: hl["mouse"] == true } } }
         }
     }
 }
@@ -226,7 +228,7 @@ fn PairFold(phone: Phone) -> Element {
     // the devices it can pair with (their names, models, versions: not their live numbers)
     let free = use_memo(use_reactive!(|is_watch| {
         let phones = h.phones.read();
-        let l: Vec<Phone> = if is_watch { phones.iter().filter(|x| x.platform == "ios" && x.pairable).cloned().collect() } else { phones.iter().filter(|x| x.platform == "watchos" && x.pairs.is_empty()).cloned().collect() };
+        let l: Vec<Phone> = if is_watch { phones.iter().filter(|x| x.platform == "ios" && x.pairable).cloned().collect() } else { phones.iter().filter(|x| x.platform == "watchos" && x.pairable && x.pairs.is_empty()).cloned().collect() };
         l.into_iter().map(super::still).collect::<Vec<_>>()
     }));
     let free = free();
@@ -1230,7 +1232,7 @@ fn SoundStream() -> Element {
 }
 
 #[component]
-fn Keys(platform: String) -> Element {
+fn Keys(platform: String, mouse: bool) -> Element {
     let mut l: Vec<(&str, &str, &str)> = if platform == "xros" {
         vec![("Mouse", "the system pointer: hover, click, drag", ""), ("Wheel", "scroll where it points", ""), ("Keys", "the keyboard", "Click the screen first"), ("Tab", "leaves the screen", "Send Tab (a tool beside the screen): Tab to the device until the screen loses the focus; F6 leaves it"), ("Ctrl+V", "paste", "")]
     } else {
@@ -1238,6 +1240,9 @@ fn Keys(platform: String) -> Element {
     };
     if platform == "tvos" {
         l.splice(0..3, [("Arrows, Enter, Esc", "remote: move, select, back", ""), ("Click", "select", "")]);
+    }
+    if mouse {
+        l.splice(0..3, [("Mouse", "the Mac's: hover, click, drag", "Left, right and middle button"), ("Ctrl", "Command", "The right Ctrl is Control. On an Apple keyboard each key is its own")]);
     }
     rsx! {
         dl { class: "grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs",

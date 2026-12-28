@@ -44,10 +44,27 @@ pub fn live(base: &Path) -> Option<u32> {
     proc::pidfile(&with(base, "pid")).filter(|p| proc::is(*p, "mtlvk") && with(base, "sock").exists())
 }
 
+/// Waits for the helper of `base`, which the boot of another phone (its state dir's) is to bring up: as long as that
+/// boot may take for it (START_WAIT), and no longer than it runs. Not for a later boot of that phone: stopped and
+/// started again, it comes after this one and waits for this one's helper. Its pid; None: this phone needs its own.
+pub fn await_live(base: &Path) -> Option<u32> {
+    // that boot may not run yet: its starter claims the phone's slot, then lists the GPUs before it spawns it
+    const UNSEEN: Duration = Duration::from_secs(5);
+    let sock = with(base, "sock");
+    let t0 = std::time::Instant::now();
+    let mut boot: Option<proc::ProcId> = None;
+    while live(base).is_none() && t0.elapsed() < boot.map_or(UNSEEN, |_| START_WAIT) && boot.is_none_or(proc::ProcId::alive) {
+        std::thread::sleep(Duration::from_millis(200));
+        boot = boot.or_else(|| Proc::all().find(|p| p.comm() == super::COMM && owns(p, &sock)).and_then(|p| proc::ProcId::of(p.0)));
+    }
+    live(base)
+}
+
 /// How many phones render through `sock`, besides the one in `own_prefix`: their prefixes, from their darlingservers
 /// and their boots (a running phone has both, and counts once). A boot counts when it was given the socket
 /// (A64_MTLVK_SOCKET) or when the socket is in its own state dir's socket dir: the helper's own phone, which starts it
-/// before its container, so no darlingserver names it yet (`owns`).
+/// before its container, so no darlingserver names it yet (`owns`). So does one that waits for that phone's helper
+/// (`waits`): the helper is there for it too when its own phone fails or is stopped.
 pub fn users(sock: &Path, own_prefix: Option<&Path>) -> usize {
     let mine = |pre: &str| own_prefix.is_some_and(|o| Path::new(pre) == o);
     let on = |p: &Proc, k: &str| p.var(k).is_some_and(|v| proc::same_path(Path::new(&v), sock));
@@ -56,13 +73,21 @@ pub fn users(sock: &Path, own_prefix: Option<&Path>) -> usize {
         .filter_map(|p| match p.comm().as_str() {
             "darlingserver" => p.argv().get(1).cloned().filter(|_| on(&p, "X86SIM_MTLVK_SOCKET")),
             // (a boot without its prefix named counts on its own; a boot never counts itself)
-            super::COMM if p.0 != me => (on(&p, "A64_MTLVK_SOCKET") || owns(&p, sock)).then(|| p.var("A64_DPREFIX").unwrap_or_else(|| format!("boot {}", p.0))),
+            super::COMM if p.0 != me => (on(&p, "A64_MTLVK_SOCKET") || owns(&p, sock) || waits(&p, sock)).then(|| p.var("A64_DPREFIX").unwrap_or_else(|| format!("boot {}", p.0))),
             _ => None,
         })
         .filter(|pre| !mine(pre))
         .map(|pre| proc::realpath(Path::new(&pre)))
         .collect();
     prefixes.len()
+}
+
+/// Whether another phone than the one in `own_prefix` renders through a helper whose socket is in `dir` (a phone's
+/// socket dir, crate::rundir::sockets): the helper of the phone that started first serves the others, and outlives it.
+pub fn serves_others(dir: &Path, own_prefix: Option<&Path>) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).any(|p| {
+        p.extension().is_some_and(|x| x == "sock") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mtlvk")) && users(&p, own_prefix) > 0
+    })
 }
 
 /// Ends the helper of `base` unless another phone uses it; its files go. `own_prefix`: the phone being stopped or
@@ -103,7 +128,18 @@ fn owns(p: &Proc, sock: &Path) -> bool {
         let dev = PathBuf::from(p.var("A64_DEVICE")?);
         Some(dev.parent()?.join(format!("run-a64{}", super::sfx(&dev))))
     });
-    st.zip(sock.parent()).is_some_and(|(st, dir)| proc::same_path(&crate::rundir::sockets(&st), dir))
+    st.is_some_and(|st| in_state(sock, &st))
+}
+
+/// A boot `p` that waits for the helper of the state dir whose socket dir holds `sock`, or starts its container on it.
+/// Not once that container runs (the boot lives on with it, its environment unchanged): its darlingserver names the
+/// socket it really uses.
+fn waits(p: &Proc, sock: &Path) -> bool {
+    p.var("A64_MTLVK_WAIT").is_some_and(|st| in_state(sock, Path::new(&st))) && p.var("A64_DPREFIX").is_none_or(|d| super::container::darlingserver(Path::new(&d)).is_none())
+}
+
+fn in_state(sock: &Path, st: &Path) -> bool {
+    sock.parent().is_some_and(|dir| proc::same_path(&crate::rundir::sockets(st), dir))
 }
 
 /// The record of a shared helper (`<socket dir>/mtlvk.shared`: its socket): a phone that renders through another
@@ -338,7 +374,7 @@ mod tests {
     }
 
     /// A test dir (removed when dropped) with a stand-in helper named mtlvk (makes its socket file, waits, ends on
-    /// SIGTERM) and a stand-in boot named x86sim-boot (waits, ends on SIGTERM)
+    /// SIGTERM), a stand-in boot named x86sim-boot and a stand-in darlingserver (each waits, ends on SIGTERM)
     struct Rig(std::path::PathBuf, Vec<std::process::Child>);
 
     impl Rig {
@@ -347,7 +383,7 @@ mod tests {
             let t = crate::aot::scratch().join(format!("x86sim-mtlvk-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&t).unwrap();
             // (scripts: a process's name is its file's; a symlink to coreutils' sleep refuses another name)
-            for (name, touch) in [("mtlvk", "touch \"$1\"\n"), (super::super::COMM, "")] {
+            for (name, touch) in [("mtlvk", "touch \"$1\"\n"), (super::super::COMM, ""), ("darlingserver", "")] {
                 std::fs::write(t.join(name), format!("#!/bin/sh\ntrap 'kill $!; exit 0' TERM\n{touch}sleep 60 &\nwait\n")).unwrap();
                 std::fs::set_permissions(t.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
             }
@@ -365,9 +401,11 @@ mod tests {
             base
         }
 
-        /// A boot of state dir `st` with its prefix
-        fn boot(&mut self, st: &std::path::Path, prefix: &str) -> u32 {
-            let c = std::process::Command::new(self.0.join(super::super::COMM)).env("A64_STATE", st).env("A64_DPREFIX", prefix).spawn().unwrap();
+        /// A boot of state dir `st` with its prefix, which waits for the helper of state dir `wait`
+        fn boot(&mut self, st: &std::path::Path, prefix: &str, wait: Option<&std::path::Path>) -> u32 {
+            let mut c = std::process::Command::new(self.0.join(super::super::COMM));
+            c.env("A64_STATE", st).env("A64_DPREFIX", prefix).envs(wait.map(|w| ("A64_MTLVK_WAIT", w)));
+            let c = c.spawn().unwrap();
             let pid = c.id();
             self.1.push(c);
             self.wait(|| super::proc::is(pid, super::super::COMM));
@@ -406,9 +444,14 @@ mod tests {
         super::record_shared(&sharer, &sock);
         assert!(super::shared_record(&sharer).exists());
         // the owner booting again: it counts, the sharer's stop keeps the helper
-        let boot = r.boot(&owner, "/p1");
+        let boot = r.boot(&owner, "/p1", None);
         assert_eq!(super::users(&sock, Some(std::path::Path::new("/p2"))), 1);
         assert_eq!(super::users(&sock, Some(std::path::Path::new("/p1"))), 0, "a boot does not count for its own prefix");
+        // deleting a phone keeps the socket dir another one renders through (instance.rs delete_plan)
+        let dir = crate::rundir::sockets(&owner);
+        assert!(super::serves_others(&dir, Some(std::path::Path::new("/p2"))));
+        assert!(!super::serves_others(&dir, Some(std::path::Path::new("/p1"))));
+        assert!(!super::serves_others(&r.0.join("none"), None));
         super::stop_all(&sharer, Some(std::path::Path::new("/p2")));
         assert!(super::live(&base).is_some(), "stopped while its own phone booted");
         super::proc::kill(boot, libc::SIGTERM);
@@ -423,6 +466,47 @@ mod tests {
         }
         assert!(gone, "the shared helper outlived its last phone");
         assert!(!record);
+    }
+
+    /// Phones that start together: the second waits for the helper of the first's boot and counts as its user until its
+    /// own container runs (the first may fail or be stopped). A first boot that ends without one does not hold the second
+    /// up, nor does the first phone's next boot, which waits for the second
+    #[test]
+    fn waits_for_the_first_boots_helper() {
+        let mut r = Rig::new("wait");
+        let (first, second) = (r.0.join("run-a64-gpu1"), r.0.join("run-a64-gpu2"));
+        let base = crate::rundir::sockets(&first).join("mtlvk-cpu");
+        let sock = super::with(&base, "sock");
+        // (a script's argv[1] is its own path: the prefix this stand-in serves)
+        let server = r.0.join("darlingserver");
+        let boot = r.boot(&first, "/p1", None);
+        r.boot(&second, &server.to_string_lossy(), Some(&first));
+        let users = || super::users(&sock, Some(std::path::Path::new("/p1")));
+        assert_eq!(users(), 1, "the one that waits");
+        let wait = || {
+            let base = base.clone();
+            let t = std::thread::spawn(move || super::await_live(&base));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            t
+        };
+        // the first one's boot ends without a helper, and the phone boots again
+        let (t0, waiting) = (std::time::Instant::now(), wait());
+        super::proc::kill(boot, libc::SIGTERM);
+        r.boot(&first, "/p1", Some(&second));
+        let none = waiting.join().unwrap();
+        assert!(none.is_none() && t0.elapsed() < super::START_WAIT / 2, "{none:?} after {:?}", t0.elapsed());
+        // its helper comes up
+        let waiting = wait();
+        r.helper(&first);
+        let (got, live) = (waiting.join().unwrap(), super::live(&base));
+        // the second's container runs, on another socket
+        let c = std::process::Command::new(&server).env("X86SIM_MTLVK_SOCKET", "/other/mtlvk.sock").spawn().unwrap();
+        r.1.push(c);
+        r.wait(|| super::super::container::darlingserver(&server).is_some());
+        let left = users();
+        let _ = std::fs::remove_dir_all(crate::rundir::sockets(&first));
+        assert!(got.is_some() && got == live, "{got:?} {live:?}");
+        assert_eq!(left, 0, "one that renders through another helper");
     }
 
     /// A phone on its own state dir's helper records nothing (its pidfile is the record)

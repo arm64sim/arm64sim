@@ -28,17 +28,17 @@ DEST=$OUT/destdir/opt/x86sim/darling
 mkdir -p "$DL"
 
 IPSW_VER=3.1.741
-SZ_VER=2604
+SZ_VER=2606
 RCS_VER=0.29.0
 # each tool's build for this machine: its name in the release (IPSW_A, SZ_A, RCS_A) and its sha256
 case $ARCH in
 aarch64)
 	IPSW_A=arm64 IPSW_SHA=${IPSW_SHA:-2810d5b8b1de4f92c8120f3a93627895fdb129fefa5d012fc90b96fe77c4e06e}
-	SZ_A=arm64 SZ_SHA=${SZ_SHA:-5b0ac3aa91c1e3499f011d6af69d7f6b4de3ef2f011d9e2ff44c58ebd04aa388}
+	SZ_A=arm64 SZ_SHA=${SZ_SHA:-edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627}
 	RCS_A=aarch64 RCS_SHA=${RCS_SHA:-4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f} ;;
 x86_64)
 	IPSW_A=x86_64 IPSW_SHA=${IPSW_SHA:-992a93c708861c14118ebd69c3493d2f5d0af08f57fb345839630ece3e227b20}
-	SZ_A=x64 SZ_SHA=${SZ_SHA:-fc0327ba27e89bd086cf426dff17d77de582953cdbbc10a6576540a06853ffcd}
+	SZ_A=x64 SZ_SHA=${SZ_SHA:-2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e}
 	RCS_A=x86_64 RCS_SHA=${RCS_SHA:-dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002} ;;
 *) echo "appimage: no AppImage for $ARCH (x86_64, aarch64)" >&2; exit 1 ;;
 esac
@@ -71,10 +71,16 @@ ln -s x86sim "$P/tools/launcher/target/release/arm64sim"
 # (build.sh builds it; CI may restore it from its cache, on a runner without Mesa's build tools)
 [ -f "$OUT/lavapipe/libvulkan_lvp.so" ] || LAVAPIPE_DL=$OUT/lavapipe-build "$X/build/lavapipe.sh" "$OUT/lavapipe"
 cp -a "$OUT/lavapipe" "$P/linux/mtlvk/target/lavapipe"
+# and vrooom beside it, for a device whose GPU setting names it
+[ -f "$OUT/vrooom/libvulkan_vrooom.so" ] || VROOOM_DL=$OUT/vrooom-build "$X/build/vrooom.sh" "$OUT/vrooom"
+cp -a "$OUT/vrooom" "$P/linux/mtlvk/target/vrooom"
 echo "$VERSION" > "$S/VERSION"
 
 echo "== Darling (installed by the setup wizard into /opt/x86sim)"
 cp -a "$DEST" "$S/darling"
+# Darling installs its in-tree MacOSX.sdk for clang in a guest (Library/Developer/CommandLineTools/SDKs, upstream since
+# 2026-12-19): not shipped, the Apple content check below refuses MacOSX.sdk and the phones compile nothing
+rm -rf "$S/darling/libexec/darling/Library/Developer/CommandLineTools"
 # libarm64jit.so keeps .symtab: the launcher reads kCodegenVersion from its g_build symbol (core/src/key.rs)
 strip --strip-debug "$S/darling/libexec/darling/usr/libexec/darling/libarm64jit.so" "$S/darling/bin/darlingserver" 2>/dev/null || true
 # content id: a new AppImage reinstalls Darling (one password prompt) only when Darling itself changed
@@ -90,7 +96,7 @@ fetch "https://github.com/blacktop/ipsw/releases/download/v$IPSW_VER/ipsw_${IPSW
 mkdir -p "$OUT/tmp-ipsw" && tar xzf "$DL/ipsw-$ARCH.tar.gz" -C "$OUT/tmp-ipsw" && cp "$(find "$OUT/tmp-ipsw" -name ipsw -type f | head -1)" "$S/bin/ipsw"
 cp "$(find "$OUT/tmp-ipsw" -iname 'LICENSE*' | head -1)" "$S/bin/LICENSE.ipsw" 2>/dev/null || true
 rm -rf "$OUT/tmp-ipsw"
-fetch "https://www.7-zip.org/a/7z$SZ_VER-linux-$SZ_A.tar.xz" 7z-$ARCH.tar.xz "$SZ_SHA"
+fetch "https://github.com/ip7z/7zip/releases/download/${SZ_VER%??}.${SZ_VER#??}/7z$SZ_VER-linux-$SZ_A.tar.xz" 7z-$ARCH.tar.xz "$SZ_SHA"
 mkdir -p "$OUT/tmp-7z" && tar xJf "$DL/7z-$ARCH.tar.xz" -C "$OUT/tmp-7z" && cp "$OUT/tmp-7z/7zz" "$S/bin/7zz" && cp "$OUT/tmp-7z/License.txt" "$S/bin/LICENSE.7zip"
 rm -rf "$OUT/tmp-7z"
 # rcodesign: ad-hoc re-signing of device builds converted for the simulator (x86sim install X.ipa, core/src/devapp.rs)
@@ -104,6 +110,25 @@ ln -s 7zz "$S/bin/7z"
 [ -x "$OUT/dscbuilder/x86sim-dsc-builder" ] && [ -x "$OUT/dscbuilder/x86sim-dsc-builder-1323" ] || DSCBUILDER_DL=$OUT/dscbuilder-build "$X/build/dsc-builder.sh" "$OUT/dscbuilder"
 cp "$OUT/dscbuilder/x86sim-dsc-builder" "$S/bin/x86sim-dsc-builder"
 cp "$OUT/dscbuilder/x86sim-dsc-builder-1323" "$S/bin/x86sim-dsc-builder-1323"
+# retail devices (core retail/, experimental): the whole of build/retail.sh's output, which core retail::bin finds in bin/
+# (retail::complete offers them only with guest/ there): iDroid's ikernel and fwprep; gpu/ (gpu-host, its compile helper
+# reims-vgpu-compile, libreims_vgpu.so, the guest's Metal driver for each platform); guest/ and guest-mac/ (the guest's
+# daemons and sound driver). The guest's parts are iOS and macOS Mach-Os of iDroid's release APK (pinned in retail.sh);
+# no file of Apple's firmware is among them (the check below), the user's x86sim downloads that from Apple
+# (x86_64 only: an arm64 host has no retail devices yet, docs/ARM64.md "Known gaps", and without these files none is offered)
+if [ "$ARCH" = x86_64 ]; then
+	[ -x "$OUT/retail/ikernel" ] && [ -x "$OUT/retail/fwprep" ] && [ -x "$OUT/retail/gpu/bin/gpu-host" ] && [ -d "$OUT/retail/guest" ] \
+		|| RETAIL_BUILD=$OUT/build-ikernel "$X/build/retail.sh" "$OUT/retail"
+	cp "$OUT/retail/ikernel" "$OUT/retail/fwprep" "$S/bin/"
+	cp -a "$OUT/retail/gpu" "$OUT/retail/guest" "$OUT/retail/guest-mac" "$S/bin/"
+	# and x86Sim's own guest parts for an iPhone or iPad (core retail/guest.rs: openurl, libsimshim's loading part, libsimax,
+	# libsimnet, built for real iOS from the simulator's sources): committed, so they come with host/ in the payload above
+	RETAIL_OURS="host/openurl/arm64-iphoneos/openurl host/simshim/arm64-iphoneos/libsimshim.dylib host/simax/arm64-iphoneos/libsimax.dylib host/simnet/arm64-iphoneos/libsimnet.dylib"
+	for f in $RETAIL_OURS; do [ -f "$P/$f" ] || { echo "appimage: $f is not in the payload" >&2; exit 1; }; done
+	# their debug info (ikernel keeps its symbols for its own backtraces; its build ID, which keys the saved translations,
+	# stays): 210 MB less in the AppDir. fwprep is Go, built -trimpath
+	strip --strip-debug "$S/bin/ikernel" "$S/bin/gpu/bin/gpu-host" "$S/bin/gpu/bin/reims-vgpu-compile" "$S/bin/gpu/lib/libreims_vgpu.so"
+fi
 # x86sim inspect's frontend (share/inspect.rs), so the AppImage needs no WebKitGTK; AppRun copies it next to the payload
 WEBINSPECTOR_DL=$DL "$X/build/webinspector.sh" "$OUT/webinspector"
 cp -a "$OUT/webinspector" "$S/webinspector"
@@ -118,7 +143,13 @@ lic() {  # <licenses/ name> <checkout path> <component>
 	else echo "appimage: no $2 (check out the submodule)" >&2; exit 1; fi
 }
 lic darling-LICENSE "$X/external/darling/LICENSE" darling
-[ "$ARCH" != x86_64 ] || lic dynarmic-LICENSE "$X/external/dynarmic/LICENSE.txt" arm64jit
+if [ "$ARCH" = x86_64 ]; then
+	lic dynarmic-LICENSE "$X/external/dynarmic/LICENSE.txt" arm64jit
+	lic idroid-LICENSE "$X/external/idroid/LICENSE" retail
+	# reims-vgpu's (the retail devices' graphics), and where the source of the guest's parts taken from iDroid's APK is
+	# (build/retail.sh writes both)
+	cp "$OUT/retail/licenses/"* "$S/licenses/"
+fi
 if [ -f "$X/external/metal2vulkan/LICENSE" ]; then
 	for f in "$X"/external/metal2vulkan/LICENSE*; do cp "$f" "$S/licenses/metal2vulkan-$(basename "$f")"; done
 else lic metal2vulkan-LICENSE "$X/external/metal2vulkan/LICENSE" mtlvk; cp "$OUT"/parts/mtlvk/licenses/metal2vulkan-* "$S/licenses/"; fi
@@ -130,14 +161,21 @@ cp "$X/LICENSE" "$S/licenses/x86sim-LICENSE"
 cp "$X/tools/dev/LICENSE" "$S/licenses/omarchy-apple-dev-LICENSE"
 cp "$S/webinspector/LICENSE" "$S/licenses/webinspector-LICENSE"
 cp "$P/linux/mtlvk/target/lavapipe/LICENSE" "$S/licenses/lavapipe-LICENSE"
+cp "$P/linux/mtlvk/target/vrooom/LICENSE" "$S/licenses/vrooom-LICENSE"
 cp "$OUT/dscbuilder/LICENSE" "$S/licenses/dscbuilder-LICENSE"
 cp "$X/NOTICE" "$S/NOTICE"
 
 echo "== Apple content check"
-# no Apple runtime / SDK / host data: none of their marker paths, no dyld shared cache
+# no Apple runtime / SDK / host data: none of their marker paths, no dyld shared cache; and nothing of a device's firmware
+# (its IPSW, images, device tree, shared cache), which only the user's own x86sim fetches
 bad=$(find "$A" \( -name 'dyld_sim_shared_cache_*' -o -name '*.simruntime' -o -name 'iPhoneSimulator.sdk' -o -name 'MacOSX.sdk' \
-	-o -name 'GeoServicesData' -o -name 'RuntimeRoot' -o -path '*/CoreSimulator/Profiles/*' \) -print | head -5)
+	-o -name 'GeoServicesData' -o -name 'RuntimeRoot' -o -path '*/CoreSimulator/Profiles/*' \
+	-o \( \( -name 'dyld_shared_cache_*' -o -name '*.ipsw' -o -name '*.aea' -o -name '*.dmg' -o -name '*.im4p' \) ! -name 'LICENSE.*' \) \) \
+	-print | head -5)
 [ -z "$bad" ] || { echo "appimage: refusing, Apple content found:"; echo "$bad"; exit 1; } >&2
+# the retail parts, each file with its size and hash (the log says what went in)
+(cd "$S/bin" && find gpu guest guest-mac -type f | LC_ALL=C sort | while read -r f; do echo "  $f $(stat -c %s "$f") $(sha256sum < "$f" | cut -c1-16)"; done)
+(cd "$P" && for f in $RETAIL_OURS; do echo "  $f $(stat -c %s "$f") $(sha256sum < "$f" | cut -c1-16)"; done)
 
 echo "== AppDir"
 cp "$X/build/release/AppRun" "$A/AppRun"

@@ -1,4 +1,6 @@
-# Building without Xcode (the no-Xcode mode)
+# Building without Xcode.xip
+
+> For most apps, use the normal way: [Building apps](BUILDING-APPS.md). This experimental mode is for a real iPhone only.
 
 The no-Xcode mode builds apps for a **real iPhone** without the Xcode download. Its build files come from an iPhone
 you connect (link stubs cut from its system libraries), or from Apple's public iOS update download when none is

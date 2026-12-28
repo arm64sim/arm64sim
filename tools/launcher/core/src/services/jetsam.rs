@@ -7,6 +7,7 @@
 //!   runner lives, an app under LLDB, or an audio-mode app that streams. Going to the background touches the
 //!   memory-warning file (not on --status, nor for a UI service never seen in front);
 //! - UI services (Spotlight, DockFolderViewService) showing nothing, after UISVC s;
+//! - while the host has memory to spare (`World::roomy`), background apps and clean daemons only after IDLE_HOT s;
 //! - idle-exit daemons (tracked, clean, CPU-idle) after IDLE s, HOT ones after IDLE_HOT s while an app is in front or
 //!   the phone was touched lately; DEMAND daemons and .xpc services likewise; DIRTY_OK ones even dirty after DIRTY_IDLE s.
 //!
@@ -21,6 +22,8 @@ use crate::now;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::info;
@@ -41,17 +44,28 @@ const LAUNCH_MAX: f64 = 900.0;
 const NS_KEEP: f64 = 60.0;
 /// #308: a sweep of every process on the host at least this often; the ones between read the container's cgroup
 const FULL_EVERY: f64 = 30.0;
+/// How often stale mark files left by exited guest processes are pruned
+const MARK_GC_EVERY: f64 = 60.0;
 const VIEW: &str = "/Volumes/SystemRoot";
 
 /// daemons every app launch / the home screen talks to
 const HOT: &str = "containermanagerd,containermanagerd_system,trustd,securityd,iconservicesagent,fontservicesd,pkd,\
 appprotectiond,tccd,systemstatusd,usernotificationsd,sleepd,diagnosticd,mobilegestalt,UserEventAgent,nsurlsessiond,cloudd";
+/// a retail device's daemons Settings starts at every open (measured: a Settings open after their reclaim started all
+/// of them again, ~6 cores while it scrolled): HOT there too
+const RETAIL_HOT: &str = "followupd,softwareupdateservicesd,mobileactivationd,FamilyIntents,fileproviderd,filecoordinationd,\
+searchd,progressd,medialibraryd,deleted,findmylocated";
 /// on-demand daemons only a feature in use needs (RAM 5: not mobileassetd, whose relaunch wakes ~8 Siri daemons)
 const DEMAND: &str = "passd,assistant_cdmd,ContextService,STExtractionService,localspeechrecognition,com.apple.datamigrator,\
 com.apple.MobileAsset.DownloadService.Builtin,siriactionsd,assetsubscriptiond,AppIntentsLiveEntityService";
 /// kept although idle-exit-able: relaunched at once by a client (RAM 7, RAM 9), or losing state on a kill (axassetsd's
 /// voice database), or slowing every Settings open (assistantd, Launch 1)
 const RESIDENT: &str = "UserFontManager,fontservicesd,nsurlsessiond,axassetsd,assistantd";
+/// RESIDENT on a retail device: its first boot really migrates, the migrator looks clean and idle for minutes meanwhile,
+/// and killed it starts over (iOS 27.3.1 stayed at the Apple logo; a simulator's has nothing to do: DEMAND). The
+/// location daemon waits for the next fix in the kernel, and launchd starts it again at once; x86Sim's openurl waits
+/// for the host's requests (crate::retail::guest): killed, the next one would wait for launchd to start it again
+const RETAIL_RESIDENT: &str = "com.apple.datamigrator,idroid-location,openurl";
 /// reclaimed even while dirty (an XPC transaction nobody ends; RAM 4, RAM 10)
 const DIRTY_OK: &str = "siriactionsd,corespeechd";
 /// system apps and UI angels: never reclaimed, never "the app in front" (Platforms 1/2, RAM 14: visionOS shell apps,
@@ -111,6 +125,8 @@ pub trait World {
     fn procs(&mut self) -> Procs;
     /// the suspended (false) or jetsam (true) marks
     fn marks(&mut self, jetsam: bool) -> Marks;
+    /// periodically unlink stale mark files whose pid is not in `live`
+    fn prune_marks(&mut self, _live: &HashSet<i64>, _now: f64) {}
     fn ask_front(&mut self, pids: &[i64]);
     /// openurl's last answer (None: none, or stale)
     fn front_state(&mut self) -> Option<Front>;
@@ -119,6 +135,10 @@ pub trait World {
     /// a Linux process's start (epoch s), 0 if gone
     fn start_of(&mut self, lpid: i64) -> f64;
     fn kill(&mut self, lpid: i64) -> bool;
+    /// the host has memory to spare: what an app launch would start again is kept longer (a retail device: not tried)
+    fn roomy(&mut self) -> bool {
+        false
+    }
 }
 
 /// X86SIM_JETSAM_<knob> and its default
@@ -165,6 +185,13 @@ pub struct Config {
     audio_out: PathBuf,
     /// parked executables (X86SIM_A64_SLIM_PARK) hold next to no memory
     parked: Vec<String>,
+    /// a retail device's: an app counts as in the background only while RunningBoard has it suspended (no openurl
+    /// there, and no per-app audio marks: an app playing in the background is backgrounded but not suspended)
+    apps_need_suspension: bool,
+    /// where apps are (empty: any .app bundle's executable is an app). A retail device's firmware also has daemons in
+    /// .app bundles (identityservicesd.app): taken for an app that is never suspended, it kept every daemon on its
+    /// longest grace, as if an app were always in front
+    app_roots: Vec<String>,
 }
 
 impl Config {
@@ -172,11 +199,7 @@ impl Config {
     pub fn from_env() -> anyhow::Result<Config> {
         let cfg = crate::config::load();
         let prefix = cfg.get("X86SIM_DPREFIX").cloned().ok_or_else(|| anyhow::anyhow!("X86SIM_DPREFIX is not set"))?;
-        let mut knobs = HashMap::new();
-        for (k, d) in KNOBS {
-            let v = env(&format!("X86SIM_JETSAM_{k}"));
-            knobs.insert(k, v.as_deref().map_or(Ok(d), |v| v.trim().parse()).map_err(|_| anyhow::anyhow!("X86SIM_JETSAM_{k}={v:?}: not a number"))?);
-        }
+        let knobs = knobs()?;
         let mut resident = set_of("RESIDENT", RESIDENT);
         if env("X86SIM_JETSAM_RESIDENT").is_none() {
             // asked for again at once after every kill: gamecontrollerd, the watch face's chronod and healthd, visionOS
@@ -209,6 +232,37 @@ impl Config {
             dbg_dir: simenv("X86SIM_A64_DEBUG_DIR"),
             audio_out: PathBuf::from(env("X86SIM_STATE").unwrap_or_default()).join("simaudio-out"),
             parked: park.trim().split(',').filter(|k| !k.is_empty()).map(str::to_string).collect(),
+            apps_need_suspension: false,
+            app_roots: vec![],
+        })
+    }
+
+    /// A retail device's (docs/RETAIL.md "Jetsam"): `dir` is ikernel's IDROID_JETSAM_DIR (jetsam/ and suspended/ marks
+    /// in Darling's format, exe/ the guest executables), and its tmp/x86sim-input the last touch. No simulator memory
+    /// warning and no openurl; apps on RunningBoard's suspension alone.
+    pub fn retail(dir: &Path) -> anyhow::Result<Config> {
+        Ok(Config {
+            knobs: knobs()?,
+            prefix: String::new(),
+            dir: dir.join("suspended"),
+            jdir: dir.join("jetsam"),
+            data: dir.to_path_buf(),
+            daemons: on("DAEMONS"),
+            xpc_idle: on("XPC"),
+            warn: false,
+            webkit_with_app: on("WEBKIT"),
+            hot: set_of("HOT", &format!("{HOT},{RETAIL_HOT}")),
+            demand: set_of("DEMAND", DEMAND),
+            resident: set_of("RESIDENT", &format!("{RESIDENT},{RETAIL_RESIDENT}")),
+            dirty_ok: set_of("DIRTY", DIRTY_OK),
+            udid: None,
+            dbg_dir: None,
+            audio_out: dir.join("audio-out"),
+            parked: vec![],
+            apps_need_suspension: true,
+            app_roots: ["/Applications/", "/private/var/containers/Bundle/Application/", "/var/containers/Bundle/Application/", "/System/Library/CoreServices/"]
+                .map(String::from)
+                .to_vec(),
         })
     }
 
@@ -216,21 +270,81 @@ impl Config {
         self.knobs[k]
     }
 
+    /// An app's executable (not an extension's, nor a daemon's in an .app bundle outside the app roots)
+    fn is_app(&self, exe: &str) -> bool {
+        exe.contains(".app/") && !exe.contains(".appex/") && (self.app_roots.is_empty() || self.app_roots.iter().any(|r| exe.starts_with(r.as_str())))
+    }
+
     fn front(&self) -> PathBuf {
         self.data.join("tmp/x86sim-frontmost")
     }
 }
 
+/// Parse one X86SIM_JETSAM_<knob> value, rejecting NaN, infinities, and negatives.
+fn parse_knob(k: &str, v: Option<&str>, default: f64) -> anyhow::Result<f64> {
+    v.map_or(Ok(default), |v| v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).ok_or(()))
+        .map_err(|_| anyhow::anyhow!("X86SIM_JETSAM_{k}={v:?}: not a non-negative finite number"))
+}
+
+/// X86SIM_JETSAM_<knob>s over their defaults
+fn knobs() -> anyhow::Result<HashMap<&'static str, f64>> {
+    let mut knobs = HashMap::new();
+    for (k, d) in KNOBS {
+        let v = env(&format!("X86SIM_JETSAM_{k}"));
+        knobs.insert(k, parse_knob(k, v.as_deref(), d)?);
+    }
+    Ok(knobs)
+}
+
+/// Reads one regular mark file (`<d>/<pid>`), refusing symlinks and special files (FIFOs, sockets, dirs).
+fn read_one_mark(p: &Path, fields: bool) -> Option<(f64, Vec<i64>)> {
+    if !fields {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        return Some((crate::secs(meta.modified().ok()?), vec![]));
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let mt = crate::secs(meta.modified().ok()?);
+    let mut buf = Vec::with_capacity(128);
+    f.take(4096).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let nums = text.split_whitespace().map(str::parse).collect::<Result<Vec<i64>, _>>().ok()?;
+    Some((mt, nums))
+}
 
 /// A marks directory: pid -> (mtime, the numbers in the file when `fields`)
 pub fn read_marks(d: &Path, fields: bool) -> Marks {
     let mark = |e: std::fs::DirEntry| {
         let pid = e.file_name().to_string_lossy().parse::<i64>().ok()?;
-        let mt = crate::fsx::mtime_secs(&e.path())?;
-        let nums = if fields { std::fs::read_to_string(e.path()).ok()?.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()? } else { vec![] };
-        Some((pid, (mt, nums)))
+        Some((pid, read_one_mark(&e.path(), fields)?))
     };
     std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(mark).collect()
+}
+
+/// Removes a marks directory's regular numeric files of pids not in `live` whose mtime is older than NS_KEEP s
+/// (one written in the last NS_KEEP s may belong to a newly-spawning process; symlinks and special files are skipped).
+fn prune_marks(d: &Path, live: &HashSet<i64>, now: f64) {
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else { continue };
+        if live.contains(&pid) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(mt) = meta.modified().map(crate::secs) else { continue };
+        if now - mt > NS_KEEP {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// openurl's answer file: the frontmost id on line 1, then "pid <pid> <visible> <task> [<scenes>]", "layout <n> <ids>"
@@ -271,6 +385,22 @@ pub fn front_state(path: &Path, newer_than: f64) -> Option<Front> {
     let mt = crate::fsx::mtime_secs(path)?;
     let text = std::fs::read(path).ok()?;
     (now() - mt <= 3.0 * FRONT_EVERY && mt >= newer_than).then(|| parse_front(&String::from_utf8_lossy(&text)))
+}
+
+/// The memory in a cgroup that only a kill or swap frees, and its cap (None: it has none), MB
+fn used_of_cap(cg: &Path) -> Option<(f64, f64)> {
+    let max: f64 = crate::fsx::read_small_text(cg.join("memory.max"))?.trim().parse().ok()?;
+    let stat = crate::fsx::read_small_text(cg.join("memory.stat")).unwrap_or_default();
+    let used: f64 = stat.lines().filter_map(|l| l.strip_prefix("anon ").or(l.strip_prefix("shmem "))?.parse::<f64>().ok()).sum();
+    Some((used / 1048576.0, max / 1048576.0))
+}
+
+/// Whether the host and every cap ((used, cap), MB) have memory to spare: from over half free on, until 40 % is left
+/// (`was`: the last answer). A host with several phones up often sits at about half free: with one line for both ways,
+/// each small change across it ended the idle daemons of every phone in one sweep, and clients started them again.
+fn to_spare(was: bool, free: f64, total: f64, caps: &[(f64, f64)]) -> bool {
+    let min = if was { 0.4 } else { 0.5 };
+    free > total * min && caps.iter().all(|(used, cap)| cap - used > cap * min)
 }
 
 fn proc_pids() -> Vec<String> {
@@ -320,15 +450,18 @@ pub struct Live {
     /// the container's darlingserver (container_ns_scan), whose cgroup that is
     server: Option<String>,
     full_t: f64,
+    gc_t: f64,
     /// the container was not found past the first NS_KEEP s (logged once)
     ns_missing: bool,
+    /// `roomy`'s last answer and how many caps it saw (logged when either changes)
+    room: Option<(bool, usize)>,
 }
 
 impl Live {
     pub fn new(cfg: Config, start: f64) -> Live {
         let up: f64 = std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
         let clk = crate::boot::proc::hz();
-        Live { cfg, boot: now() - up, clk, start, ns: None, ns_t: 0.0, cg: None, server: None, full_t: 0.0, ns_missing: false }
+        Live { cfg, boot: now() - up, clk, start, ns: None, ns_t: 0.0, cg: None, server: None, full_t: 0.0, gc_t: 0.0, ns_missing: false, room: None }
     }
 
     /// The pid namespace of this prefix's container (most of its darlingserver's children are in it: several phones'
@@ -441,12 +574,12 @@ impl World for Live {
             if full {
                 seen.push(p.clone());
             }
-            let Ok(status) = std::fs::read_to_string(format!("/proc/{p}/status")) else { continue };
+            let Some(status) = crate::fsx::read_small_text(format!("/proc/{p}/status")) else { continue };
             let ns: Vec<&str> = status.lines().find_map(|l| l.strip_prefix("NSpid:")).map(|l| l.split_whitespace().collect()).unwrap_or_default();
             if ns.len() < 2 {
                 continue;
             }
-            let Ok(cmd) = std::fs::read(format!("/proc/{p}/cmdline")) else { continue };
+            let Some(cmd) = crate::fsx::read_small(format!("/proc/{p}/cmdline")) else { continue };
             let exe = String::from_utf8_lossy(cmd.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
             // a zombie is not a process to reclaim (its empty cmdline once had "" killed every 2 s)
             let Some(st) = p.parse().ok().and_then(|pid| crate::boot::proc::Proc(pid).stat()).filter(|s| !s.gone()) else { continue };
@@ -462,6 +595,15 @@ impl World for Live {
 
     fn marks(&mut self, jetsam: bool) -> Marks {
         read_marks(if jetsam { &self.cfg.jdir } else { &self.cfg.dir }, jetsam)
+    }
+
+    fn prune_marks(&mut self, live: &HashSet<i64>, now: f64) {
+        if self.gc_t != 0.0 && now - self.gc_t < MARK_GC_EVERY {
+            return;
+        }
+        self.gc_t = now;
+        prune_marks(&self.cfg.dir, live, now);
+        prune_marks(&self.cfg.jdir, live, now);
     }
 
     fn ask_front(&mut self, pids: &[i64]) {
@@ -492,6 +634,123 @@ impl World for Live {
         // SAFETY: kill(2) has no memory preconditions
         i32::try_from(lpid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, libc::SIGKILL) } == 0)
     }
+
+    fn roomy(&mut self) -> bool {
+        let (free, total) = crate::limits::mem_free_of_total();
+        // the phone's cap (X86SIM_MEM_MAX: every phone has one) and all phones' together (X86SIM_TOTAL_MEM_MAX, their slice)
+        let caps: Vec<(f64, f64)> = self.cg.iter().flat_map(|d| d.ancestors().take(2)).filter_map(used_of_cap).collect();
+        let roomy = to_spare(self.room.is_some_and(|r| r.0), free, total, &caps);
+        if self.room.replace((roomy, caps.len())) != Some((roomy, caps.len())) {
+            let caps: String = caps.iter().map(|(used, cap)| format!(", phone {used:.0} of its {cap:.0} MB cap")).collect();
+            let app = self.cfg.k("APP").max(if roomy { self.cfg.k("IDLE_HOT") } else { 0.0 });
+            info!("host {free:.0} of {total:.0} MB free{caps}: background apps stay {app:.0} s");
+        }
+        roomy
+    }
+}
+
+// ---- a retail device ----
+
+/// A retail device (x86Sim's retail iPhone, docs/RETAIL.md "Jetsam"): ikernel records the guest's memorystatus state
+/// (kernel/jetsam.h) for the processes of the boot's cgroup, keyed by their pid in the device's PID namespace
+pub struct Retail {
+    cfg: Config,
+    cg: PathBuf,
+    exe: PathBuf,
+    boot: f64,
+    clk: f64,
+    gc_t: f64,
+}
+
+impl Retail {
+    pub fn new(cfg: Config, dir: &Path, cg: PathBuf) -> Retail {
+        let up: f64 = std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
+        // SAFETY: sysconf has no preconditions
+        let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        Retail { cfg, cg, exe: dir.join("exe"), boot: now() - up, clk, gc_t: 0.0 }
+    }
+
+    fn in_cgroup(&self, lpid: i64) -> bool {
+        crate::oom::cgroup_pids(&self.cg).is_some_and(|v| v.iter().any(|&p| i64::from(p) == lpid))
+    }
+}
+
+impl World for Retail {
+    fn now(&mut self) -> f64 {
+        now()
+    }
+
+    fn procs(&mut self) -> Procs {
+        let mut out = vec![];
+        for p in crate::oom::cgroup_pids(&self.cg).unwrap_or_default() {
+            let Some(status) = crate::fsx::read_small_text(format!("/proc/{p}/status")) else { continue };
+            let Some(dpid) = status.lines().find_map(|l| l.strip_prefix("NSpid:")).and_then(|l| l.split_whitespace().last()?.parse::<i64>().ok()) else { continue };
+            let Some(st) = crate::boot::proc::Proc(p).stat().filter(|s| !s.gone()) else { continue };
+            let start = self.boot + st.start as f64 / self.clk;
+            // no executable recorded: not a guest process (gpu-host, the boot itself); one older than the process: an
+            // earlier process's
+            let ef = self.exe.join(dpid.to_string());
+            if !crate::fsx::mtime_secs(&ef).is_some_and(|mt| mt + 1.0 >= start) {
+                continue;
+            }
+            let Ok(exe) = std::fs::read_to_string(&ef) else { continue };
+            out.push((dpid, Proc { lpid: i64::from(p), exe, start, cpu: st.ticks as f64 / self.clk }));
+        }
+        out
+    }
+
+    fn marks(&mut self, jetsam: bool) -> Marks {
+        read_marks(if jetsam { &self.cfg.jdir } else { &self.cfg.dir }, jetsam)
+    }
+
+    fn prune_marks(&mut self, live: &HashSet<i64>, now: f64) {
+        if self.gc_t != 0.0 && now - self.gc_t < MARK_GC_EVERY {
+            return;
+        }
+        self.gc_t = now;
+        prune_marks(&self.cfg.dir, live, now);
+        prune_marks(&self.cfg.jdir, live, now);
+        prune_marks(&self.exe, live, now);
+        prune_marks(&self.exe.with_file_name("pid"), live, now);
+    }
+
+    fn ask_front(&mut self, _: &[i64]) {}
+
+    fn front_state(&mut self) -> Option<Front> {
+        None
+    }
+
+    fn wait_front(&mut self, _: &[i64], _: &[(i64, String)]) -> Option<Front> {
+        None
+    }
+
+    fn start_of(&mut self, lpid: i64) -> f64 {
+        u32::try_from(lpid).ok().and_then(|p| crate::boot::proc::Proc(p).stat()).map_or(0.0, |s| self.boot + s.start as f64 / self.clk)
+    }
+
+    fn kill(&mut self, lpid: i64) -> bool {
+        // a process of this device only
+        // SAFETY: kill(2) has no memory preconditions
+        self.in_cgroup(lpid) && i32::try_from(lpid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, libc::SIGKILL) } == 0)
+    }
+}
+
+/// A retail boot's jetsam, until `alive` goes false: `dir` is ikernel's IDROID_JETSAM_DIR; the processes are those of
+/// this process's cgroup (the boot's scope)
+pub fn run_retail(dir: &Path, alive: &std::sync::atomic::AtomicBool) -> anyhow::Result<()> {
+    let rel = crate::boot::proc::Proc(std::process::id()).cgroup().ok_or_else(|| anyhow::anyhow!("no cgroup v2 of its own"))?;
+    let cg = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    // without a scope of its own (no systemd user manager) the cgroup is the caller's: nothing to reclaim from
+    anyhow::ensure!(rel.rsplit('/').next().is_some_and(|u| u.starts_with("x86sim-retail-") && u.ends_with(".scope")), "{}: not a device's scope", cg.display());
+    let cfg = Config::retail(dir)?;
+    let start = now();
+    let mut w = Retail::new(cfg.clone(), dir, cg);
+    let mut j = Jetsam::new(cfg, start);
+    while alive.load(std::sync::atomic::Ordering::SeqCst) {
+        j.sweep(&mut w, false, false);
+        std::thread::sleep(Duration::from_secs_f64(POLL));
+    }
+    Ok(())
 }
 
 #[derive(Default, Debug)]
@@ -627,6 +886,9 @@ impl Jetsam {
         if audio && self.cfg.audio_out.join(r.lpid.to_string()).exists() {
             fore.push("playing audio".into());
         }
+        if self.cfg.apps_need_suspension && !sm {
+            back.clear();
+        }
         (back, fore)
     }
 
@@ -678,7 +940,7 @@ impl Jetsam {
             self.killed_at.remove(&p.exe);
             let n = *self.kills.entry(p.exe.clone()).and_modify(|n| *n += 1).or_insert(1);
             let name = name_of(&p.exe);
-            if p.start < k + self.cfg.k("INSTANT") && !p.exe.contains(".app/") && !p.exe.contains(".appex/") {
+            if p.start < k + self.cfg.k("INSTANT") && !self.cfg.is_app(&p.exe) && !p.exe.contains(".appex/") {
                 let i = *self.instant.entry(p.exe.clone()).and_modify(|n| *n += 1).or_insert(1);
                 if i >= 2 && self.cfg.resident.insert(name.to_string()) {
                     info!("{name} is in use (back at once twice): kept from now on");
@@ -716,6 +978,10 @@ impl Jetsam {
     pub fn sweep(&mut self, w: &mut dyn World, verbose: bool, status: bool) -> Vec<i64> {
         let now = w.now();
         let (susp, js, procs) = (w.marks(false), w.marks(true), w.procs());
+        if !status && !procs.is_empty() {
+            let live_pids: HashSet<i64> = procs.iter().map(|(d, _)| *d).collect();
+            w.prune_marks(&live_pids, now);
+        }
         self.came_back(&procs);
         if !status {
             for l in self.watch(&procs, now) {
@@ -724,6 +990,7 @@ impl Jetsam {
         }
         let live: HashSet<Key> = procs.iter().map(|(d, p)| (*d, p.start.to_bits())).collect();
         self.seen.retain(|k, _| live.contains(k));
+        let roomy = w.roomy();
         let mut rows = vec![];
         for (dpid, p) in procs {
             let key = (dpid, p.start.to_bits());
@@ -738,7 +1005,7 @@ impl Jetsam {
                 println!("  parked {:<40} pid {dpid}", name_of(&p.exe));
             }
         }
-        let mut app_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].exe.contains(".app/") && !rows[i].exe.contains(".appex/") && !has_any(&rows[i].exe, NEVER)).collect();
+        let mut app_rows: Vec<usize> = (0..rows.len()).filter(|&i| self.cfg.is_app(&rows[i].exe) && !has_any(&rows[i].exe, NEVER)).collect();
         // issue #60: no app is reclaimed while a UI test's runner lives (Apple's simulator has no jetsam in a test)
         let runners: Vec<usize> = app_rows.iter().copied().filter(|&i| self.test_runner(&rows[i].exe)).collect();
         app_rows.retain(|i| !runners.contains(i));
@@ -788,7 +1055,7 @@ impl Jetsam {
                 (_, true) => "LAST",
                 _ => "APP",
             };
-            let base = self.cfg.k(knob);
+            let base = self.cfg.k(knob).max(if roomy && !st.uisvc { self.cfg.k("IDLE_HOT") } else { 0.0 });
             let g = self.grace(&r.exe, base);
             // touched or typed while this app was in front: kept INPUT s
             let used = inp != 0.0 && now - inp < self.cfg.k("INPUT") && st.fg_seen >= inp - 2.0 * POLL;
@@ -849,7 +1116,7 @@ impl Jetsam {
             let Some(jm) = r.jm.as_ref().filter(|j| j.1.len() >= 2) else { continue };
             let (dirty, name) = (jm.1[1], name_of(&r.exe));
             let idle_exit = dirty & 2 != 0 || self.cfg.demand.contains(name) || (self.cfg.xpc_idle && r.exe.contains(".xpc/"));
-            if r.exe.contains(".app/") || !self.cfg.daemons || self.cfg.resident.contains(name) || dirty & 1 == 0 || !idle_exit {
+            if self.cfg.is_app(&r.exe) || !self.cfg.daemons || self.cfg.resident.contains(name) || dirty & 1 == 0 || !idle_exit {
                 continue;
             }
             let st = self.seen.get_mut(&r.key).unwrap();
@@ -862,7 +1129,7 @@ impl Jetsam {
             }
             // clean since its last dirty flip and since it was seen idle
             let since = jm.0.max(*st.clean.get_or_insert(now));
-            let base = match (dirty & 4 != 0, fg_app || tests_active || (self.cfg.hot.contains(name) && warm)) {
+            let base = match (dirty & 4 != 0, fg_app || tests_active || roomy || (self.cfg.hot.contains(name) && warm)) {
                 (true, _) => self.cfg.k("DIRTY_IDLE").max(if fg_app { self.cfg.k("IDLE_HOT") } else { 0.0 }),
                 (false, true) => self.cfg.k("IDLE_HOT"),
                 (false, false) => self.cfg.k("IDLE"),
@@ -953,6 +1220,8 @@ struct Sweep {
     #[serde(default)]
     start_of: HashMap<String, f64>,
     #[serde(default)]
+    roomy: bool,
+    #[serde(default)]
     status: bool,
     #[serde(default)]
     verbose: bool,
@@ -999,6 +1268,10 @@ impl World for Simulated {
         self.killed.push(lpid);
         true
     }
+
+    fn roomy(&mut self) -> bool {
+        self.s.roomy
+    }
 }
 
 pub fn simulate(path: &Path) -> anyhow::Result<()> {
@@ -1039,6 +1312,25 @@ mod tests {
         assert!(!live.ns_missing);
         live.start -= NS_KEEP + 1.0;
         assert!(live.procs().is_empty() && live.ns_missing);
+    }
+
+    /// a phone up for two days had 8985 marks of processes long gone, all read every 2 s
+    #[test]
+    fn marks_of_dead_pids_are_pruned() {
+        let d = std::env::temp_dir().join(format!("x86sim-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let t = now();
+        for (pid, age) in [(1, 500.0), (2, 500.0), (3, 5.0)] {
+            let f = std::fs::File::create(d.join(pid.to_string())).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(t - age)).unwrap();
+        }
+        let live = HashSet::from([1]);
+        prune_marks(&d, &live, t);
+        let mut left: Vec<i64> = read_marks(&d, false).into_keys().collect();
+        left.sort();
+        // 1 runs; 3 may have started since the processes were listed
+        assert_eq!(left, [1, 3]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -1094,7 +1386,7 @@ mod tests {
                 s: Sweep {
                     now: 1000.0, procs: vec![(1, 101, exe.into(), 1.0, 0.0)],
                     susp: Some(vec![]), jetsam: Some(vec![]), front: None, fresh: None,
-                    start_of: HashMap::new(), status, verbose: false,
+                    start_of: HashMap::new(), roomy: false, status, verbose: false,
                 },
                 killed: vec![],
             };
@@ -1153,7 +1445,7 @@ mod tests {
                     (3, 103, "/Applications/Other.app/Spotlight".into(), 1.0, 0.0),
                 ],
                 susp: Some(vec![(1, 5.0), (2, 5.0), (3, 5.0)]), jetsam: Some(vec![]),
-                front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+                front: None, fresh: None, start_of: HashMap::new(), roomy: false, status: false, verbose: false,
             },
             killed: vec![],
         };
@@ -1191,7 +1483,7 @@ mod tests {
                 now,
                 procs: daemons.iter().zip(1..).map(|(n, pid)| (pid, 100 + pid, format!("/usr/libexec/{n}"), 1.0, 0.0)).collect(),
                 jetsam: Some((1..=daemons.len() as i64).map(|pid| (pid, 5.0, vec![0, 3])).collect()),
-                susp: Some(vec![]), front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+                susp: Some(vec![]), front: None, fresh: None, start_of: HashMap::new(), roomy: false, status: false, verbose: false,
             };
             j.sweep(&mut Simulated { cfg: cfg.clone(), s, killed: vec![] }, false, false)
         };
@@ -1204,5 +1496,171 @@ mod tests {
         assert!(sweep(&mut j, 1613.0, false).is_empty());
         assert_eq!(sweep(&mut j, 1645.0, false), [101, 102, 103, 104]);
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn idle_daemons_stay_while_the_host_has_memory_to_spare() {
+        let cfg = Config { knobs: KNOBS.into_iter().collect(), daemons: true, ..Default::default() };
+        let mut j = Jetsam::new(cfg.clone(), 0.0);
+        let mut sweep = |now: f64, roomy: bool| {
+            let s = Sweep {
+                now, procs: vec![(1, 101, "/usr/libexec/assetsd".into(), 1.0, 0.0)], jetsam: Some(vec![(1, 5.0, vec![0, 3])]),
+                susp: Some(vec![]), front: None, fresh: None, start_of: HashMap::new(), roomy, status: false, verbose: false,
+            };
+            j.sweep(&mut Simulated { cfg: cfg.clone(), s, killed: vec![] }, false, false)
+        };
+        assert!(sweep(1000.0, true).is_empty());
+        assert!(sweep(1010.0, true).is_empty());
+        assert!(sweep(1050.0, true).is_empty());
+        // memory got short: due at once by IDLE's grace
+        assert_eq!(sweep(1052.0, false), [101]);
+    }
+
+    #[test]
+    fn memory_to_spare_does_not_flip_around_half() {
+        // the answers over a series of (host free MB of 96471, phone used MB of 12288)
+        let answers = |series: &[(f64, f64)]| {
+            let mut was = false;
+            series.iter().map(|&(free, used)| { was = to_spare(was, free, 96471.0, &[(used, 12288.0)]); was }).collect::<Vec<_>>()
+        };
+        // four minutes of a phone's log: 6 flips with one line at half
+        assert_eq!(answers(&[(48392.0, 371.0), (47947.0, 424.0), (48412.0, 485.0), (48194.0, 548.0), (48851.0, 702.0), (47734.0, 1208.0), (48713.0, 1190.0)]), [true; 7]);
+        // 40 % free (38588 MB) ends it, and only half free starts it again
+        assert_eq!(answers(&[(47000.0, 0.0), (49000.0, 0.0), (38600.0, 0.0), (38500.0, 0.0), (47000.0, 0.0), (49000.0, 0.0)]), [false, true, true, false, false, true]);
+        // a cap likewise: 60 % used (7373 MB), then half used (6144 MB)
+        assert_eq!(answers(&[(90000.0, 6000.0), (90000.0, 7300.0), (90000.0, 7400.0), (90000.0, 6200.0), (90000.0, 6100.0)]), [true, true, false, false, true]);
+    }
+
+    #[test]
+    fn memory_used_of_a_cap() {
+        let d = std::env::temp_dir().join(format!("x86sim-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let used = |max: &str, anon: u64| {
+            std::fs::write(d.join("memory.max"), max).unwrap();
+            // the page cache does not count: the kernel drops it by itself
+            std::fs::write(d.join("memory.stat"), format!("anon {anon}\nfile 11000000000\nshmem 100000000\nanon_thp 9000000000\n")).unwrap();
+            used_of_cap(&d).map(|(used, cap)| (used as u64, cap as u64))
+        };
+        assert_eq!(used("12884901888\n", 1_900_000_000), Some((1907, 12288)));
+        assert_eq!(used("max\n", 1_900_000_000), None);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn knobs_reject_non_finite_and_negative_values() {
+        assert_eq!(parse_knob("APP", None, 30.0).unwrap(), 30.0);
+        assert_eq!(parse_knob("APP", Some("0"), 30.0).unwrap(), 0.0);
+        assert_eq!(parse_knob("APP", Some(" 12.5 "), 30.0).unwrap(), 12.5);
+        for bad in ["-1", "-0.01", "NaN", "inf", "-inf", "infinity", "", "abc"] {
+            assert!(parse_knob("APP", Some(bad), 30.0).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn marks_ignore_symlinks_special_files_and_oversized_entries() {
+        let d = std::env::temp_dir().join(format!("x86sim-marks-safe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let t = now();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs_f64(t - 500.0);
+        let write_old = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+        };
+        write_old(&d.join("10"), "10 3 0 0 0\n");
+        write_old(&d.join("target"), "10 3 0 0 0\n");
+        std::os::unix::fs::symlink(d.join("target"), d.join("11")).unwrap();
+        let fifo = d.join("12");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        std::fs::create_dir(d.join("13")).unwrap();
+        write_old(&d.join("14"), &"1 ".repeat(2500));
+
+        // Only regular mark 10 is accepted for fields=true (14 exceeds the 4 KiB cap).
+        let with_fields = read_marks(&d, true);
+        assert_eq!(with_fields.keys().copied().collect::<Vec<_>>(), [10]);
+        let mut without_fields: Vec<i64> = read_marks(&d, false).into_keys().collect();
+        without_fields.sort();
+        assert_eq!(without_fields, [10, 14]);
+
+        // Prune removes stale regular numeric marks but leaves symlinks, FIFOs, dirs and non-numeric files untouched.
+        prune_marks(&d, &HashSet::new(), t);
+        assert!(!d.join("10").exists());
+        assert!(!d.join("14").exists());
+        assert!(d.join("target").exists());
+        assert!(std::fs::symlink_metadata(d.join("11")).is_ok_and(|m| m.file_type().is_symlink()));
+        assert!(std::fs::symlink_metadata(&fifo).is_ok());
+        assert!(d.join("13").is_dir());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn status_is_read_only_and_prune_runs_on_its_own_cadence() {
+        struct CountingWorld {
+            now: f64,
+            procs: Procs,
+            pruned: Vec<(HashSet<i64>, f64)>,
+        }
+        impl World for CountingWorld {
+            fn now(&mut self) -> f64 { self.now }
+            fn procs(&mut self) -> Procs { self.procs.clone() }
+            fn marks(&mut self, _: bool) -> Marks { Marks::new() }
+            fn prune_marks(&mut self, live: &HashSet<i64>, now: f64) { self.pruned.push((live.clone(), now)); }
+            fn ask_front(&mut self, _: &[i64]) {}
+            fn front_state(&mut self) -> Option<Front> { None }
+            fn wait_front(&mut self, _: &[i64], _: &[(i64, String)]) -> Option<Front> { None }
+            fn start_of(&mut self, _: i64) -> f64 { 0.0 }
+            fn kill(&mut self, _: i64) -> bool { false }
+        }
+        let cfg = Config { knobs: KNOBS.into_iter().collect(), ..Default::default() };
+        let mut j = Jetsam::new(cfg, 0.0);
+        let one = vec![(7, Proc { lpid: 107, exe: "/usr/libexec/demo".into(), start: 1.0, cpu: 0.0 })];
+        let mut w = CountingWorld { now: 1000.0, procs: one.clone(), pruned: vec![] };
+        j.sweep(&mut w, false, true);
+        assert!(w.pruned.is_empty(), "--status must not prune marks");
+        w.procs.clear();
+        j.sweep(&mut w, false, false);
+        assert!(w.pruned.is_empty(), "empty proc list must not prune marks");
+        w.procs = one;
+        j.sweep(&mut w, false, false);
+        assert_eq!(w.pruned, vec![(HashSet::from([7]), 1000.0)]);
+
+        // Both Live and Retail enforce MARK_GC_EVERY independently of full /proc sweeps.
+        let root = std::env::temp_dir().join(format!("x86sim-gc-cadence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, jdir, exe) = (root.join("suspended"), root.join("jetsam"), root.join("exe"));
+        for d in [&dir, &jdir, &exe] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let touch_old = |d: &Path, pid: i64, now: f64| {
+            let f = std::fs::File::create(d.join(pid.to_string())).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(now - 500.0)).unwrap();
+        };
+        let live_set = HashSet::from([1]);
+        let mut live = Live::new(Config { dir: dir.clone(), jdir: jdir.clone(), ..Default::default() }, 900.0);
+        touch_old(&dir, 1, 1000.0);
+        touch_old(&dir, 2, 1000.0);
+        touch_old(&jdir, 2, 1000.0);
+        live.prune_marks(&live_set, 1000.0);
+        assert!(dir.join("1").exists() && !dir.join("2").exists() && !jdir.join("2").exists());
+        touch_old(&dir, 3, 1030.0);
+        live.prune_marks(&live_set, 1030.0);
+        assert!(dir.join("3").exists(), "within MARK_GC_EVERY");
+        live.prune_marks(&live_set, 1000.0 + MARK_GC_EVERY + 1.0);
+        assert!(!dir.join("3").exists(), "pruned after MARK_GC_EVERY");
+
+        let mut retail = Retail::new(Config { dir: dir.clone(), jdir: jdir.clone(), ..Default::default() }, &root, root.join("cg"));
+        for d in [&dir, &jdir, &exe] {
+            touch_old(d, 4, 2000.0);
+        }
+        retail.prune_marks(&live_set, 2000.0);
+        assert!(!dir.join("4").exists() && !jdir.join("4").exists() && !exe.join("4").exists());
+        touch_old(&exe, 5, 2030.0);
+        retail.prune_marks(&live_set, 2030.0);
+        assert!(exe.join("5").exists());
+        retail.prune_marks(&live_set, 2000.0 + MARK_GC_EVERY + 1.0);
+        assert!(!exe.join("5").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

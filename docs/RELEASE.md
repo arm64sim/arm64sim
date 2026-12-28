@@ -5,10 +5,12 @@ Full releases are tagged `v<version>` (first: `v0.1.0`, 2026-11-11); pre-release
 `v<version>-pre<N>`. The repository and its releases are public (`x86sim/x86sim`).
 
 What a release is: one AppImage built by `.github/workflows/release.yml` from a tag, with its `.zsync` and
-`SHA256SUMS`. It carries Darling, the translator, mtlvk, the hub (x86sim serve) and the command-line tools, and our
-simulator-side binaries; nothing from Apple. The hub's Setup page (or `x86sim.AppImage aot setup ...`) checks the
-computer, makes Darling usable (no root in userns or nonroot mode, one password prompt in system mode), downloads the
-runtime from Apple, pre-translates it and creates the first device.
+`SHA256SUMS`. It carries Darling, the simulator translator (`libarm64jit`), `mtlvk`, the retail stack (`ikernel`,
+`fwprep`, `gpu-host` / `reims-vgpu` and guest drivers/daemons for retail iOS/iPadOS/macOS/watchOS/tvOS/HomeView),
+the hub (`x86sim serve`) and command-line tools, and our guest-side binaries; nothing from Apple. The hub's Setup
+page (or `x86sim.AppImage aot setup ...`) checks the computer, makes Darling usable (no root in userns or nonroot
+mode, one password prompt in system mode), downloads the runtime from Apple, pre-translates it and creates the first
+device.
 
 ## 1. What a fresh machine needs (developer setup)
 
@@ -18,8 +20,10 @@ runtime from Apple, pre-translates it and creates the first device.
 | Darling | `make darling-install`: ~26k ninja targets, installed to `darling-prefix/`, then `bin/darling` chowned root + setuid (`tools/debug/dinstall.sh`) | **yes**: setuid root | the install prefix is **compiled into** the binaries (`darling` execs `$PREFIX/bin/darlingserver`, darlingserver overlays `$PREFIX/libexec/darling`, mldr loads `$PREFIX/libexec/usr/lib/dyld`) |
 | arm64jit | `x86sim build arm64jit` (core `arm64jit.rs`): libarm64jit.so, a64hugecopy and host/arm64host (built with Darling's in-tree ld64 and Darling's own SDK) copied into the prefix | no | no |
 | mtlvk | `make mtlvk` (Rust, Vulkan through the loader) | no | needs the user's Vulkan driver at run time |
+| Retail stack | `make retail` (`build/retail.sh`: `ikernel` with dynarmic, `fwprep` in Go, `gpu-host` / `reims-vgpu` on `metal2vulkan`, pinned guest drivers/daemons from iDroid's release APK) | no | optional for simulators; bundled in AppImage |
 | Launcher | `cargo build --release` in tools/launcher (one program, x86sim: its hub `x86sim serve` has the page built in; the page: build/web.sh, committed) | no | no |
 | iOS runtime | `x86sim runtime fetch 24B8117`: Apple catalogue + gdmf, 8 GB download (curl, resumable), `ipsw fw aea` decrypt, the Apple Archive reader (core aar.rs), `7z x -snld`, symlink repair. ~45 GB free during, ~30 GB after | no | Apple content: per machine, never redistributed |
+| Retail firmware | `x86sim firmware fetch <model>` (e.g. `iPhone14,7`, `MacBookAir10,1`): IPSW range fetch from Apple's CDN, `fwprep install` into `runtimes/retail/`. 5–14 GB download, 12–30 GB prepared | no | Apple content: per machine, never redistributed |
 | Maps seed | the boot writes `runtimes/geo-seed` (geod's seed manifest; geod downloads Apple's resources itself) | no | nothing to ship |
 | AOT image | x86sim aot / Pre-translate page: built from the runtime, keyed by the translator's codegen version (read from libarm64jit.so's `g_build`, core/src/key.rs) | no | derived from Apple's code: local only |
 | First phone | `x86sim device create` / the hub's Add device; a fresh phone's first boot can stall once (the hub restarts it automatically) | no | |
@@ -40,12 +44,18 @@ usr/share/x86sim/
   darling/                     Darling installed with prefix /opt/x86sim/darling (DESTDIR), + libarm64jit.so,
                                a64hugecopy, arm64host
   bin/ipsw (MIT), bin/7zz + 7z (7-Zip, LGPL-2.1 + unRAR), bin/rcodesign (MPL-2.0: re-signs converted .ipa / device
-                               builds)
+                               builds), bin/ikernel + bin/fwprep (iDroid, GPL-3.0-or-later), bin/gpu/ (gpu-host,
+                               reims-vgpu-compile, libreims_vgpu.so, guest reims-graphics.bundle per platform:
+                               reims-vgpu GPL-2.0+/LGPL-3.0+), bin/guest/ + bin/guest-mac/ (iDroid guest daemons &
+                               iDroidAudio.driver, pinned from iDroid's release APK; ~16 MB total for retail)
   payload/linux/mtlvk/target/lavapipe/
-                               lavapipe for a device's GPU setting "cpu" (build/lavapipe.sh: Mesa 26.2.5 from source,
-                               sha256 pinned, LLVM 20 linked in; MIT + Apache-2.0 with LLVM exceptions, its LICENSE),
-                               with libdrm.so.2 and the Vulkan loader beside it. About 76 MiB unpacked, 18 MiB of the
-                               AppImage ([METAL.md](METAL.md#gpu-selection))
+                               lavapipe for a device's GPU setting "cpu" (build/lavapipe.sh: Mesa 26.2.8 from source,
+                               sha256 pinned, LLVM 23 from apt.llvm.org linked in; MIT + Apache-2.0 with LLVM
+                               exceptions, its LICENSE), with libdrm.so.2 and the Vulkan loader beside it. About 76
+                               MiB unpacked, 18 MiB of the AppImage ([METAL.md](METAL.md#gpu-selection))
+  payload/linux/mtlvk/target/vrooom/
+                               vrooom, the other CPU driver (build/vrooom.sh: a pinned commit of our fork; Apache-2.0,
+                               its LICENSE lists the crates linked in). About 16 MiB unpacked
   webinspector/                WebKit's Web Inspector frontend for `x86sim inspect` (build/webinspector.sh: the
                                WebInspectorUI files of Arch's webkit2gtk-4.1 2.54.3-1 package, sha256 pinned; BSD-2 + MIT,
                                its LICENSE); AppRun copies it to <app>/webinspector. 227 files, 6.3 MiB unpacked,
@@ -53,18 +63,21 @@ usr/share/x86sim/
   install-helper.sh            the privileged step (system mode)
   darling-userns.sh            the no-root Darling wrapper (userns mode)
   darling-nonroot.sh           the no-root, no-namespace Darling wrapper (nonroot mode)
-  licenses/                    Darling (GPL-3 / APSL parts), dynarmic (0BSD), metal2vulkan (GPL-2+/LGPL-3+), astcenc (Apache-2),
+  licenses/                    Darling (GPL-3 / APSL parts), dynarmic (0BSD), metal2vulkan (GPL-2+/LGPL-3+), iDroid
+                               (GPL-3.0-or-later), reims-vgpu (GPL-2+/LGPL-3+), SDL3 (Zlib), astcenc (Apache-2),
                                lzfse (BSD-3), omarchy-apple-dev (MIT), webinspector (BSD-2 + MIT), lavapipe (MIT +
-                               Apache-2.0 with LLVM exceptions), x86Sim's own (GPL-3); NOTICE lists them all
+                               Apache-2.0 with LLVM exceptions), vrooom (Apache-2.0), dsc-builder (APSL-2.0/GPL-3+),
+                               x86Sim's own (GPL-3); NOTICE lists them all
 ```
 
-The committed simulator-side binaries in `host/` (simfb, indigohid, simhid, simshim, simax, simnet, simaudio, metalhostd,
-iosurfaced, openurl and the others; iOS, tvOS, watchOS and visionOS builds) are **ours**, built on Linux from `host/`
-sources by `build/mac-build-*.sh` (clang, ld64.lld and the SDKs in `sdks/`; the scripts keep their names from when
-they ran on a Mac, see [LINUX-BUILD.md](LINUX-BUILD.md)). They link against Apple's SDK stubs but contain no Apple
-code. The release build does not rebuild them: it packs the committed files, so CI holds no Apple SDK. `appimage.sh`
-refuses to pack if it finds a dyld shared cache, a `.simruntime`, an SDK, GeoServicesData, a RuntimeRoot or a
-CoreSimulator Profiles tree.
+The committed guest-side binaries in `host/` (simfb, indigohid, simhid, simshim, simax, simnet, simaudio, metalhostd,
+iosurfaced, openurl and the others; iOS, tvOS, watchOS and visionOS simulator builds, plus `arm64-iphoneos` real-iOS
+builds for retail iPhones and iPads including `idroid-installd`) are **ours**, built on Linux from `host/` sources by
+`build/mac-build-*.sh` (clang, ld64.lld and the SDKs in `sdks/`; the scripts keep their names from when they ran on a
+Mac, see [LINUX-BUILD.md](LINUX-BUILD.md)). They link against Apple's SDK stubs but contain no Apple code. The release
+build does not rebuild them: it packs the committed files, so CI holds no Apple SDK. `appimage.sh` refuses to pack if
+it finds a dyld shared cache, a `.simruntime`, an SDK, GeoServicesData, a RuntimeRoot or a CoreSimulator Profiles
+tree.
 
 Up to v0.7.2 the AppImage lacked the Apple Account sign-in (now `x86sim account`; the hub's Settings > Apple Account
 has the same sign-in built in) and the dev toolchain's parts for Xcode projects, CocoaPods
@@ -72,12 +85,14 @@ has the same sign-in built in) and the dev toolchain's parts for Xcode projects,
 the `x86sim` program itself plus `tools/dev/` (its Swift, Ruby, JS and C# files, patches and pins). An install set up by
 a release that ran it from omarchy-apple-dev's scripts is brought over by `x86sim dev setup repair`.
 
-**Fetched or built on the user's machine, never shipped:** the iOS runtime (straight from Apple's CDN with the same
-request Xcode makes; each user downloads their own copy), the Metal binary extracted from it (by the boot, core boot/prep.rs),
-AOT images and JIT caches (derived from Apple's code), XCTest's frameworks, the device SDK and the iPhone Duo's 3D model
-(from the user's own Xcode.xip: `x86sim account download-xcode`, `x86sim dev setup sdk --xip`), the Metal toolchain
-(`x86sim dev setup metal`, only for compiling shaders from source), the OCR models (`~/.cache/x86sim/ocr`). Maps
-needs nothing shipped: the boot writes geod's seed manifest and geod downloads Apple's resources.
+**Fetched or built on the user's machine, never shipped:** the simulator runtimes (straight from Apple's CDN with the
+same request Xcode makes; each user downloads their own copy), retail device firmwares (`x86sim firmware fetch`,
+prepared into `runtimes/retail/`), the Metal binary extracted from a simulator runtime (by the boot, core
+boot/prep.rs), AOT images, retail saved translations (`retail-jc-*`) and JIT caches (derived from Apple's code),
+XCTest's frameworks, the device SDK and the iPhone Duo's 3D model (from the user's own Xcode.xip: `x86sim account
+download-xcode`, `x86sim dev setup sdk --xip`), the Metal toolchain (`x86sim dev setup metal`, only for compiling
+shaders from source), the OCR models (`~/.cache/x86sim/ocr`). Maps needs nothing shipped: the boot writes geod's seed
+manifest and geod downloads Apple's resources.
 
 **On disk after setup** (the AppImage mount is read-only and lives only while the AppImage runs, but phones outlive the
 launcher, so AppRun copies the payload out once per version; `X86SIM_REFRESH_PAYLOAD=1` copies it again over a damaged
@@ -188,7 +203,9 @@ it stays in the sidebar afterwards. The same steps from a terminal: `x86sim.AppI
   with the version that started them: the hub says which to restart, and `x86sim check` / `pool status` flag a phone
   started by another version (or whose payload is gone).
 - AOT images are already invalidated by the translator's codegen version (key.rs reads it from the installed
-  libarm64jit.so; `strip --strip-debug` keeps the symbol). Data-format migrations, when needed, go in AppRun keyed on
+  libarm64jit.so; `strip --strip-debug` keeps the symbol). The self-update reads the new version's out of its AppImage
+  and says when an iOS version has an image now but none that the new translator can use. Phones left running keep the
+  old image until the last of them stops. Data-format migrations, when needed, go in AppRun keyed on
   `setup.json`'s `done_version`.
 
 ### From the command line
@@ -201,6 +218,10 @@ for full releases only or `pre` to include pre-releases. An older release never 
 it, the command installs a newer release, prints its path and names any phones still running the old version.
 It leaves those phones running. Restart each with `x86sim restart NAME` when its work is done. A running
 `x86sim serve` also keeps the previous version until it is started again (`x86sim serve stop`, then `x86sim serve`).
+When the new version's translator can't use an iOS version's pre-translated image, the command also prints the
+`x86sim aot --device DEVICE update` that builds the new one. Run it before you start phones on the new version (in system
+mode once Setup has installed its Darling): until the image is there, every program in them is translated live at its
+first start, which is slow.
 
 | Exit | Meaning |
 | --- | --- |
@@ -212,8 +233,8 @@ It leaves those phones running. Restart each with `x86sim restart NAME` when its
 
 `--json` prints one object on stdout. `current`, `channel`, `latest` and `update_available` describe the check
 before installation. `latest` is null if there is no matching release and `update_available` is null if the check
-could not run or failed. `installed` is the new file's path, `restart_note` the reminder about running phones
-and `error` the failure message, each null when absent.
+could not run or failed. `installed` is the new file's path, `restart_note` the reminder about running phones,
+`image_note` the one about missing images and `error` the failure message, each null when absent.
 
 For a daily unattended update, put these two files in `~/.config/systemd/user/`. The service uses the stable
 link created at first launch in the default data directory, so a versioned AppImage can change names.
@@ -252,29 +273,30 @@ for the result and any phones to restart.
 - `build/release/deps-ubuntu.sh`: packages on Ubuntu 24.04 + clang 23 from apt.llvm.org (+ `/usr/include/asm` link:
   Darling's fseventsd includes `<linux/types.h>` without Debian's multiarch dir).
 - `build/release/build.sh`: Darling (prefix `/opt/x86sim/darling`, `DESTDIR`), arm64jit, arm64host, mtlvk, launcher,
-  lavapipe; reads the checkout only, writes `build/release/out` (gitignored). `CCACHE=1` uses ccache (hits only when the checkout
+  retail (`ikernel`, `fwprep`, `gpu-host` / `reims-vgpu`, guest helpers), lavapipe, vrooom, dscbuilder; reads the
+  checkout only, writes `build/release/out` (gitignored). `CCACHE=1` uses ccache (hits only when the checkout
   and OUT paths are the same as the cached build's: Darling's compile lines carry both). Reproducible Darling:
   `ZERO_AR_DATE=1` (ld64's N_OSO object timestamps) and `SOURCE_DATE_EPOCH` = Darling's commit time (`__DATE__`), so
   the same Darling source gives the same `DARLING_ID` and an update reinstalls Darling only when it changed.
-- `build/release/appimage.sh`: payload, Darling tree, pinned tools (ipsw, 7-Zip, rcodesign; sha256
-  checked), the Web Inspector frontend
+- `build/release/appimage.sh`: payload, Darling tree, retail stack (`bin/ikernel`, `fwprep`, `gpu/`, `guest/`,
+  `guest-mac/`), pinned tools (ipsw, 7-Zip, rcodesign; sha256 checked), the Web Inspector frontend
   (`build/webinspector.sh`: needs `zstd` and glib's `gresource`, in deps-ubuntu.sh), licenses, Apple-content check,
   appimagetool (continuous; prints its hash) → `x86sim-<version>-x86_64.AppImage` + `.zsync` + `SHA256SUMS`.
 - `build/release/docker-build.sh`: the same in an `ubuntu:24.04` container with the checkout mounted read-only (local
   check of the CI build).
 - `.github/workflows/build.yml` (reusable): builds only what changed. `build/release/ci.sh keys` gives each component
-  (Darling + arm64host, arm64jit, mtlvk, launcher, lavapipe) a cache key from the git objects of its inputs (its dirs, its
-  submodule's commit, the build scripts, files it compiles in); a component whose key is cached is restored
-  (`ci.sh stage`; Darling's setuid/sticky modes are reapplied, the cache's tar drops them), the others are built and
-  cached (`ci.sh collect`, which also keeps their submodules' licenses for appimage.sh). Free disk, the submodule
-  checkout (shallow, SSH URLs rewritten to HTTPS), the toolchain, ccache and cargo caches run only for what is built;
-  a run that only packs installs `deps-ubuntu.sh --pack`. A component that starts reading a new file outside its
-  inputs must be added in `ci.sh` (else a change there reuses a stale build); `KV` there drops every component cache.
-  The run summary lists built / cached. `ci.yml`: every push to main / PR, docs-only changes skipped; packs the
-  AppImage (zstd 9) on main and manual runs, on a PR only with the `appimage` label (adding it starts a run); a manual
-  run (`gh workflow run ci --ref <branch> [-f appimage=false] [-f fresh=true]`) can skip packing or rebuild everything.
-  `release.yml`: tag `v<version>` → GitHub release (marked latest), `v<version>-pre<N>` → pre-release (or a manual
-  run naming a tag); each with AppImage, zsync, SHA256SUMS.
+  (Darling + arm64host, arm64jit, mtlvk, launcher, retail, lavapipe, vrooom, dscbuilder) a cache key from the git
+  objects of its inputs (its dirs, its submodule's commit, the build scripts, files it compiles in); a component whose
+  key is cached is restored (`ci.sh stage`; Darling's setuid/sticky modes are reapplied, the cache's tar drops them),
+  the others are built and cached (`ci.sh collect`, which also keeps their submodules' licenses for appimage.sh). Free
+  disk, the submodule checkout (shallow, SSH URLs rewritten to HTTPS), the toolchain, ccache and cargo caches run only
+  for what is built; a run that only packs installs `deps-ubuntu.sh --pack`. A component that starts reading a new file
+  outside its inputs must be added in `ci.sh` (else a change there reuses a stale build); `KV` there drops every
+  component cache. The run summary lists built / cached. `ci.yml`: every push to main / PR, docs-only changes skipped;
+  packs the AppImage (zstd 9) on main and manual runs, on a PR only with the `appimage` label (adding it starts a run);
+  a manual run (`gh workflow run ci --ref <branch> [-f appimage=false] [-f fresh=true]`) can skip packing or rebuild
+  everything. `release.yml`: tag `v<version>` → GitHub release (marked latest), `v<version>-pre<N>` → pre-release (or a
+  manual run naming a tag); each with AppImage, zsync, SHA256SUMS.
 
 Build times, measured locally in November 2026 (Ryzen 7 9800X3D, `-j8`, a phone running alongside): Darling 26k targets
 ≈ 8.5 min wall, 50 CPU-min summed over jobs; arm64jit + arm64host < 1 min; mtlvk ≈ 1.5 min; launcher < 30 s; packing ≈ 1
@@ -293,11 +315,14 @@ Fedora 39+, Arch/derivatives; not Ubuntu 22.04 / Debian 12. The simulator-side b
 ## 7. Licensing of what is bundled
 
 Darling: GPL-3.0 with APSL-2.0 / BSD parts (Apple's open-source releases) — source is our public fork; the release
-notes should point at the exact submodule commits (GPL offer). dynarmic 0BSD, metal2vulkan GPL-2.0+/LGPL-3.0+ (dual),
-astc-encoder Apache-2.0, lzfse BSD-3, ipsw MIT, 7-Zip LGPL-2.1 + unRAR restriction (redistribution fine),
-Web Inspector frontend BSD-2 (WebKit's WebInspectorUI; bundled CodeMirror MIT, Esprima BSD-2, three.js MIT, CSS
-documentation MIT: licenses/webinspector-LICENSE). Only the frontend's files ship, none of WebKitGTK's LGPL libraries.
-Our own code: GPL-3.0-or-later (LICENSE); bundled components and their licenses in NOTICE.
+notes should point at the exact submodule commits (GPL offer). iDroid (`ikernel`, `fwprep`, `idroid-installd` and guest
+daemons) GPL-3.0-or-later, reims-vgpu GPL-2.0+/LGPL-3.0+ (dual), SDL3 Zlib, dynarmic 0BSD, metal2vulkan
+GPL-2.0+/LGPL-3.0+ (dual), lavapipe MIT + Apache-2.0 WITH LLVM-exception, vrooom Apache-2.0, x86sim-dsc-builder
+APSL-2.0 + GPL-3.0-or-later, astc-encoder Apache-2.0, lzfse BSD-3, ipsw MIT, 7-Zip LGPL-2.1 + unRAR restriction
+(redistribution fine), rcodesign MPL-2.0, Web Inspector frontend BSD-2 (WebKit's WebInspectorUI; bundled CodeMirror
+MIT, Esprima BSD-2, three.js MIT, CSS documentation MIT: licenses/webinspector-LICENSE). Only the frontend's files
+ship, none of WebKitGTK's LGPL libraries. Our own code: GPL-3.0-or-later (LICENSE); bundled components and their
+licenses in NOTICE.
 
 ## 8. How releases are set up
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`x86sim pool ksm --json`: the kernel's same-page merging, which pool devices opt in to",
+  "description": "`x86sim pool ksm --json`: the kernel's same-page merging, which simulator devices opt in to at boot",
   "properties": {
     "available": {
       "description": "/sys/kernel/mm/ksm exists",

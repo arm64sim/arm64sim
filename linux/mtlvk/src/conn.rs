@@ -1,4 +1,5 @@
 //! One metalhostd connection: object table and the VKMTL request handlers.
+use crate::hidden::{Paint, Window};
 use crate::proto::*;
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage, Library};
@@ -13,6 +14,7 @@ use metal2vulkan::pipeline::{
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
+use metal2vulkan::reflection::OpaqueShape;
 use metal2vulkan_runtime::{
     BlitCommandEncoder, Buffer, BufferLayout, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, DepthStencilState, Device, DispatchType,
     HostBytes, IndexBuffer, IndexClass, LoadAction, MemoryClass, NumberedSampler, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, Resource, ResourceUsage, SamplerState,
@@ -321,6 +323,17 @@ fn place(slice: u64, level: u64, origin: [u32; 3]) -> TexturePlace {
     TexturePlace { slice: slice as u32, level: level as u32, origin }
 }
 
+/// Whether `device` is an integrated GPU whose driver is Dozen (WSL 2: Vulkan on the host's Direct3D 12).
+fn on_integrated_dozen(device: &Device) -> bool {
+    let raw = device.raw();
+    let mut driver = ash::vk::PhysicalDeviceDriverProperties::default();
+    let mut props = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: a query of the device's own physical device (Vulkan 1.2 is in the runtime's floor).
+    unsafe { raw.instance.get_physical_device_properties2(raw.physical_device, &mut props) };
+    let integrated = props.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU;
+    driver.driver_id == ash::vk::DriverId::MESA_DOZEN && integrated
+}
+
 /// The device's name and the `registryID` mtlvk answers for it: Vulkan's vendor and device ids (the old runtime's
 /// `Device::name` / `registry_id`, which the new one does not keep).
 pub fn device_identity(device: &Device) -> (String, u64) {
@@ -445,8 +458,9 @@ struct Mirror {
     _map: Arc<Mapping>,
     ptr: usize,
     len: usize,
-    /// x86Sim: the bytes last copied to the GPU (MTLVK_MIRROR_CHANGED), which `to_host` compares the GPU copy
-    /// against. Empty until the first `to_gpu`.
+    /// x86Sim: what the GPU's copy holds of the host's bytes, as `to_gpu` gave them or `to_host` brought them back
+    /// (MTLVK_MIRROR_CHANGED): `to_host` keeps the words where the GPU's copy differs from it, `to_gpu` stores those
+    /// where the host's do. Empty until the first `to_gpu`.
     sent: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
@@ -464,6 +478,27 @@ impl Mirror {
         // The host pages are shared with guest processes that may write them while this runs: they are read once,
         // into `sent`, and the GPU gets that same copy, so the two agree byte for byte.
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if sent.len() == self.len {
+            // x86Sim (#733): after the first copy only the words the guest's CPU changed since the last one go to the
+            // GPU. A whole copy put the host's bytes back over what an earlier command buffer, still running or not
+            // yet copied back, had written into the GPU's copy: Core Image writes a 4:2:0 surface's two planes in two
+            // command buffers, and the first plane came back as it was before (Vision's optical flow, text and
+            // rectangles saw blank images on Dozen, where every shared buffer is a mirror).
+            let gpu = c.as_ptr() as usize;
+            let parts = if self.len >= MIRROR_PAR_MIN { *MIRROR_THREADS } else { 1 };
+            let per = self.len.div_ceil(parts).next_multiple_of(MIRROR_CHUNK);
+            std::thread::scope(|sc| {
+                for (k, s) in sent.chunks_mut(per).enumerate() {
+                    let (host, gpu) = (self.ptr + k * per, gpu + k * per);
+                    if parts <= 1 {
+                        to_gpu_range(host, s, gpu);
+                    } else {
+                        sc.spawn(move || to_gpu_range(host, s, gpu));
+                    }
+                }
+            });
+            return;
+        }
         sent.resize(self.len, 0);
         // In blocks that stay in the cache, so the second copy reads `sent` from there and not from memory.
         const BLOCK: usize = 64 << 10;
@@ -492,33 +527,96 @@ impl Mirror {
         };
         // SAFETY: the GPU buffer's `len` bytes; the host pages are written only through raw stores below.
         let gpu = unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, self.len) };
-        // x86Sim: a full-screen surface (the 1206x2622 iPhone screen: 12.7 MB) took ~3.4 ms on one core, at every
-        // frame, before the frame's completion could go out; the work is memory bound (read the GPU's copy and the
-        // snapshot, store what changed), so a large mirror is split across threads, at chunk boundaries.
-        let parts = if self.len >= MIRROR_PAR_MIN { *MIRROR_THREADS } else { 1 };
-        if parts <= 1 {
-            to_host_range(gpu, &mut sent, self.ptr);
-            return;
-        }
-        let per = self.len.div_ceil(parts).next_multiple_of(MIRROR_CHUNK);
-        std::thread::scope(|sc| {
-            for (k, (g, s)) in gpu.chunks(per).zip(sent.chunks_mut(per)).enumerate() {
-                let host = self.ptr + k * per;
-                sc.spawn(move || to_host_range(g, s, host));
-            }
-        });
+        // x86Sim: on this thread alone. An iPhone's screen comes through here at every frame, 12.7 MB, and the work is
+        // bound by memory: it takes 1.9 ms of processor time, where four threads going word by word took 4.7 and were
+        // 0.1 ms sooner done.
+        to_host_range(gpu, &mut sent, self.ptr);
     }
 }
 
-/// x86Sim: mirrors of at least this many bytes are copied back on several threads (`MTLVK_MIRROR_THREADS`, default 4)
+/// x86Sim: mirrors of at least this many bytes are looked through on several threads before a command buffer
+/// (`MTLVK_MIRROR_THREADS`, default 4)
 const MIRROR_PAR_MIN: usize = 2 << 20;
 static MIRROR_THREADS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     std::env::var("MTLVK_MIRROR_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16)
 });
 
+/// `Mirror::to_gpu` after its first copy, for one range: `host` the bytes' address in the host mapping, `sent` the
+/// snapshot of what the GPU's copy holds (as given, or as copied back), `gpu` their address in the GPU's copy. Each
+/// chunk of host bytes is read once; the 4-byte words that differ from the snapshot are stored in both, the others
+/// left as the GPU's copy has them.
+fn to_gpu_range(host: usize, sent: &mut [u8], gpu: usize) {
+    let (host, gpu) = (host as *const u8, gpu as *mut u8);
+    let mut chunk = [0u8; MIRROR_CHUNK];
+    let mut at = 0;
+    while at < sent.len() {
+        let end = (at + MIRROR_CHUNK).min(sent.len());
+        let h = &mut chunk[..end - at];
+        // SAFETY: `at..end` lies inside this range of the host mapping.
+        unsafe { std::ptr::copy_nonoverlapping(host.add(at), h.as_mut_ptr(), h.len()) };
+        let s = &mut sent[at..end];
+        if *h != *s {
+            let mut i = 0;
+            while i + 4 <= h.len() {
+                if h[i..i + 4] != s[i..i + 4] {
+                    // SAFETY: `at + i..at + i + 4` lies inside this range of the GPU's copy.
+                    unsafe { std::ptr::copy_nonoverlapping(h.as_ptr().add(i), gpu.add(at + i), 4) };
+                }
+                i += 4;
+            }
+            for j in i..h.len() {
+                if h[j] != s[j] {
+                    // SAFETY: `at + j` lies inside this range of the GPU's copy.
+                    unsafe { *gpu.add(at + j) = h[j] };
+                }
+            }
+            s.copy_from_slice(h);
+        }
+        at = end;
+    }
+}
+
 /// `Mirror::to_host` for one range: `gpu` the GPU's copy, `sent` the snapshot of the same bytes, `host` their address
 /// in the host mapping. Only the chunks that changed, and within them only the changed 4-byte words, are stored.
 fn to_host_range(gpu: &[u8], sent: &mut [u8], host: usize) {
+    #[cfg(target_arch = "x86_64")]
+    let whole = if is_x86_feature_detected!("avx2") { gpu.len() & !(MIRROR_CHUNK - 1) } else { 0 };
+    // (arm64: NEON has no masked store)
+    #[cfg(not(target_arch = "x86_64"))]
+    let whole = 0;
+    // SAFETY: the CPU has AVX2, or `whole` is 0; the three ranges are at least `whole` bytes long.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        to_host_avx2(&gpu[..whole], &mut sent[..whole], host)
+    };
+    to_host_words(&gpu[whole..], &mut sent[whole..], host + whole);
+}
+
+/// `to_host_range` for whole chunks: a masked store writes the words that changed and leaves the others' memory alone.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn to_host_avx2(gpu: &[u8], sent: &mut [u8], host: usize) {
+    use std::arch::x86_64::*;
+    let (gpu, sent, host, len) = (gpu.as_ptr(), sent.as_mut_ptr(), host as *mut u8, gpu.len());
+    let ones = _mm256_set1_epi32(-1);
+    for at in (0..len).step_by(MIRROR_CHUNK) {
+        // SAFETY: `at..at + MIRROR_CHUNK` lies inside all three ranges; unaligned loads and stores.
+        unsafe {
+            let halves = [at, at + 32].map(|p| {
+                let g = _mm256_loadu_si256(gpu.add(p).cast());
+                (p, g, _mm256_cmpeq_epi32(g, _mm256_loadu_si256(sent.add(p).cast())))
+            });
+            if _mm256_movemask_epi8(_mm256_and_si256(halves[0].2, halves[1].2)) != -1 {
+                for (p, g, same) in halves {
+                    _mm256_maskstore_epi32(host.add(p).cast(), _mm256_xor_si256(same, ones), g);
+                    _mm256_storeu_si256(sent.add(p).cast(), g);
+                }
+            }
+        }
+    }
+}
+
+fn to_host_words(gpu: &[u8], sent: &mut [u8], host: usize) {
     let host = host as *mut u8;
     let mut at = 0;
     while at < gpu.len() {
@@ -676,6 +774,15 @@ pub struct State {
     /// render pipeline can be written to var/metal/failed/ and replayed with the metal2vulkan CLI.
     lib_bytes: HashMap<u64, Vec<u8>>,
     func_src: HashMap<u64, (u64, String)>,
+    /// The render pipelines that only paint opaque triangles they place by a matrix (`crate::hidden`).
+    shapes: HashMap<u64, OpaqueShape>,
+    /// The buffers the GPU may have written: what they hold when a command buffer runs is not known at its commit.
+    gpu_written: RefCell<std::collections::HashSet<u64>>,
+    /// A function wrote through an address: that buffer may be any.
+    gpu_writes_anywhere: Cell<bool>,
+    /// The buffer slots the pipeline state last set may write, a bit each: of its vertex function, its fragment
+    /// function, or its kernel (the stages of `BOUND`).
+    writable: Cell<[u32; 3]>,
     /// x86Sim: VRAM render targets (default; MTLVK_VRAM_TARGETS=0 turns them off). A render-target texture over an IOSurface's host pages
     /// is drawn through a device-local texture (`proxies`: texture id -> the host texture), and the texels its
     /// command buffer wrote are copied to the host pages once, at the end of that command buffer. Drawing straight
@@ -683,6 +790,11 @@ pub struct State {
     /// Textures over the same surface pages (`buf_keys`: buffer -> memfd dev/inode/offset) share one VRAM texture;
     /// views of a proxied texture count as it (`proxy_views`).
     vram_targets: bool,
+    /// Dozen on an integrated GPU: the copy back runs as the runtime's own kernel. Intel's Direct3D 12 driver takes 1.8 ms
+    /// of GPU time to copy an iPhone's screen from its texture into a buffer, the kernel 0.4 ms (Core Ultra 7 155U, WSL 2).
+    /// Not on a discrete GPU, where that buffer is across the PCIe bus: the kernel takes about 400 ms there (GeForce RTX
+    /// 5070 Ti Laptop, WSL 2), every present waits behind the last and the screen stands still.
+    kernel_copies: bool,
     proxies: HashMap<u64, Proxy>,
     /// the set-1 index each texture object holds (given back at OBJ_DEL and when the connection ends)
     idx: HashMap<u64, (IndexClass, u32)>,
@@ -944,6 +1056,7 @@ impl State {
         if vram_targets {
             eprintln!("mtlvk: render targets over IOSurfaces are drawn in VRAM (MTLVK_VRAM_TARGETS)");
         }
+        let kernel_copies = on_integrated_dozen(&device);
         Ok(State {
             device,
             objs: HashMap::new(),
@@ -960,7 +1073,12 @@ impl State {
             log: std::env::var_os("MTLVK_LOG").is_some(),
             lib_bytes: HashMap::new(),
             func_src: HashMap::new(),
+            shapes: HashMap::new(),
+            gpu_written: Default::default(),
+            gpu_writes_anywhere: Cell::new(false),
+            writable: Cell::new([0; 3]),
             vram_targets,
+            kernel_copies,
             proxies: HashMap::new(),
             idx: HashMap::new(),
             sampler_keys: HashMap::new(),
@@ -1149,6 +1267,8 @@ impl State {
                 // x86Sim Speed 7: these were never dropped (a released library kept its bytes for good)
                 self.lib_bytes.remove(&id);
                 self.func_src.remove(&id);
+                self.shapes.remove(&id);
+                self.gpu_written.borrow_mut().remove(&id);
                 self.kinds.remove(&id);
                 let mut held = self.idx.remove(&id);
                 if let Some(k) = self.proxy_keys.remove(&id) {
@@ -1454,7 +1574,7 @@ impl State {
                 // block as for an address import. Such a block has no `contents` (only debug logs read it here).
                 let keep = map.clone();
                 this.device
-                    .import_dma_buf(dfd, map_len as u64, Some(Box::new(move || drop(keep))))
+                    .import_dma_buf((dfd, map_len as u64), map_len as u64, Some(Box::new(move || drop(keep))))
                     .and_then(|(block, _)| this.device.new_buffer(block.id, delta, length.max(1), None))
                     .map_err(|e| format!("import_dma_buf: {e}"))
             };
@@ -1923,6 +2043,10 @@ impl State {
                 if fetch { " framebuffer fetch" } else { "" }
             );
         }
+        // a function that does not decode has failed above; a shape not told only keeps its draws
+        if let Ok(Some(shape)) = desc.opaque_shape(&metal2vulkan::Budget::standard()) {
+            self.shapes.insert(id, shape);
+        }
         finish_later(Finish::Render(p.clone()));
         self.objs.insert(id, Obj::Rps(p));
         Ok(())
@@ -2056,6 +2180,8 @@ impl State {
         let mut dumps: Vec<(String, Buffer)> = Vec::new();
         let mut npass = 0u32;
         let mut sum = crate::hang::Summary::default();
+        // of the pass being encoded: which of its draws nobody sees, and the number of the next
+        let (mut hidden, mut draw): (Vec<bool>, usize) = (Vec::new(), 0);
         for _ in 0..count {
             let (kind, size) = (r.u32(), r.u32());
             let body = r.bytes(size as usize);
@@ -2115,6 +2241,7 @@ impl State {
                 }
                 C_RENDER_PASS => {
                     enc.end()?;
+                    (hidden, draw) = (self.hidden_draws(body, Rd { ..*r }), 0);
                     let pass = self.pass(&mut c)?;
                     let resolves = pass.color_attachments.iter().any(|a| a.resolve_texture.is_some());
                     let wanted =
@@ -2153,6 +2280,12 @@ impl State {
                     let Enc::Render(re) = &mut enc else {
                         return Err(format!("render command {kind} outside a render encoder"));
                     };
+                    if matches!(kind, C_RE_DRAW | C_RE_DRAW_INDEXED | C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT) {
+                        draw += 1;
+                        if hidden.get(draw - 1) == Some(&true) {
+                            continue;
+                        }
+                    }
                     self.render_command(re, kind, &mut c).map_err(|e| format!("render command {kind}: {e}"))?;
                 }
                 C_SIGNAL | C_WAIT => {
@@ -2192,7 +2325,9 @@ impl State {
                     copied_back.push(p.buf_id);
                     let (w, h) = (v.descriptor().width, v.descriptor().height);
                     let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
-                    r = r.and(be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back")));
+                    let (at, size) = (place(0, 0, [0; 3]), [w, h, 1]);
+                    let copy = if self.kernel_copies { be.copy_texels_to_buffer(v, at, size, &p.buf, layout) } else { be.copy_from_texture_to_buffer(v, at, size, &p.buf, layout) };
+                    r = r.and(copy.map_err(err("copy back")));
                 }
             }
             be.end_encoding();
@@ -2493,6 +2628,7 @@ impl State {
         match kind {
             C_COPY_BB => {
                 let (s, so, d, dof, n) = (c.u64(), c.u64(), c.u64(), c.u64(), c.u64());
+                self.gpu_written.borrow_mut().insert(d);
                 enc.copy_from_buffer_to_buffer(self.buf(s)?, so, self.buf(d)?, dof, n).map_err(err("copy buffer"))?;
             }
             C_COPY_BT => {
@@ -2514,6 +2650,7 @@ impl State {
                 let origin = origin3(c.u64(), c.u64(), c.u64());
                 let size = origin3(c.u64(), c.u64(), c.u64());
                 let (d, dof, bpr, bpi) = (c.u64(), c.u64(), c.u64(), c.u64());
+                self.gpu_written.borrow_mut().insert(d);
                 let layout = BufferLayout { offset: dof, bytes_per_row: bpr, bytes_per_image: bpi };
                 enc.copy_from_texture_to_buffer(self.tex(s)?, place(slice, level, origin), size, self.buf(d)?, layout).map_err(err("copy texture to buffer"))?;
             }
@@ -2533,6 +2670,7 @@ impl State {
             }
             C_FILL => {
                 let (b, start, len, v) = (c.u64(), c.u64(), c.u64(), c.u32());
+                self.gpu_written.borrow_mut().insert(b);
                 enc.fill_buffer(self.buf(b)?, start..start + len, v as u8).map_err(err("fill"))?;
             }
             _ => {
@@ -2554,11 +2692,14 @@ impl State {
                 let failed = matches!(self.objs.get(&id), Some(Obj::PsoFailed));
                 self.skip_draws.set(failed);
                 if !failed {
-                    enc.set_compute_pipeline_state(self.pso(id)?).map_err(e)?;
+                    let pso = self.pso(id)?;
+                    self.writable.set([0, 0, pso.buffer_masks().1]);
+                    enc.set_compute_pipeline_state(pso).map_err(e)?;
                 }
             }
             C_CS_BUFFER => {
                 let (b, off, index) = (c.u64(), c.u64(), c.u32());
+                BOUND.with(|m| m.borrow_mut().insert((2, index), (b, off)));
                 let b = if b == 0 { None } else { Some(self.buf(b)?) };
                 enc.set_buffer(b, off, index).map_err(e)?;
             }
@@ -2605,6 +2746,7 @@ impl State {
                 enc.set_threadgroup_memory_length(len, index).map_err(e)?;
             }
             C_CS_DISPATCH => {
+                self.note_writes();
                 let (k, _) = (c.u32(), c.u32());
                 let grid = origin3(c.u64(), c.u64(), c.u64());
                 let group = origin3(c.u64(), c.u64(), c.u64());
@@ -2613,6 +2755,7 @@ impl State {
                 }
             }
             C_CS_DISPATCH_INDIRECT => {
+                self.note_writes();
                 let (ib, off) = (c.u64(), c.u64());
                 let group = origin3(c.u64(), c.u64(), c.u64());
                 if !self.skip_draws.get() {
@@ -2694,7 +2837,10 @@ impl State {
                 }
                 self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
                 if !failed {
-                    enc.set_render_pipeline_state(self.rps(id)?).map_err(e)?;
+                    let rps = self.rps(id)?;
+                    let (vertex, fragment) = rps.writable_buffer_masks();
+                    self.writable.set([vertex, fragment, 0]);
+                    enc.set_render_pipeline_state(rps).map_err(e)?;
                 }
             }
             C_RE_BUFFER => {
@@ -2809,6 +2955,7 @@ impl State {
                 enc.set_depth_stencil_state(s).map_err(e)?;
             }
             C_RE_DRAW => {
+                self.note_writes();
                 let (p, start, count, inst, base) = (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
                 if KNOBS.log_passes {
                     eprintln!("mtlvk:   draw {count} vertices x{inst}{}", if self.skip_draws.get() { " skipped" } else { "" });
@@ -2831,6 +2978,7 @@ impl State {
                 }
             }
             C_RE_DRAW_INDEXED => {
+                self.note_writes();
                 let (p, count, it, inst) = (c.u32(), c.u32(), c.u32(), c.u32());
                 if KNOBS.log_passes {
                     eprintln!("mtlvk:   draw indexed {count} x{inst}{}", if self.skip_draws.get() { " skipped" } else { "" });
@@ -2844,6 +2992,7 @@ impl State {
                 }
             }
             C_RE_DRAW_INDIRECT => {
+                self.note_writes();
                 let (p, _pad, ib, off) = (c.u32(), c.u32(), c.u64(), c.u64());
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
@@ -2851,6 +3000,7 @@ impl State {
                 }
             }
             C_RE_DRAW_INDEXED_INDIRECT => {
+                self.note_writes();
                 let (p, it, xb, xoff, ib, off) = (c.u32(), c.u32(), c.u64(), c.u64(), c.u64(), c.u64());
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
@@ -2868,6 +3018,153 @@ impl State {
             _ => return Err(format!("unknown render command {kind}")),
         }
         Ok(())
+    }
+
+    /// Notes the buffers the draw or dispatch about to be encoded may write (`gpu_written`).
+    fn note_writes(&self) {
+        let writable = self.writable.get();
+        if writable.contains(&u32::MAX) {
+            self.gpu_writes_anywhere.set(true);
+        }
+        if writable != [0; 3] {
+            let slots = |(stage, index): (u32, u32)| writable.get(stage as usize).and_then(|w| w.checked_shr(index)).is_some_and(|w| w & 1 != 0);
+            BOUND.with(|m| self.gpu_written.borrow_mut().extend(m.borrow().iter().filter(|(k, _)| slots(**k)).map(|(_, b)| b.0)));
+        }
+    }
+
+    /// `len` bytes from byte `at` of what is bound as `b`, as they are at the commit; `None` where the GPU may change
+    /// them before the draw.
+    fn bound_bytes<'a>(&'a self, b: Bound<'a>, at: u64, len: u64) -> Option<&'a [u8]> {
+        let (id, offset) = match b {
+            Bound::Bytes(b) => return b.get(usize::try_from(at).ok()?..),
+            Bound::Buffer(id, offset) => (id, offset),
+        };
+        if self.gpu_writes_anywhere.get() || self.gpu_written.borrow().contains(&id) {
+            return None;
+        }
+        let (start, whole) = match (self.mirrors.get(&id), self.objs.get(&id)) {
+            (Some(m), _) => (m.ptr as *const u8, m.len as u64),
+            (None, Some(Obj::Buf(b))) => (b.contents()?.as_ptr().cast_const().cast(), b.length()),
+            _ => return None,
+        };
+        let at = offset.checked_add(at).filter(|&at| at < whole)?;
+        // SAFETY: inside the live mapping; Metal leaves a buffer a committed command buffer reads alone, and one the guest
+        // writes all the same gives other numbers, which `hidden` checks as any.
+        Some(unsafe { std::slice::from_raw_parts(start.add(at as usize), len.min(whole - at) as usize) })
+    }
+
+    /// Which of the draws of the pass `body` opens nobody will see (`crate::hidden`), from the commands `r` goes on
+    /// with; none where the pass has more than one plain colour attachment, or a function of it writes memory.
+    fn hidden_draws(&self, body: &[u8], mut r: Rd) -> Vec<bool> {
+        let mut c = Rd::new(body);
+        let mut attachments = (0..MAX_COLOR + 2).map(|_| {
+            let (t, level) = (c.u64(), c.u32());
+            c.bytes(5 * 4 + 4 * 8);
+            let resolve = c.u64();
+            c.bytes(2 * 4);
+            (t, level, resolve)
+        });
+        let (target, level, resolve) = attachments.next().unwrap_or_default();
+        let others = attachments.any(|(t, ..)| t != 0);
+        let [width, height, layers, samples] = [c.u64(), c.u64(), c.u64(), c.u64()];
+        let Some(Obj::Tex(t)) = self.objs.get(&target) else { return Vec::new() };
+        let d = *t.descriptor();
+        let size = [d.width, d.height].map(|v| (v >> level).max(1));
+        let whole = [width, height].iter().zip(size).all(|(&v, s)| v == 0 || v == u64::from(s));
+        if others || resolve != 0 || !whole || layers > 1 || samples > 1 || d.sample_count > 1 {
+            return Vec::new();
+        }
+        let root = |t: u64| *self.proxy_views.get(&t).unwrap_or(&t);
+        // a texture that may show the target: itself, a view of it, or another of its size over the same memory
+        let shows = |t: u64| {
+            let same = |x: &Texture| (x.descriptor().width, x.descriptor().height) == (d.width, d.height);
+            root(t) == root(target) || matches!(self.objs.get(&t), Some(Obj::Tex(x)) if same(x))
+        };
+        let (mut shape, mut window, mut plain) = (None, Some(Window::whole(size)), [true; 2]);
+        let mut buffers: HashMap<u32, Bound> = HashMap::new();
+        let mut reads: std::collections::HashSet<(u32, u32)> = Default::default();
+        let mut paints = Vec::new();
+        loop {
+            let (kind, size) = (r.u32(), r.u32());
+            let mut c = Rd::new(r.bytes(size as usize));
+            match kind {
+                _ if r.short => return Vec::new(),
+                C_RE_END => break,
+                C_RE_PIPELINE => {
+                    let id = c.u64();
+                    if self.rps(id).is_ok_and(|p| p.writes_memory()) {
+                        return Vec::new();
+                    }
+                    shape = self.shapes.get(&id);
+                }
+                C_RE_BUFFER => {
+                    let (b, offset, stage, index) = (c.u64(), c.u64(), c.u32(), c.u32());
+                    if stage == 0 {
+                        buffers.insert(index, Bound::Buffer(b, offset));
+                    }
+                }
+                C_RE_BUFFER_OFFSET => {
+                    let (offset, stage, index) = (c.u64(), c.u32(), c.u32());
+                    if let (0, Some(Bound::Buffer(_, o))) = (stage, buffers.get_mut(&index)) {
+                        *o = offset;
+                    }
+                }
+                C_RE_BYTES => {
+                    let (stage, index, len, _) = (c.u32(), c.u32(), c.u32(), c.u32());
+                    if stage == 0 {
+                        buffers.insert(index, Bound::Bytes(c.bytes(len as usize)));
+                    }
+                }
+                C_RE_TEXTURE => {
+                    let (t, stage, index) = (c.u64(), c.u32(), c.u32());
+                    if shows(t) {
+                        reads.insert((stage, index));
+                    } else {
+                        reads.remove(&(stage, index));
+                    }
+                }
+                C_RE_USE => {
+                    let (id, _, texture) = (c.u64(), c.u32(), c.u32());
+                    if texture != 0 && shows(id) {
+                        return Vec::new();
+                    }
+                }
+                C_RE_VIEWPORT => {
+                    let v = viewport(&mut c);
+                    window = window.map(|w| Window { viewport: [v.origin_x, v.origin_y, v.width, v.height], ..w });
+                }
+                C_RE_SCISSOR => {
+                    let scissor = [c.u64(), c.u64(), c.u64(), c.u64()];
+                    window = window.map(|w| Window { scissor, ..w });
+                }
+                C_RE_VIEWPORTS | C_RE_SCISSORS => window = None,
+                C_RE_CULL => plain[0] = c.u32() == CullMode::None as u32,
+                C_RE_FILL => plain[1] = c.u32() == TriangleFillMode::Fill as u32,
+                C_RE_DRAW => paints.push(Paint::unknown(!reads.is_empty())),
+                C_RE_DRAW_INDEXED => {
+                    let (p, count, it, instances) = (c.u32(), c.u32(), c.u32(), c.u32());
+                    let (ib, offset, base) = (c.u64(), c.u64(), c.i32());
+                    let quad = (p, count, instances, base, plain) == (PrimitiveType::Triangle as u32, 6, 1, 0, [true; 2]);
+                    let paint = shape.zip(window).filter(|_| quad).and_then(|(s, w): (&OpaqueShape, Window)| {
+                        let wide = it == IndexType::UInt32 as u32;
+                        let indices = self.bound_bytes(Bound::Buffer(ib, offset), 0, if wide { 24 } else { 12 })?;
+                        let mut triangles = [0; 6];
+                        for (i, b) in triangles.iter_mut().zip(indices.chunks_exact(if wide { 4 } else { 2 })) {
+                            *i = b.iter().rev().fold(0, |v, &b| v << 8 | u32::from(b));
+                        }
+                        let last = u64::from(*triangles.iter().max()?);
+                        let vertices = self.bound_bytes(*buffers.get(&s.vertices)?, 0, last * u64::from(s.stride) + u64::from(s.offset) + 16)?;
+                        let matrix = self.bound_bytes(*buffers.get(&s.matrix)?, 0, s.matrix_offset.checked_add(64)?)?;
+                        crate::hidden::rectangle(s, matrix, vertices, triangles, &w)
+                    });
+                    paints.push(paint.unwrap_or(Paint::unknown(!reads.is_empty())));
+                }
+                C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => paints.push(Paint::unknown(!reads.is_empty())),
+                C_RE_SAMPLER | C_RE_WINDING | C_RE_DEPTH_BIAS | C_RE_STENCIL_REF | C_RE_BLEND_COLOR | C_RE_DSS | C_RE_DEPTH_CLIP => {}
+                _ => return Vec::new(),
+            }
+        }
+        crate::hidden::hidden(&paints, size[1])
     }
 
     fn pass(&self, c: &mut Rd) -> Res<RenderPassDescriptor> {
@@ -2934,6 +3231,14 @@ impl State {
         pass.default_raster_sample_count = samples as u32;
         Ok(pass)
     }
+}
+
+/// What a pass has bound at a buffer index of its vertex stage.
+#[derive(Clone, Copy)]
+enum Bound<'a> {
+    /// a buffer, from an offset
+    Buffer(u64, u64),
+    Bytes(&'a [u8]),
 }
 
 /// One attachment record of C_RENDER_PASS, its actions still raw (only an attachment with a texture reads them).
@@ -3550,6 +3855,7 @@ pub fn selftest(device: &Device) -> Res<()> {
         println!("IOSurface sampled texture refresh ok");
     }
     selftest_mirror_merge(device)?;
+    selftest_mirror_overlap(device)?;
     selftest_shared_samplers(device, &mut s)
 }
 
@@ -3632,6 +3938,103 @@ fn selftest_mirror_merge(device: &Device) -> Res<()> {
     let lost_cpu = if *MIRROR_CHANGED { lost_cpu } else { 0 };
     if status != 4 || lost_gpu + lost_cpu + other != 0 {
         return Err(format!("mirror merge: status {status}, {lost_gpu} GPU bytes and {lost_cpu} CPU bytes lost, {other} others changed"));
+    }
+    Ok(())
+}
+
+/// x86Sim (#733): two command buffers that write one mirror, the second committed after the first's GPU write and
+/// before its copy back (it waits on an event the test signals last), both bring their bytes back: the second's copy
+/// to the GPU stores only what the CPU changed and leaves the first's write in the GPU's copy.
+fn selftest_mirror_overlap(device: &Device) -> Res<()> {
+    const LEN: usize = 8192;
+    const A: (usize, usize) = (1024, 2048);
+    const B: (usize, usize) = (5120, 6144);
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
+    let tx = Mutex::new(tx);
+    let mut s = State::new(
+        device.clone(),
+        Arc::new(move |op, _, p| {
+            let _ = tx.lock().unwrap().send((op, p));
+        }),
+    )?;
+    s.no_import = true;
+    s.handle(HELLO, &[], None);
+    // SAFETY: plain syscalls; the mapping is unmapped below.
+    let memfd = unsafe { libc::memfd_create(c"overlap".as_ptr(), 0) };
+    unsafe { libc::ftruncate(memfd, LEN as i64) };
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), LEN, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
+    let host = |i: usize| unsafe { std::ptr::read_volatile(base.add(i)) };
+    (0..LEN).for_each(|i| unsafe { std::ptr::write_volatile(base.add(i), 0x11) });
+    let mut w = Wr::default();
+    w.u64(0x311).u64(LEN as u64).u64(0).u64(0).u32(1).u32(1);
+    // SAFETY: a dup of the memfd, owned by the handler.
+    let rep = s.handle(BUF_NEW, &w.0, Some(unsafe { OwnedFd::from_raw_fd(libc::dup(memfd)) })).unwrap();
+    if Rd::new(&rep).i32() != 0 || !s.mirrors.contains_key(&0x311) {
+        return Err("mirror overlap: BUF_NEW did not make a mirror".into());
+    }
+    let mut w = Wr::default();
+    w.u64(0x312);
+    s.handle(QUEUE_NEW, &w.0, None);
+    for e in [0x313u64, 0x314] {
+        let mut w = Wr::default();
+        w.u64(e).u32(1).u32(0);
+        s.handle(EVENT_NEW, &w.0, None);
+    }
+    let fill = |cmds: &mut Wr, (a, b): (usize, usize), v: u32| {
+        let mut f = Wr::default();
+        f.u64(0x311).u64(a as u64).u64((b - a) as u64).u32(v);
+        cmds.u32(C_FILL).u32(f.0.len() as u32).bytes(&f.0);
+    };
+    let event = |cmds: &mut Wr, kind: u32, e: u64| {
+        let mut ev = Wr::default();
+        ev.u64(e).u64(1);
+        cmds.u32(kind).u32(ev.0.len() as u32).bytes(&ev.0);
+    };
+    // the first: fill A, say so (0x314), wait for the test (0x313)
+    let mut cmds = Wr::default();
+    fill(&mut cmds, A, 0xAAAA_AAAA);
+    event(&mut cmds, C_SIGNAL, 0x314);
+    event(&mut cmds, C_WAIT, 0x313);
+    let mut w = Wr::default();
+    w.u64(0x312).u64(0x315).u32(3).u32(0).bytes(&cmds.0);
+    s.handle(CB_COMMIT, &w.0, None);
+    let t0 = std::time::Instant::now();
+    loop {
+        let mut w = Wr::default();
+        w.u64(0x314);
+        if u64::from_le_bytes(s.handle(EVENT_GET, &w.0, None).unwrap()[..8].try_into().unwrap()) == 1 {
+            break;
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(20) {
+            return Err("mirror overlap: the first command buffer's fill never ran".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // the second: fill B, committed while the first holds A in the GPU's copy only
+    let mut cmds = Wr::default();
+    fill(&mut cmds, B, 0xBBBB_BBBB);
+    let mut w = Wr::default();
+    w.u64(0x312).u64(0x316).u32(1).u32(0).bytes(&cmds.0);
+    s.handle(CB_COMMIT, &w.0, None);
+    let mut w = Wr::default();
+    w.u64(0x313).u64(1);
+    s.handle(EVENT_SET, &w.0, None);
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(20)).map_err(err("mirror overlap completion"))?;
+        let mut r = Rd::new(&p);
+        statuses.push((r.u64(), r.u32()).1);
+    }
+    let lost = |(a, b): (usize, usize), v: u8| (a..b).filter(|&i| host(i) != v).count();
+    let (lost_a, lost_b) = (lost(A, 0xAA), lost(B, 0xBB));
+    let other = (0..LEN).filter(|&i| !(A.0..A.1).contains(&i) && !(B.0..B.1).contains(&i) && host(i) != 0x11).count();
+    unsafe {
+        libc::munmap(base.cast(), LEN);
+        libc::close(memfd);
+    }
+    println!("mirror overlap: statuses {statuses:?}, first's bytes lost {lost_a}, second's lost {lost_b}, others changed {other}");
+    if statuses.iter().any(|&st| st != 4) || lost_a + lost_b + other != 0 {
+        return Err(format!("mirror overlap: statuses {statuses:?}, {lost_a} of the first's and {lost_b} of the second's bytes lost, {other} others changed"));
     }
     Ok(())
 }
@@ -4108,6 +4511,41 @@ fn selftest_reach(device: &Device, metallib: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both forms of the copy back store the words the GPU changed, and none that only the guest's CPU did.
+    #[test]
+    fn copy_back_leaves_the_cpus_words() {
+        let mut x = 88172645463325252u64;
+        let mut rnd = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n.max(1) as u64) as usize
+        };
+        for _ in 0..5000 {
+            let (len, off) = (rnd(400), rnd(9));
+            let was: Vec<u8> = (0..off + len).map(|_| rnd(256) as u8).collect();
+            let (mut gpu, mut host) = (was.clone(), was.clone());
+            for _ in 0..rnd(12).min(len) {
+                gpu[off + rnd(len)] = rnd(256) as u8;
+                host[off + rnd(len)] = rnd(256) as u8;
+            }
+            let mut want = host.clone();
+            for w in (0..len).step_by(4) {
+                let w = off + w..off + (w + 4).min(len);
+                if w.len() == 4 && gpu[w.clone()] != was[w.clone()] {
+                    want[w.clone()].copy_from_slice(&gpu[w]);
+                } else if w.len() < 4 {
+                    w.filter(|&i| gpu[i] != was[i]).for_each(|i| want[i] = gpu[i]);
+                }
+            }
+            for f in [to_host_range, to_host_words] {
+                let (mut h, mut s) = (host.clone(), was.clone());
+                f(&gpu[off..], &mut s[off..], h.as_mut_ptr() as usize + off);
+                assert!(h == want && s[off..] == gpu[off..]);
+            }
+        }
+    }
 
     /// VKMTL_CPS_NEW's stage input block as metalhostd writes it (vk_put_stage_input): the check
     /// p27-pipeline-layout-descriptors' two floats per thread in x, plus a dynamic-stride layout and an indexed step.

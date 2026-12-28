@@ -1,12 +1,13 @@
 ---
 name: x86sim
-description: Drive x86Sim's simulated iPhones, iPads, Apple TVs, Apple Watches and Vision Pros on Linux from a shell - start or take a phone, install a .app / .ipa, launch it, read the screen as text, tap and type by element, wait for results, take screenshots, read logs and crash reports, run the build-install-launch loop, share a phone with a human in a browser. Use when testing, automating or debugging an iOS / iPadOS / tvOS / watchOS / visionOS app on x86Sim, or when asked to look at or operate a simulated Apple device on this machine.
+description: Drive x86Sim's simulated iPhones, iPads, Apple TVs, Apple Watches and Vision Pros — and experimental retail Apple devices including iOS, iPadOS, macOS (MacBook Air M1), watchOS, tvOS and HomeView — on Linux from a shell: start or take a device, install a .app / .ipa, launch it, read the screen as text, tap, click or type, wait for results, take screenshots, read logs and crash reports, run the build-install-launch loop, share a device with a human in a browser. Use when testing, automating or debugging an iOS / iPadOS / macOS / tvOS / watchOS / visionOS app on x86Sim, or when asked to look at or operate a simulated or retail Apple device on this machine.
 ---
 
 # Driving x86Sim phones
 
-x86Sim runs Apple's simulator runtimes on x86-64 Linux. Every device is called a *phone* (also iPads, TVs, watches,
-Vision Pros) and is named by its name (`ram2`), folder (`device-a64-ram2`) or path.
+x86Sim runs Apple's simulator runtimes and experimental retail device firmware (including macOS on a MacBook Air M1
+and real iOS/iPadOS/watchOS/tvOS/HomeView) on x86-64 Linux. Every device is called a *phone* (also iPads, Macs, TVs,
+watches, Vision Pros, HomeView) and is named by its name (`ram2`), folder (`device-a64-ram2`) or path.
 
 **Commands.** In a checkout: `cli/x86sim`. From the AppImage: `./x86sim-*.AppImage x86sim ...` (and
 `./x86sim-*.AppImage aot ...` for `x86sim aot ...`). Below, `x86sim` stands for those.
@@ -19,16 +20,19 @@ agents or the user may be using other phones.
 ## 1. Get a phone
 
 ```sh
-x86sim aot sim status                         # every phone: model, OS, off/starting/running, MB, CPU, "home"
-x86sim device models                          # models; then: x86sim device create --model "iPhone 17 Pro" qa
-x86sim aot --device qa sim start              # boots in the background (stop / restart likewise)
+x86sim aot sim status                         # every device (simulator and retail): model, OS, state, MB, CPU, "home"
+x86sim device models                          # simulator models; then: x86sim device create --model "iPhone 17 Pro" qa
+x86sim firmware list                          # retail firmwares (MacBookAir10,1 macOS, iPhone14,7, iPad14,1, Watch7,1, AppleTV14,1, HomeAccessory17,1)
+x86sim firmware fetch iPhone14,7              # download & prepare retail firmware (or MacBookAir10,1 for macOS)
+x86sim device create --retail phone1          # or --retail --model "MacBook Air (M1)" mac1
+x86sim aot --device qa sim start              # boots in the background (or: x86sim start qa; stop / restart likewise)
 x86sim --phone qa wait home 300               # returns once the home screen is drawn
 x86sim device delete qa --stop                # when done: folder, state, prefix, ring (MCP sim_delete stop=true)
 x86sim gpu qa list                            # the host's GPUs; `x86sim gpu qa set amd|nvidia|cpu|auto` (MCP sim_gpu)
 x86sim translator qa set --program SpringBoard CODECACHE_MB=1024   # translator knobs per device / program (MCP sim_translator)
 ```
 
-Each device renders on its own GPU setting (auto by default; `cpu` = no GPU, lavapipe), applied at its next start.
+Each device renders on its own GPU setting (auto by default; `cpu` = no GPU, lavapipe; `vrooom` = another CPU driver, less tested), applied at its next start.
 Devices on the same GPU share one GPU helper (mtlvk); `phones_list` says which GPU a running one renders on (`gpu_name`).
 
 `device delete` also removes the Darling overlay's root-owned work folder (`a64prefix-qa.workdir`) through Darling's
@@ -174,6 +178,7 @@ colours, images, rendering, or when the snapshot shows too little (games, Metal 
 
 ```sh
 x86sim --phone qa screenshot out.png 3        # newest frame; the number divides the size (3 on a 3x phone = points)
+x86sim --phone qa screenshot out.png --populated   # after a boot or an app's first open: wait until icons and widgets are drawn (exit 3: not in 180 s)
 x86sim --phone qa screenshot out.png --marks  # in points, every element outlined with its @ref beside it
 x86sim --phone qa screenshot out.png --marks actionable   # only what tap acts on (controls, links, fields, [ocr])
 x86sim --phone qa screenshot el.png --target @e7          # one element, cropped with a margin
@@ -191,7 +196,8 @@ time=9:41 ...` (MCP `sim_env`) puts the device in a known setup first.
 Without a divisor the PNG is full device pixels, while snapshot coordinates are points. The MCP `screenshot` tool
 returns points by default; `marks=true` / `marks=actionable` (and `ocr=true` for the whole screen's text) answer the
 marked image with the snapshot's text, `target=@e7` the crop. When working from an image, ask for marks: each tag is
-the ref to `tap`. The hub's More tools menu (beside the screen) has "Screenshot with marks" too.
+the ref to `tap`. For the elements and a plain picture at once: `snapshot --screenshot out.png` (MCP `snapshot
+screenshot=true`). The hub's More tools menu (beside the screen) has "Screenshot with marks" too.
 
 Playing a game over MCP: `screenshot format=jpeg` (an eighth of the PNG for a 3D frame), `region=[x, y, w, h]` (points)
 for the part that matters, 15-30 ms a shot when no action just happened (right after one it waits for the screen to
@@ -295,7 +301,7 @@ x86sim dev reload                             # React Native / Expo: reload the 
 `dev run DIR` builds whatever the directory is: an xtool Swift package, an Xcode project or workspace (Swift Build),
 CocoaPods, Carthage, XcodeGen, Tuist, React Native / Expo, Kotlin Multiplatform, .NET for iOS, Rust (Tauri, Dioxus,
 Bevy), Capacitor / Ionic, Cordova, NativeScript, Godot, Unity. A missing piece is named with its setup command
-(`x86sim dev setup swiftbuild|cocoapods|carthage|xcodegen|tuist`). docs/BUILDING-APPS.md has the table. Signing in to
+(`x86sim dev setup swiftbuild|cocoapods|carthage|xcodegen|tuist`). docs/reference/BUILDING-APPS.md has the table. Signing in to
 an Apple Account (`x86sim account`) is the user's to do: there is no MCP tool for it. After an x86Sim update, a
 **Tool files** line in `dev status` means `x86sim dev setup repair` (MCP `dev_setup step=repair`). Repair can download missing
 tools and dependencies. In no-Xcode mode it can also fetch an iOS update to rebuild the sysroot.
@@ -377,7 +383,7 @@ up only if the app sets `isInspectable = true` (as on Apple's simulator); Safari
   `swipe X1 Y1 X2 Y2` are *unrotated portrait framebuffer device pixels* (the old `simtouch` path; they do not rotate
   in landscape). Prefer refs, text, `id:`, or quoted `"X,Y"` points.
 - A phone's **first snapshot** turns on accessibility automation (as XCUITest does) and waits for SpringBoard to load
-  its accessibility bundles, so it is slower than later ones (docs/AGENT-TOOLS.md "First snapshot"); the setting
+  its accessibility bundles, so it is slower than later ones (docs/reference/AGENT-TOOLS.md "First snapshot"); the setting
   stays on in that phone.
 - An empty or thin snapshot means the screen has no accessibility elements (a game, a Metal view, a custom-drawn
   control): try `snapshot --ocr` (text read from pixels, tappable by text or ref), then a screenshot with `--marks`,
@@ -396,6 +402,16 @@ up only if the app sets `isInspectable = true` (as on Apple's simulator); Safari
     accessibility (activate, else a tap made inside the app), `scroll` moves the front app's scroll view, `press
     home` (Digital Crown) toggles the Home View. A point cannot be tapped; `pointer at NX NY` + `pointer click` drive
     the system pointer by display position.
+  - *Retail iPhone / iPad* (`kind: "retail"` in `device list --json` / `phones_list`, `docs/reference/RETAIL.md`): full
+    `snapshot`, element actions, `fill`, `expect`, `flow`, `ax-audit`, `install` (unencrypted `.ipa`/`.app`),
+    `launch`, `uninstall`, `openurl`, `spawn`, `logs BUNDLEID`, `ui`, `status_bar`, `locale`, `timezone`, `location`,
+    `push`, `privacy`, `rotate`, `appswitcher`, `keyboard`, `memwarn`, `net`, `inspect`, `debug`, `erase`, `clone`,
+    `saved` and `pool` work as on a simulator. Simulator-only groups (`test`, `features`, `profile`, `clock`, `pair`,
+    `biometric`, `shake`, `gamepad`) refuse with exit 3.
+  - *Retail Mac (macOS 27.3.1)* and *retail Watch / Apple TV / HomeView*: no guest parts yet, so `snapshot` / app /
+    `net` / `inspect` / `debug` refuse with exit 3. Drive a retail Mac with `screenshot`, `pointer at NX NY` /
+    `pointer click [left|right]` (MCP `sim_pointer`), `key` and `type`; drive retail TV/Watch/HomeView with
+    `screenshot`, `button`, `key`, `type` and pixel `tap`/`swipe`.
   - tvOS and watchOS have no `ui appearance` and no `status_bar` overrides (unsupported, as in Apple's simulator),
     and no software keyboard to toggle.
 - `ui` and `locale` on a phone that is off apply at its next boot; `status_bar` needs the phone running (the
@@ -409,7 +425,7 @@ up only if the app sets `isInspectable = true` (as on Apple's simulator); Safari
 
 The same features are MCP tools (`x86sim mcp`, stdio): `snapshot`, `tap`, `type`, `fill`, `set_value`, `drag`, `expect`, `batch`, `wait_for`, `sim_delete`, `app_state`, `sim_record_video` (`action=start|stop|status`), `sim_record_audio` (`action=start|stop|status`: a WAV and where there was sound), `screenshot`,
 `app_install`, `app_launch` (`args`, `env`), `pinch`, `sim_location`, `sim_privacy`, `sim_push`, `sim_addmedia`, `xctest_run`, `web_eval`, `phone_take`, `share_start`, `sim_ui`, `app_logs`, `dev_run`, `ax_audit`, `profile_start`, `net_log`, `sim_gpu`, `sim_translator`, `wait` and the rest (over 120 tools;
-docs/AGENT-TOOLS.md lists them by group; `tools/list` gives the exact list). Tools that act on a device take `phone`.
+docs/reference/AGENT-TOOLS.md lists them by group; `tools/list` gives the exact list). Tools that act on a device take `phone`.
 
 ```sh
 claude mcp add x86sim -- /path/to/x86sim-*.AppImage mcp       # AppImage

@@ -26,6 +26,7 @@
 #import <sys/stat.h>
 #import <mach/mach_time.h>
 #include "machcompat.h"   // host/common: mach_msg, bootstrap_*
+#include "iosurfkeys.h"   // host/common: the table of each surface's attachment keys
 
 extern xpc_connection_t x86_xpc_connection_create_mach_service(const char* name, dispatch_queue_t q, uint64_t flags)
 	__asm__("_xpc_connection_create_mach_service");
@@ -114,6 +115,16 @@ static bool has(CFDictionaryRef d, const char* key) {
 	bool r = CFDictionaryContainsKey(d, k);
 	CFRelease(k);
 	return r;
+}
+// the surface's attachment keys, for clients that would only ask whether there is anything to remove (libsimshim's
+// simshim_iosurface.c). Before the reply to the request that changed them, so whoever has that reply sees it here
+static _Atomic uint64_t* gKeys;
+static void addKeyBit(const void* k, const void* v, void* bits) { (void)v; *(uint64_t*)bits |= iosurf_key_bit(k); }
+static void publishKeys(Surf* s) {
+	if (!gKeys) return;
+	uint64_t e = iosurf_keys_tag(s->id);
+	CFDictionaryApplyFunction(s->values, addKeyBit, &e);
+	atomic_store(&gKeys[s->id % IOSURF_KEYS_N], e);
 }
 static uint32_t align64(uint64_t x) { return (uint32_t)((x + 63) & ~63ull); }
 // x86Sim: a row pitch the client leaves to us is a multiple of 256 bytes, the pitch AMD's Vulkan driver (RADV) lays a
@@ -216,6 +227,7 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	if (gNextID == 0) gNextID = 1;
 	s->st.id = s->id;
 	gByID[@(s->id)] = [NSValue valueWithPointer:s];
+	publishKeys(s);
 	*out = s;
 	LOG("create %u: %ux%u '%.4s' bpe %u bpr %u alloc %u planes %u%s\n", s->id, W, H, (char*)&s->st.pixelFormat,
 	    bpe, bpr, s->st.allocSize, np, clientShmem ? " (client memory)" : "");
@@ -295,6 +307,9 @@ static void portNoSenders(uint32_t sid) {
 		if (s->refs <= 0) { surfFree(s); return; }
 	}
 }
+// all state lives on this one serial queue, for every peer. Not the main queue: the main thread has to sit in a run loop
+// here (see main), and a turn of it costs three more calls to darlingserver for each request
+static dispatch_queue_t gQueue;
 static void armNoSenders(Surf* s) {
 	if (s->senders) return;
 	mach_port_t prev = MACH_PORT_NULL;
@@ -305,7 +320,7 @@ static void armNoSenders(Surf* s) {
 	s->senders = true;
 	if (!s->nsSrc) {
 		uint32_t sid = s->id;
-		s->nsSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, s->port, 0, dispatch_get_main_queue());
+		s->nsSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, s->port, 0, gQueue);
 		dispatch_source_set_event_handler(s->nsSrc, ^{ portNoSenders(sid); });
 		dispatch_resume(s->nsSrc);
 	}
@@ -321,22 +336,22 @@ static void armNoSenders(Surf* s) {
 #define IOSURF_PENDING_N 65536
 #define kIOSurfaceLockAvoidSync 2
 static _Atomic uint32_t* gPending;
-static void pendingInit(void) {
-	int fd = open(IOSURF_PENDING_PATH, O_RDWR | O_CREAT, 0666);
-	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (no implicit GPU sync)\n", IOSURF_PENDING_PATH, strerror(errno)); return; }
+/// a table the simulator's processes map by its path, all zero: what an earlier iosurfaced (and, for the counts, an
+/// earlier metalhostd) left in it is about surfaces and command buffers that are gone. NULL: no table (without: said in the log)
+static void* newTable(const char* path, size_t size, const char* without) {
+	int fd = open(path, O_RDWR | O_CREAT, 0666);
+	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (%s)\n", path, strerror(errno), without); return NULL; }
 	fchmod(fd, 0666);
-	// a new table: counts left by an earlier metalhostd belong to command buffers that will never complete
-	if (ftruncate(fd, 0) == 0 && ftruncate(fd, IOSURF_PENDING_N * sizeof(uint32_t)) == 0) {
-		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		if (m != MAP_FAILED) gPending = m;
-	}
+	void* m = MAP_FAILED;
+	if (ftruncate(fd, 0) == 0 && ftruncate(fd, (off_t)size) == 0) m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	close(fd);
+	return m == MAP_FAILED ? NULL : m;
 }
 /// reply to a Lock once the surface has no GPU work in flight (or after 1 s)
 static void lockReplyWhenIdle(xpc_connection_t peer, xpc_object_t reply, uint32_t sid, uint64_t deadline, int polls) {
 	uint32_t n = gPending ? atomic_load(&gPending[sid % IOSURF_PENDING_N]) : 0;
 	if (n && mach_absolute_time() < deadline) {
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC), dispatch_get_main_queue(), ^{
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC), gQueue, ^{
 			lockReplyWhenIdle(peer, reply, sid, deadline, polls + 1);
 		});
 		return;
@@ -451,6 +466,7 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 			for (CFIndex i = 0; i < n; i++) CFDictionarySetValue(s->values, ks[i], ks[n + i]);
 			free(ks);
 		} else kr = kIOReturnBadArgument;
+		publishKeys(s);
 		CFRelease(d);
 		break;
 	}
@@ -464,11 +480,12 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 		if (k) {
 			CFStringRef ks = CFStringCreateWithCString(NULL, k, kCFStringEncodingUTF8);
 			CFDictionaryRemoveValue(s->values, ks);
+			publishKeys(s);
 			CFRelease(ks);
 		}
 		break;
 	}
-	case 12: CFDictionaryRemoveAllValues(s->values); break;
+	case 12: CFDictionaryRemoveAllValues(s->values); publishKeys(s); break;
 	case 13:  // SetPurgeable: always non-volatile
 		LOG("purgeable %u pid %d new %llu size %u refs %d %ux%u\n", s->id, x86_xpc_connection_get_pid(peer),
 		    xpc_dictionary_get_uint64(msg, "NewState"), s->st.allocSize, s->refs, s->st.width, s->st.height);
@@ -543,17 +560,17 @@ int main(int argc, char** argv) {
 	(void)argc; (void)argv;
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	gLog = getenv("X86SIM_IOSURFACE_LOG") != NULL;
-	pendingInit();
+	gPending = newTable(IOSURF_PENDING_PATH, IOSURF_PENDING_N * sizeof(uint32_t), "no implicit GPU sync");
+	gKeys = newTable(IOSURF_KEYS_PATH, IOSURF_KEYS_N * sizeof(uint64_t), "clients ask before they remove an attachment");
 	gByID = [NSMutableDictionary new];
 	gByPort = [NSMutableDictionary new];
-	// all state lives on the main queue: one serial queue for every peer
-	dispatch_queue_t q = dispatch_get_main_queue();
-	xpc_connection_t l = x86_xpc_connection_create_mach_service("com.apple.IOSurface.Remote", q, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+	gQueue = dispatch_queue_create("iosurfaced", NULL);
+	xpc_connection_t l = x86_xpc_connection_create_mach_service("com.apple.IOSurface.Remote", gQueue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
 	if (!l) { fprintf(stderr, "iosurfaced: cannot listen\n"); return 1; }
 	xpc_connection_set_event_handler(l, ^(xpc_object_t peer) {
 		if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
 		Refs* refs = [Refs new];
-		xpc_connection_set_target_queue(peer, q);
+		xpc_connection_set_target_queue(peer, gQueue);
 		xpc_connection_set_event_handler(peer, ^(xpc_object_t m) {
 			if (xpc_get_type(m) == XPC_TYPE_DICTIONARY) { @autoreleasepool { handle(peer, refs, m); } return; }
 			if (m == XPC_ERROR_CONNECTION_INVALID) {
@@ -572,9 +589,8 @@ int main(int argc, char** argv) {
 	});
 	xpc_connection_resume(l);
 	fprintf(stderr, "iosurfaced: serving com.apple.IOSurface.Remote\n");
-	// x86Sim: CFRunLoopRun keeps the main thread draining the main queue. dispatch_main's
-	// pthread_exit parks the A64 JIT main thread so XPC peer handlers never run (backboardd
-	// hangs after "simfb: swapchain" waiting for Initialize). Same fix as metalhostd.
+	// x86Sim: not dispatch_main, whose pthread_exit parks the A64 JIT main thread so XPC peer handlers never run
+	// (backboardd hangs after "simfb: swapchain" waiting for Initialize). Same as metalhostd.
 	fprintf(stderr, "iosurfaced: CFRunLoopRun\n");
 	CFRunLoopRun();
 	return 0;

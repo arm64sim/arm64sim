@@ -1,8 +1,8 @@
 //! Xcode's App Intents build steps, on Linux: what appintentsmetadataprocessor (Metadata.appintents/
-//! extract.actionsdata, version.json) and appintentsnltrainingprocessor (root.ssu.yaml, nlu/<md5>.version,
-//! nlu/nlu.lzfse) write and what appshortcutstringsprocessor reports of an AppShortcuts.xcstrings, from the same
-//! inputs: the .swiftconstvalues swiftc writes (-emit-const-values -const-gather-protocols-list), the module name,
-//! bundle id, Info.plist, and Xcode's SiriSSUKitModel resources.
+//! extract.actionsdata, extract.packagedata, version.json) and appintentsnltrainingprocessor (root.ssu.yaml,
+//! nlu/<md5>.version, nlu/nlu.lzfse) write and what appshortcutstringsprocessor reports of an AppShortcuts.xcstrings,
+//! from the same inputs: the .swiftconstvalues swiftc writes (-emit-const-values -const-gather-protocols-list), the
+//! module name, bundle id, Info.plist, and Xcode's SiriSSUKitModel resources.
 //! Byte for byte Xcode 27's output; a construct not reproduced exactly is an error naming it, never guessed metadata.
 //! Platform-neutral (ship-mac uses it; App Shortcuts are trained for iOS only, as Xcode does).
 use crate::macho::{be32, be64, le32, Fat, LoadCommands, MH_MAGIC, MH_MAGIC_64};
@@ -428,11 +428,12 @@ fn parameter(m: &Module, owner: &Value, p: &Value, uts: &[(String, String)]) -> 
         t = m2;
     }
     let target = vt.element.as_deref().unwrap_or(&vt);
-    let string_query = target.kind == Kind::Entity && m.is(&query_type(m.entry(&target.type_name).unwrap())?, "AppIntents.EntityStringQuery");
+    let query = if target.kind == Kind::Entity { query_type(m.entry(&target.type_name).unwrap())? } else { None };
+    let string_query = query.as_ref().is_some_and(|q| m.is(q, "AppIntents.EntityStringQuery"));
     if options_provider {
         ensure!(!string_query, "{what}: optionsProvider on an entity with an EntityStringQuery is not supported");
         out["dynamicOptionsSupport"] = json!(1);
-    } else if target.kind == Kind::Entity {
+    } else if query.is_some() {
         out["dynamicOptionsSupport"] = json!(if string_query { 2 } else { 1 });
     }
     out["capabilities"] = json!(caps);
@@ -622,8 +623,16 @@ fn display_type_name(e: &Value) -> Result<(Value, Option<Value>)> {
     bail!("{what} must be static, have a compile-time constant value, and cannot be computed or dynamic")
 }
 
-fn query_type(e: &Value) -> Result<String> {
-    Ok(st(alias(e, "DefaultQuery").with_context(|| format!("{}: no DefaultQuery in const values", st(e, "typeName")))?, "substitutedTypeName").to_string())
+fn is_transient(e: &Value) -> bool {
+    Module::conforms(e, "AppIntents.TransientAppEntity")
+}
+
+/// An entity's default query; None for a transient one (its DefaultQuery is AppIntents' own, which Xcode leaves out)
+fn query_type(e: &Value) -> Result<Option<String>> {
+    if is_transient(e) {
+        return Ok(None);
+    }
+    Ok(Some(st(alias(e, "DefaultQuery").with_context(|| format!("{}: no DefaultQuery in const values", st(e, "typeName")))?, "substitutedTypeName").to_string()))
 }
 
 fn entity(m: &Module, e: &Value) -> Result<Value> {
@@ -641,12 +650,16 @@ fn entity(m: &Module, e: &Value) -> Result<Value> {
         ensure!(extra.is_empty(), "{what}: unsupported @Property arguments {extra:?}");
         props.push(json!({"capabilities": 0, "identifier": pname, "isOptional": optional, "title": localized_node(arg(&a, "title").context("no title")?, &what)?, "valueType": vt.json}));
     }
+    let proto = if Module::conforms(e, "AppIntents.IndexedEntity") { json!(["com.apple.appintents.entity.Indexed", {"empty": {}}]) } else { json!([]) };
     let mut out = json!({
-        "assistantDefinedSchemas": [], "availabilityAnnotations": availability(e)?, "defaultQueryIdentifier": query_type(e)?, "displayTypeName": shown,
+        "assistantDefinedSchemas": [], "availabilityAnnotations": availability(e)?, "displayTypeName": shown,
         "effectiveBundleIdentifiers": [], "entitySyncMetadata": {"entitySyncType": 0}, "fullyQualifiedTypeName": name, "mangledTypeName": e["mangledTypeName"],
-        "mangledTypeNameByBundleIdentifier": {}, "properties": props, "requiredCapabilities": [], "systemProtocolMetadata": [], "systemProtocolMetadataV2": [],
-        "transient": false, "typeName": short(name), "typeSpecificMetadata": [], "visibilityMetadata": visible(),
+        "mangledTypeNameByBundleIdentifier": {}, "properties": props, "requiredCapabilities": [], "systemProtocolMetadata": proto, "systemProtocolMetadataV2": proto,
+        "transient": is_transient(e), "typeName": short(name), "typeSpecificMetadata": [], "visibilityMetadata": visible(),
     });
+    if let Some(q) = query_type(e)? {
+        out["defaultQueryIdentifier"] = q.into();
+    }
     if let Some(n) = numeric {
         out["numericFormatTypeName"] = n;
     }
@@ -746,15 +759,14 @@ fn auto_shortcuts(m: &Module, provider: &Value) -> Result<Vec<Value>> {
 }
 
 fn actions_data(m: &Module, xcode: &str, uts: &[(String, String)]) -> Result<Value> {
-    let unsupported = "TransientAppEntity AppIntentsPackage AppUnionValue _AssistantIntentsProvider AssistantSchemaIntent AssistantSchemaEntity \
-        AssistantSchemaEnum IndexedEntity";
+    let unsupported = "GenerableEntity AppUnionValue _AssistantIntentsProvider AssistantSchemaIntent AssistantSchemaEntity AssistantSchemaEnum";
     for e in &m.entries {
         if let Some(p) = unsupported.split_whitespace().map(|p| format!("AppIntents.{p}")).find(|p| Module::conforms(e, p)) {
             bail!("{}: {p} is not supported", st(e, "typeName"));
         }
     }
     let entities = m.of("AppIntents.AppEntity");
-    let default_for: Vec<String> = entities.iter().map(|e| query_type(e)).collect::<Result<_>>()?;
+    let default_for: Vec<String> = entities.iter().filter_map(|e| query_type(e).transpose()).collect::<Result<_>>()?;
     let providers = m.of("AppIntents.AppShortcutsProvider");
     ensure!(providers.len() <= 1, "more than one AppShortcutsProvider in the module");
     let by_short = |v: Vec<(String, Value)>| Value::Object(v.into_iter().collect());
@@ -775,6 +787,25 @@ fn actions_data(m: &Module, xcode: &str, uts: &[(String, String)]) -> Result<Val
         }
     }
     Ok(data)
+}
+
+/// extract.packagedata of a module that declares an AppIntentsPackage (one at most, as Xcode): the mangled names of the
+/// packages it includes, in order
+fn package_data(m: &Module) -> Result<Option<Value>> {
+    let packages = m.of("AppIntents.AppIntentsPackage");
+    let names: Vec<String> = packages.iter().map(|e| format!("'{}'", st(e, "typeName"))).collect();
+    ensure!(packages.len() <= 1, "Each target must have only one symbol conforming to 'AppIntentsPackage', but found {}", names.join(" and "));
+    let Some(e) = packages.first() else { return Ok(None) };
+    let mut includes = vec![];
+    if let Some(p) = static_value(e, "includedPackages")? {
+        let what = format!("{}.includedPackages", st(e, "typeName"));
+        ensure!(st(p, "valueKind") == "Array", "{what} must be a compile-time constant array, got {}", st(p, "valueKind"));
+        for t in p["value"].as_array().into_iter().flatten() {
+            ensure!(st(t, "valueKind") == "Type", "{what}: unsupported element {}", st(t, "valueKind"));
+            includes.push(t["value"]["mangledName"].as_str().with_context(|| format!("{what}: {} has no mangled name", st(&t["value"], "type")))?);
+        }
+    }
+    Ok(Some(json!({"includes": includes, "version": 1})))
 }
 
 /// Swift JSONEncoder(.sortedKeys): compact, '/' escaped, UTF-8, integral doubles bare
@@ -1473,8 +1504,8 @@ pub enum Extraction {
     Skipped,
     /// nothing App Intents reads
     Empty,
-    /// the metadata, and where the module's App Shortcuts are declared (file, line)
-    Found(Value, Option<(String, i64)>),
+    /// the metadata, where the module's App Shortcuts are declared (file, line), and its AppIntentsPackage's data
+    Found(Value, Option<(String, i64)>, Option<Value>),
 }
 
 pub const SKIPPED: &str = "warning: Metadata extraction skipped, no AppIntents.framework dependency found";
@@ -1504,20 +1535,28 @@ pub fn extract(o: &Opts) -> Result<Extraction> {
     ensure!(foreign.is_empty(), "const values are not from module {}: {foreign:?}", o.module_name);
     let m = Module { entries };
     let data = actions_data(&m, &o.xcode_version, &uttypes(o.sdk_root.as_deref()))?;
-    if ["actions", "entities", "queries", "enums", "autoShortcuts"].iter().all(|k| count(&data, k) == 0) {
+    let package = package_data(&m)?;
+    // (a module with only an AppIntentsPackage has its metadata written, with no actions)
+    if package.is_none() && ["actions", "entities", "queries", "enums", "autoShortcuts"].iter().all(|k| count(&data, k) == 0) {
         return Ok(Extraction::Empty);
     }
     let at = m.of("AppIntents.AppShortcutsProvider").first().and_then(|p| prop(p, "appShortcuts")).map(|p| (st(p, "file").to_string(), p["line"].as_i64().unwrap_or(0)));
-    Ok(Extraction::Found(data, at))
+    Ok(Extraction::Found(data, at, package))
 }
 
 fn count(data: &Value, k: &str) -> usize {
     data[k].as_object().map(|x| x.len()).or(data[k].as_array().map(|x| x.len())).unwrap_or(0)
 }
 
-/// ROOT (a Metadata.appintents): extract.actionsdata and version.json
-pub fn write_metadata(root: &Path, data: &Value, xcode_version: &str) -> Result<()> {
+/// ROOT (a Metadata.appintents): extract.actionsdata, version.json and, with an AppIntentsPackage, extract.packagedata
+pub fn write_metadata(root: &Path, data: &Value, package: Option<&Value>, xcode_version: &str) -> Result<()> {
     write_file(&root.join("extract.actionsdata"), &swift_json(data))?;
+    let p = root.join("extract.packagedata");
+    match package {
+        Some(d) => write_file(&p, &swift_json(d))?,
+        // an earlier build's would stay
+        None => _ = std::fs::remove_file(&p),
+    }
     write_file(&root.join("version.json"), format!("{{\n  \"toolsVersion\" : \"{xcode_version}\",\n  \"version\" : \"3.0\"\n}}").as_bytes())
 }
 
@@ -1633,7 +1672,7 @@ pub fn check_shortcut_strings(data: &Value, catalog: &Path) -> Result<(bool, Vec
 /// Writes OUTPUT/Metadata.appintents for the module and trains its App Shortcuts (nothing when the binary does not
 /// load AppIntents or the module declares nothing App Intents reads); the lines to print
 pub fn run(o: &Opts) -> Result<Vec<String>> {
-    let data = match extract(o)? {
+    let (data, package) = match extract(o)? {
         Extraction::Skipped => {
             eprintln!("{SKIPPED}");
             return Ok(vec![]);
@@ -1642,10 +1681,10 @@ pub fn run(o: &Opts) -> Result<Vec<String>> {
             eprintln!("{EMPTY}");
             return Ok(vec![]);
         }
-        Extraction::Found(d, _) => d,
+        Extraction::Found(d, _, p) => (d, p),
     };
     let root = o.output.join("Metadata.appintents");
-    write_metadata(&root, &data, &o.xcode_version)?;
+    write_metadata(&root, &data, package.as_ref(), &o.xcode_version)?;
     let c = |k: &str| count(&data, k);
     let mut lines = vec![format!("{}: {} intents, {} entities, {} queries, {} enums, {} App Shortcuts", root.display(), c("actions"), c("entities"), c("queries"), c("enums"), c("autoShortcuts"))];
     // Xcode trains App Shortcuts for iOS targets only
@@ -1812,6 +1851,154 @@ mod tests {
             assert!(m.chunks(2).all(|p| p[0].is_string() && p[1] == json!({"empty": {}})), "{k}");
             assert_eq!(a["systemProtocolMetadataV2"], a["systemProtocolMetadata"], "{k}");
         }
+    }
+
+    /// AppIntentsPackage as Xcode 27.3 (27C47) handles it: extract.packagedata names the included packages, a module
+    /// with nothing else still gets its metadata, two in one module are an error and nothing is written. (Xcode writes
+    /// extract.packagedata's two keys in either order; ours are sorted)
+    #[test]
+    fn app_intents_package_as_xcode() {
+        let d = std::env::temp_dir().join(format!("x86sim-ai-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // a module's metadata from its const values: extract.actionsdata and extract.packagedata
+        let meta = |module: &str, xcode: &str, entries: Value| -> Result<(String, Option<String>)> {
+            let (vals, out) = (d.join(format!("{module}.swiftconstvalues")), d.join(module));
+            std::fs::write(&vals, entries.to_string()).unwrap();
+            // (no platform family: the App Shortcuts are not trained)
+            run(&Opts { module_name: module.into(), output: out.clone(), const_values: vec![vals], xcode_version: xcode.into(), ..Default::default() })?;
+            let root = out.join("Metadata.appintents");
+            Ok((std::fs::read_to_string(root.join("extract.actionsdata"))?, std::fs::read_to_string(root.join("extract.packagedata")).ok()))
+        };
+        let package = |name: &str, mangled: &str, props: Value| {
+            json!({"typeName": name, "mangledTypeName": mangled, "kind": "struct", "conformances": ["AppIntents.AppIntentsPackage"], "associatedTypeAliases": [], "properties": props})
+        };
+        let included = |kind: &str, v: Value| {
+            json!([{"label": "includedPackages", "type": "Swift.Array<any AppIntents.AppIntentsPackage.Type>", "isStatic": "true", "isComputed": "true", "valueKind": kind, "value": v}])
+        };
+        let no_actions = r#"{"actions":{},"assistantEntities":[],"assistantIntentNegativePhrases":[],"assistantIntents":[],"autoShortcuts":[],"entities":{},"enums":[],"generator":{"name":"xcode-tools","version":"27C47"},"negativePhrases":[],"queries":{},"shortcutTileColor":14,"version":1}"#;
+        let none = r#"{"includes":[],"version":1}"#;
+        // nothing but an empty package
+        let got = meta("PkgOnly", "27C47", json!([package("PkgOnly.DemoPackage", "7PkgOnly11DemoPackageV", json!([]))])).unwrap();
+        assert_eq!(got, (no_actions.into(), Some(none.into())));
+        // one that includes another module's
+        let sub = json!({"valueKind": "Type", "value": {"type": "SubMod.SubPkg", "mangledName": "6SubMod0A3PkgV"}});
+        let got = meta("MainMod", "27C47", json!([package("MainMod.MainPkg", "7MainMod0A3PkgV", included("Array", json!([sub])))])).unwrap();
+        assert_eq!(got, (no_actions.into(), Some(r#"{"includes":["6SubMod0A3PkgV"],"version":1}"#.into())));
+        // beside intents: their metadata is what it is without the package; the package gone, so is its file
+        let min = crate::aot::repo_root().join("tests/dev/fixtures/appintentsmeta/min");
+        let golden = std::fs::read_to_string(min.join("golden/Metadata.appintents/extract.actionsdata")).unwrap();
+        let intents: Value = serde_json::from_slice(&std::fs::read(min.join("IntentFixture.swiftconstvalues")).unwrap()).unwrap();
+        let mut both = intents.clone();
+        both.as_array_mut().unwrap().push(package("IntentFixture.DemoPackage", "13IntentFixture11DemoPackageV", json!([])));
+        assert_eq!(meta("IntentFixture", "27A266a", both).unwrap(), (golden.clone(), Some(none.into())));
+        assert_eq!(meta("IntentFixture", "27A266a", intents).unwrap(), (golden, None));
+        // two in one module
+        let two = json!([package("PkgInc.MainPkg", "6PkgInc04MainA0V", json!([])), package("PkgInc.SubPkg", "6PkgInc03SubA0V", json!([]))]);
+        let e = meta("PkgInc", "27C47", two).unwrap_err();
+        assert_eq!(e.to_string(), "Each target must have only one symbol conforming to 'AppIntentsPackage', but found 'PkgInc.MainPkg' and 'PkgInc.SubPkg'");
+        assert!(!d.join("PkgInc").exists());
+        // packages known only at run time: an error naming them, never dropped
+        for (props, want) in [
+            (included("Runtime", Value::Null), "Dyn.Pkg.includedPackages must be a compile-time constant array, got Runtime"),
+            (included("Array", json!([sub, {"valueKind": "Runtime"}])), "Dyn.Pkg.includedPackages: unsupported element Runtime"),
+        ] {
+            assert_eq!(meta("Dyn", "27C47", json!([package("Dyn.Pkg", "3Dyn3PkgV", props)])).unwrap_err().to_string(), want);
+        }
+        assert!(!d.join("Dyn").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A TransientAppEntity as Xcode 27.3 (27C47) writes it: transient, with no default query and no entry in queries;
+    /// as a parameter it has no dynamic options (Xcode 27.2, 27B52). An entity with a query beside it keeps its own
+    #[test]
+    fn transient_entity_as_xcode() {
+        let d = std::env::temp_dir().join(format!("x86sim-ai-transient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let meta = |entries: Value| -> Result<Value> {
+            let vals = d.join("Demo.swiftconstvalues");
+            std::fs::write(&vals, entries.to_string()).unwrap();
+            // (no platform family: no App Shortcuts training)
+            run(&Opts { module_name: "TransientAndIndexed".into(), output: d.join("out"), const_values: vec![vals], xcode_version: "27C47".into(), ..Default::default() })?;
+            Ok(serde_json::from_slice(&std::fs::read(d.join("out/Metadata.appintents/extract.actionsdata"))?)?)
+        };
+        let text = |label: &str, s: &str| json!({"label": label, "isStatic": "true", "valueKind": "RawLiteral", "value": s});
+        let wrapped = |label: &str, ty: &str, title: &str| {
+            json!({"label": label, "type": ty, "isStatic": "false", "valueKind": "InitCall", "value": {"type": ty, "arguments": [{"label": "title", "valueKind": "RawLiteral", "value": title}]}})
+        };
+        let entity = |name: &str, mangled: &str, protos: &[&str], query: &str, props: Value| {
+            json!({"typeName": format!("TransientAndIndexed.{name}"), "mangledTypeName": mangled, "kind": "struct", "conformances": protos,
+                "associatedTypeAliases": [{"typeAliasName": "DefaultQuery", "substitutedTypeName": query}], "properties": props})
+        };
+        let own_query = "AppIntents._TransientAppEntityQuery<TransientAndIndexed.TransientNote>";
+        let note = |protos: &[&str]| {
+            let props = json!([text("typeDisplayRepresentation", "Note"), wrapped("_body", "AppIntents.EntityProperty<Swift.String>", "Body")]);
+            entity("TransientNote", "19TransientAndIndexed0A4NoteV", protos, own_query, props)
+        };
+        let transient = note(&["AppIntents.TransientAppEntity", "AppIntents.AppEntity"]);
+        // alone in its module: Xcode's entry
+        let xcode = r#"{"assistantDefinedSchemas":[],"availabilityAnnotations":{"LNPlatformNameWildcard":{"introducedVersion":"*"}},"displayTypeName":{"alternatives":[],"key":"Note"},"effectiveBundleIdentifiers":[],"entitySyncMetadata":{"entitySyncType":0},"fullyQualifiedTypeName":"TransientAndIndexed.TransientNote","mangledTypeName":"19TransientAndIndexed0A4NoteV","mangledTypeNameByBundleIdentifier":{},"properties":[{"capabilities":0,"identifier":"body","isOptional":false,"title":{"alternatives":[],"key":"Body"},"valueType":{"primitive":{"wrapper":{"typeIdentifier":0}}}}],"requiredCapabilities":[],"systemProtocolMetadata":[],"systemProtocolMetadataV2":[],"transient":true,"typeName":"TransientNote","typeSpecificMetadata":[],"visibilityMetadata":{"assistantOnly":false,"isDiscoverable":true}}"#;
+        let got = meta(json!([transient])).unwrap();
+        assert_eq!(got["entities"]["TransientNote"].to_string(), xcode);
+        assert_eq!((count(&got, "entities"), &got["queries"]), (1, &json!({})));
+        // beside an entity with a query, both of them an intent's parameters
+        let item = entity("Item", "19TransientAndIndexed4ItemV", &["AppIntents.AppEntity"], "TransientAndIndexed.Q", json!([text("typeDisplayRepresentation", "Item")]));
+        let query = json!({"typeName": "TransientAndIndexed.Q", "mangledTypeName": "19TransientAndIndexed1QV", "conformances": ["AppIntents.EntityQuery"],
+            "associatedTypeAliases": [{"typeAliasName": "Entity", "substitutedTypeName": "TransientAndIndexed.Item"}], "properties": []});
+        let param = |label: &str, ty: &str| wrapped(label, &format!("AppIntents.IntentParameter<{ty}>"), "P");
+        let intent = json!({"typeName": "TransientAndIndexed.EditIntent", "mangledTypeName": "19TransientAndIndexed10EditIntentV", "conformances": ["AppIntents.AppIntent"],
+            "associatedTypeAliases": [{"typeAliasName": "PerformResult", "opaqueTypeProtocolRequirements": ["AppIntents.IntentResult"]}],
+            "properties": [text("title", "Edit"), param("_note", "TransientAndIndexed.TransientNote"), param("_item", "TransientAndIndexed.Item")]});
+        let got = meta(json!([transient, item, query, intent])).unwrap();
+        assert_eq!(got["entities"]["TransientNote"].to_string(), xcode);
+        assert_eq!((&got["entities"]["Item"]["transient"], &got["entities"]["Item"]["defaultQueryIdentifier"]), (&json!(false), &json!("TransientAndIndexed.Q")));
+        assert_eq!((count(&got, "queries"), &got["queries"]["Q"]["defaultQueryForEntity"]), (1, &json!(true)));
+        let p = &got["actions"]["EditIntent"]["parameters"];
+        assert_eq!(p[0]["valueType"], json!({"entity": {"wrapper": {"typeName": "TransientNote"}}}));
+        assert_eq!((&p[0]["dynamicOptionsSupport"], &p[1]["dynamicOptionsSupport"]), (&json!(0), &json!(1)));
+        // GenerableEntity refines it and is not reproduced: still an error
+        let e = meta(json!([note(&["AppIntents.GenerableEntity", "AppIntents.TransientAppEntity", "AppIntents.AppEntity"])])).unwrap_err();
+        assert_eq!(e.to_string(), "TransientAndIndexed.TransientNote: AppIntents.GenerableEntity is not supported");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An IndexedEntity, and the same entity without it: extract.actionsdata byte for byte Xcode 27.3's (27C47), from the
+    /// const values its swiftc writes (what is read of them). A property's Spotlight key is an error naming it
+    #[test]
+    fn indexed_entity_as_xcode() {
+        let d = std::env::temp_dir().join(format!("x86sim-ai-indexed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let title = json!({"label": "title", "type": "Foundation.LocalizedStringResource", "valueKind": "RawLiteral", "value": "Title"});
+        let meta = |conformances: Value, title_args: Value| -> Result<String> {
+            let vals = d.join("Demo.swiftconstvalues");
+            let entries = json!([
+                {"typeName": "Demo.IndexedItem", "mangledTypeName": "4Demo11IndexedItemV", "kind": "struct", "conformances": conformances,
+                    "associatedTypeAliases": [{"typeAliasName": "DefaultQuery", "substitutedTypeName": "Demo.ItemQuery"}],
+                    "properties": [
+                        {"label": "_title", "type": "AppIntents.EntityProperty<Swift.String>", "isStatic": "false", "valueKind": "InitCall",
+                            "value": {"type": "AppIntents.EntityProperty<Swift.String>", "arguments": title_args}},
+                        {"label": "typeDisplayRepresentation", "type": "AppIntents.TypeDisplayRepresentation", "isStatic": "true", "valueKind": "RawLiteral", "value": "Item"},
+                    ]},
+                {"typeName": "Demo.ItemQuery", "mangledTypeName": "4Demo9ItemQueryV", "kind": "struct", "conformances": ["AppIntents.EntityQuery"],
+                    "associatedTypeAliases": [{"typeAliasName": "Entity", "substitutedTypeName": "Demo.IndexedItem"}], "properties": []},
+            ]);
+            std::fs::write(&vals, entries.to_string())?;
+            run(&Opts { module_name: "Demo".into(), output: d.clone(), const_values: vec![vals], xcode_version: "27C47".into(), ..Default::default() })?;
+            Ok(std::fs::read_to_string(d.join("Metadata.appintents/extract.actionsdata"))?)
+        };
+        let xcode = |proto: &str| {
+            r#"{"actions":{},"assistantEntities":[],"assistantIntentNegativePhrases":[],"assistantIntents":[],"autoShortcuts":[],"entities":{"IndexedItem":{"assistantDefinedSchemas":[],"availabilityAnnotations":{"LNPlatformNameWildcard":{"introducedVersion":"*"}},"defaultQueryIdentifier":"Demo.ItemQuery","displayTypeName":{"alternatives":[],"key":"Item"},"effectiveBundleIdentifiers":[],"entitySyncMetadata":{"entitySyncType":0},"fullyQualifiedTypeName":"Demo.IndexedItem","mangledTypeName":"4Demo11IndexedItemV","mangledTypeNameByBundleIdentifier":{},"properties":[{"capabilities":0,"identifier":"title","isOptional":false,"title":{"alternatives":[],"key":"Title"},"valueType":{"primitive":{"wrapper":{"typeIdentifier":0}}}}],"requiredCapabilities":[],"systemProtocolMetadata":PROTO,"systemProtocolMetadataV2":PROTO,"transient":false,"typeName":"IndexedItem","typeSpecificMetadata":[],"visibilityMetadata":{"assistantOnly":false,"isDiscoverable":true}}},"enums":[],"generator":{"name":"xcode-tools","version":"27C47"},"negativePhrases":[],"queries":{"ItemQuery":{"availabilityAnnotations":{"LNPlatformNameWildcard":{"introducedVersion":"*"}},"capabilities":66,"defaultQueryForEntity":true,"effectiveBundleIdentifiers":[],"entityType":"IndexedItem","fullyQualifiedIdentifier":"Demo.ItemQuery","identifier":"ItemQuery","mangledTypeName":"4Demo9ItemQueryV","mangledTypeNameByBundleIdentifier":{},"parameters":[],"queryType":"ItemQuery","resultValueType":{"entity":{"wrapper":{"typeName":"IndexedItem"}}},"sortingOptions":[],"visibilityMetadata":{"assistantOnly":false,"isDiscoverable":true}}},"shortcutTileColor":14,"version":1}"#
+                .replace("PROTO", proto)
+        };
+        assert_eq!(meta(json!(["AppIntents.AppEntity"]), json!([title])).unwrap(), xcode("[]"));
+        let indexed = json!(["AppIntents.AppEntity", "AppIntents.IndexedEntity"]);
+        assert_eq!(meta(indexed.clone(), json!([title])).unwrap(), xcode(r#"["com.apple.appintents.entity.Indexed",{"empty":{}}]"#));
+        // (Xcode records the key in the property; not reproduced)
+        let key = json!({"label": "indexingKey", "type": "Swift.PartialKeyPath<CoreSpotlight.CSSearchableItemAttributeSet>", "valueKind": "KeyPath", "value": {"path": "title"}});
+        assert_eq!(meta(indexed, json!([title, key])).unwrap_err().to_string(), "Demo.IndexedItem.title: unsupported @Property arguments [\"indexingKey\"]");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// A bundle with no locale at all (no .lproj, no CFBundleDevelopmentRegion): root.ssu.yaml with empty training

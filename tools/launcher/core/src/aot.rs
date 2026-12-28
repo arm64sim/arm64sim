@@ -55,7 +55,7 @@ pub fn image_code_bytes(path: &Path) -> Option<u64> {
     std::fs::File::open(path).ok()?.read_exact(&mut h).ok()?;
     Some(u64::from_le_bytes(h[32..40].try_into().ok()?))
 }
-const HOT_BYTES_PER_BLOCK: f64 = 260.0;
+const HOT_BYTES_PER_BLOCK: f64 = 125.0;
 /// x86 bytes per arm64 code byte for full static coverage (default until a measurement sets it in the manifest)
 const DEFAULT_STATIC_RATIO: f64 = 3.0;
 const SLOT_ALIGN: u64 = 64 << 10;
@@ -330,20 +330,14 @@ impl Paths {
     fn build_name(&self) -> Option<&str> {
         self.jc.file_name()?.to_str()?.strip_prefix("jc-")
     }
-    /// The table every phone reads: the placement table is part of the image's key, and a phone's first boot copies
-    /// the committed one into the cache dir (the boot). Work before any boot (the setup page's pre-translation, an app
+    /// The table every phone reads: the placement table is part of the image's key, and a phone's first boot puts one
+    /// into the cache dir (crate::placement::ensure). Work before any boot (the setup page's pre-translation, an app
     /// install) must use that same table, or it builds an image under a key no phone looks for.
-    pub fn ensure_table(&self) -> Result<()> {
-        if self.placement().exists() {
-            return Ok(());
+    pub fn ensure_table(&self, runtime: &Path) -> Result<()> {
+        match self.build_name() {
+            Some(b) if self.place == self.jc.join("placement.txt") => crate::placement::ensure(&self.jc, b, runtime).with_context(|| format!("the placement table of {}", self.jc.display())),
+            _ => Ok(()),
         }
-        let build = self.build_name().unwrap_or("");
-        let shipped = repo_root().join(format!("cli/libexec/arm64/placement-{build}.txt"));
-        if !build.is_empty() && shipped.exists() {
-            std::fs::create_dir_all(&self.jc)?;
-            std::fs::copy(&shipped, self.placement()).with_context(|| format!("copying {}", shipped.display()))?;
-        }
-        Ok(())
     }
     pub fn load_config(&self) -> Config {
         let c: Config = std::fs::read(self.config()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -398,6 +392,9 @@ pub struct ChunkStatus {
     pub bytes: u64,
     pub slot_mb: f64,
     pub feature: Option<String>,
+    /// built, but not in the image on disk: the update that built it stopped before it assembled one
+    #[serde(skip)]
+    pub built_since: bool,
 }
 
 /// `x86sim aot status --json`: the pre-translated image of a runtime and its chunks
@@ -477,6 +474,7 @@ pub fn shipped_texts(p: &Paths, cache: &Cache) -> Vec<(String, u64, u64)> {
 /// of the image key recorded in `<image key>.stubs`.
 pub(crate) const STUB_BASE: u64 = crate::placement::HI;
 const STUB_SLOT: u64 = 0x4_0000;
+const STUB_CHUNKS: &str = "x86sim-stubs/";
 fn stub_sources(p: &Paths, uuid: &str) -> Vec<discover::Source> {
     let image = key::image_name(uuid, key::build_id(&p.placement()));
     let mut hash = std::fs::read_to_string(p.jc.join(image.replace(".aot", ".stubs"))).unwrap_or_default();
@@ -507,14 +505,14 @@ fn stub_sources(p: &Paths, uuid: &str) -> Vec<discover::Source> {
         .enumerate()
         .map(|(i, n)| {
             let addr = STUB_BASE + i as u64 * STUB_SLOT;
-            discover::Source { name: format!("x86sim-stubs/{n}.dylib"), kind: Kind::Placed, ident: hash.to_string(), addr, ranges: vec![(addr, addr + STUB_SLOT)], code_bytes: STUB_SLOT }
+            discover::Source { name: format!("{STUB_CHUNKS}{n}.dylib"), kind: Kind::Placed, ident: hash.to_string(), addr, ranges: vec![(addr, addr + STUB_SLOT)], code_bytes: STUB_SLOT }
         })
         .collect()
 }
 
 /// Discover the chunk sources, the hot set and the scope (no translation).
 pub fn plan(p: &Paths, cfg: &Config) -> Result<Plan> {
-    p.ensure_table()?;
+    p.ensure_table(&cfg.runtime_root)?;
     let cache = Cache::open(&cfg.runtime_root).context("opening the dyld cache")?;
     let uuid = cache.uuid_hex();
     // the cache dir's own per-process JIT caches are training profiles too (the sim records them on every boot)
@@ -570,9 +568,9 @@ pub fn plan(p: &Paths, cfg: &Config) -> Result<Plan> {
     sources.extend(stub_sources(p, &uuid));
     let man0 = p.load_manifest();
     let ratio = man0.static_ratio.unwrap_or(DEFAULT_STATIC_RATIO);
-    // RAM 2 (JIT): x86 bytes per hot block from the chunks built so far (per library, else the image's mean) instead
-    // of a fixed 260 (measured 2026-11-03: 218 on average): the fixed figure plus a 1/4 margin left 330 of 1088 MB of
-    // slots empty while 969 libraries were out of the image.
+    // RAM 2 (JIT): x86 bytes per hot block from the chunks built so far (per library, else the image's mean); the fixed
+    // figure is for an image with none yet (118-122 on average, measured 2026-12-22). Too high leaves slots half empty and
+    // libraries out of a new image (260: 988 of 1103 were out).
     let built: Vec<&ChunkRec> = man0.chunks.values().filter(|r| r.blocks >= 256 && r.used > 0 && r.state == "built").collect();
     let mean_bpb = if built.is_empty() { HOT_BYTES_PER_BLOCK } else { built.iter().map(|r| r.used).sum::<u64>() as f64 / built.iter().map(|r| r.blocks).sum::<u64>() as f64 };
     // Perf 22: a truncated chunk's own bytes per block too (its blocks are as dense as the full set's): with the mean
@@ -903,6 +901,8 @@ impl Plan {
             st.process_room_mb = process_room_mb(st.image_mb);
             st.room_low = st.process_room_mb < FULL_LIVE_ROOM_MB;
         }
+        let image = m.image.as_ref().filter(|i| st.image_present && i.file == self.image_name);
+        let built_since = |r: &ChunkRec| image.is_some_and(|i| r.built_at > i.built_at);
         for c in &self.chunks {
             if c.want == 0 {
                 st.dropped += 1;
@@ -931,10 +931,11 @@ impl Plan {
                 bytes: rec.map(|r| r.bytes).unwrap_or(0),
                 slot_mb: rec.map(|r| r.slot_size).unwrap_or(c.want) as f64 / 1048576.0,
                 feature: c.feature.clone(),
+                built_since: rec.is_some_and(|r| r.key == c.key && r.file.is_some() && built_since(r)),
             });
         }
         st.total = st.chunks.len();
-        st.image_chunks = m.image.as_ref().filter(|i| st.image_present && i.file == self.image_name).map(|i| i.chunks).unwrap_or(0);
+        st.image_chunks = image.map(|i| i.chunks).unwrap_or(0);
         // chunks with real training (32+ hot blocks, as chunk_state counts an empty build a fault) are expected in the
         // image, except those an up-to-date build left out on purpose (evicted past the room limit, empty); the rest
         // are rightly empty and have no file
@@ -953,16 +954,47 @@ impl Plan {
         // and only if the installed translator keys images as this program names them: a translator from before the host
         // CPU features went into the key (a663a2dd) never found the image every app install re-keyed, while this said
         // "current" (2026-12-01: no process of any phone booted from main mapped an image)
-        st.image_current = st.image_present
-            && st.translator_mismatch.is_none()
+        st.image_current = st.translator_mismatch.is_none()
             && st.stale == 0
             && st.missing == 0
-            && m.image.as_ref().is_some_and(|i| i.file == self.image_name && i.chunks == recs.len() && recs.iter().all(|r| r.built_at <= i.built_at));
+            && image.is_some_and(|i| i.chunks == recs.len())
+            && !recs.iter().any(|r| built_since(r));
         st
     }
 
     fn built_records<'a>(&self, m: &'a Manifest) -> Vec<&'a ChunkRec> {
         self.chunks.iter().filter(|c| c.want > 0).filter_map(|c| m.chunks.get(&c.src.name).filter(|r| r.key == c.key && r.file.is_some())).collect()
+    }
+}
+
+/// `x86sim aot status` prints this and `Status::rebuild_due`'s reason on a line of its own: the boot looks for it
+pub const REBUILD_DUE: &str = "rebuild due: ";
+
+impl Status {
+    /// Why a boot rebuilds the image by itself (docs/ARCHITECTURE.md, Pre-translation); None: it leaves it as it is.
+    /// An update writes the whole image again however little it changes (3.8 GB for iOS 27.2, and running processes keep
+    /// the old copy mapped), so what the image lacks counts by the trained blocks it holds, from one in a hundred on.
+    /// One chunk of an older translator was enough before, and every library that comes back into the plan has one, its
+    /// old record: on 2026-12-26 boots rewrote the image four times in half an hour, for 0.33% of the blocks and less.
+    pub fn rebuild_due(&self) -> Option<String> {
+        if !self.image_present {
+            return Some("no image for this translator and placement table".into());
+        }
+        if self.coverage_low.is_some() {
+            return Some(format!("the image holds {} of {} chunks", self.image_chunks, self.total));
+        }
+        // what a translator update made stale, and what an update that was then stopped had built of it (the biggest
+        // chunks first: by the ones still stale alone, no boot would finish an update stopped near its end)
+        let old = |c: &ChunkStatus| c.state == "stale" && c.reasons.iter().any(|r| r.starts_with("translator update"));
+        let lacks: Vec<&ChunkStatus> = self.chunks.iter().filter(|c| c.built_since || old(c)).collect();
+        // few blocks that matter all the same: every process calls the stubs (stub_sources), and no other phone's
+        // update builds this phone's apps
+        if let Some(c) = lacks.iter().find(|c| c.kind == Kind::App || c.name.starts_with(STUB_CHUNKS)) {
+            return Some(format!("the image lacks {}", c.name));
+        }
+        let lacking: usize = lacks.iter().map(|c| c.hot_blocks).sum();
+        let all: usize = self.chunks.iter().map(|c| c.hot_blocks).sum();
+        (lacking > 0 && lacking * 100 >= all).then(|| format!("the image lacks {lacking} of {all} trained blocks (from an older translator, or a stopped update)"))
     }
 }
 
@@ -1091,12 +1123,14 @@ pub struct BuildOpts {
     /// AOT cache 1: build nothing, assemble the image for the current placement from the chunks that are up to date
     /// (seconds: brings back an image after its key changed without one, e.g. a placement edit)
     pub assemble_only: bool,
+    /// a boot's update: build only if `Status::rebuild_due` says so once the cache dir's lock is held
+    pub if_due: bool,
 }
 
 impl Default for BuildOpts {
     fn default() -> Self {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        BuildOpts { workers: (n / 2).max(1), full: false, measure: false, cancel: Arc::new(AtomicBool::new(false)), only: None, force: false, assemble_only: false }
+        BuildOpts { workers: (n / 2).max(1), full: false, measure: false, cancel: Arc::new(AtomicBool::new(false)), only: None, force: false, assemble_only: false, if_due: false }
     }
 }
 
@@ -1138,7 +1172,34 @@ pub fn build(p: &Paths, cfg: &Config, opts: &BuildOpts, on_progress: &mut dyn Fn
         bail!("{why}");
     }
     let _lock = Lock::acquire(&jc_lock_path(p), "the AOT cache")?;
-    let r = build_locked(p, cfg, opts, on_progress)?;
+    let mut first = None;
+    if opts.if_due {
+        // the check that asked for this update ran without the lock: phones booted together all found the same image
+        // stale, and each wrote it again after the first had done the work
+        let pl = plan(p, cfg)?;
+        let st = pl.status(p);
+        let Some(why) = st.rebuild_due() else {
+            let message = format!("image {} is good for this translator, left as it is ({} chunks wait for the next update)", st.image, st.stale + st.missing);
+            let r = Progress { state: "done".into(), message, chunks_skipped: st.total, workers: opts.workers, pid: std::process::id(), updated: crate::now_s(), ..Default::default() };
+            on_progress(&r);
+            return Ok(r);
+        };
+        eprintln!("x86sim-aot: {REBUILD_DUE}{why}");
+        first = Some(pl);
+    }
+    let without = if opts.measure {
+        None
+    } else {
+        crate::appcache::without_apps(p, cfg, |sp| {
+            // (another table: another plan)
+            first = None;
+            build_locked(sp, cfg, opts, on_progress)
+        })?
+    };
+    let r = match without {
+        Some(r) => r,
+        None => build_with_plan(p, cfg, opts, first, on_progress)?,
+    };
     // AOT cache 1: every finished update collects what no image, placement or phone uses any more (appcache.rs)
     if r.state == "done" && !opts.measure && !p.is_staged() {
         if let Err(e) = crate::appcache::collect(p, cfg, true) {
@@ -1341,7 +1402,16 @@ fn prefix_lock_path(cfg: &Config) -> PathBuf {
 
 /// An exclusive flock on a lock file, released on drop (the descriptor is close-on-exec: builders don't inherit it).
 pub struct Lock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+/// Unlocked, not just closed: a child another thread is starting has a copy of the descriptor until its exec, and the
+/// lock lasts as long as any copy is open.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl Lock {
@@ -1362,12 +1432,12 @@ impl Lock {
                 }
             }
         }
-        Ok(Lock { _file: f })
+        Ok(Lock { file: f })
     }
     pub fn try_acquire(path: &Path) -> Result<Option<Lock>> {
         use std::os::fd::AsRawFd;
         let f = Self::open(path)?;
-        Ok((unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock { _file: f }))
+        Ok((unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then(|| Lock { file: f }))
     }
 }
 
@@ -1407,10 +1477,36 @@ fn remove_image_files(jc: &Path, select: impl Fn(&str) -> bool) -> std::io::Resu
     Ok(())
 }
 
-/// Delete superseded images and their derived files. Processes that already mapped one keep their mapping.
+/// Delete superseded images and their derived files. Processes that already mapped one keep their mapping. Another
+/// translator's image stays while a phone runs on that translator: without it, each program translates everything live
+/// at its first start in that phone, and from then on has its own copy of the code in memory.
 pub fn drop_other_images(p: &Paths, keep: &str) {
-    let _ = remove_image_files(&p.jc, |n| {
-        !n.starts_with(keep) && n.len() > 40 && n.as_bytes()[32] == b'-' && (n.ends_with(".aot") || n.contains(".aot."))
+    drop_images(&p.jc, keep, &translators_in_use(&p.jc));
+}
+
+/// The translator each phone running on this cache dir loads into the programs it starts. After an update that is still
+/// the one the phone booted with. launchd_sim's environment names both (its maps do not help: it uses no image itself).
+fn translators_in_use(jc: &Path) -> Vec<key::TranslatorFacts> {
+    use crate::boot::proc::{same_path, Proc};
+    // the translator's own default without the variable (iOS 27.0's boots)
+    let cache = |p: &Proc| p.var("X86SIM_A64_JITCACHE_DIR").map(PathBuf::from).or_else(|| Some(Path::new(&p.var("X86SIM_SCRATCH")?).join("jitcache")));
+    Proc::all()
+        .filter(|p| p.comm() == "launchd_sim" && cache(p).is_some_and(|d| same_path(&d, jc)))
+        .map(|p| p.var("X86SIM_A64_JIT").map(|so| key::read_facts(Path::new(&so))).unwrap_or_default())
+        .collect()
+}
+
+fn drop_images(jc: &Path, keep: &str, in_use: &[key::TranslatorFacts]) {
+    // "<cache uuid>-<placement table and CPU, 8 hex digits><code flags, 4><codegen, 4>.aot" (key::build_id). A program
+    // looks for the table it finds when it starts, so nothing finds another table's image any more. A translator of
+    // another key scheme can write the same table and CPU another way: those digits say nothing then.
+    let used = |n: &str| {
+        let codegen = n.get(45..49).and_then(|c| u64::from_str_radix(c, 16).ok());
+        let table = n.get(..41) == keep.get(..41);
+        in_use.iter().any(|t| (table || t.key_scheme != Some(key::KEY_SCHEME)) && (t.codegen.is_none() || t.codegen == codegen))
+    };
+    let _ = remove_image_files(jc, |n| {
+        !n.starts_with(keep) && n.len() > 40 && n.as_bytes()[32] == b'-' && (n.ends_with(".aot") || n.contains(".aot.")) && !used(n)
     });
 }
 
@@ -1484,8 +1580,9 @@ fn build_once(p: &Paths, cfg: &Config, opts: &BuildOpts, first: Option<Plan>, on
             // (truncated: its slot held fewer blocks than the hot set has now, whatever the size estimate says)
             Some(r) if r.slot_size > 0 && r.key == c.key && c.src.kind != Kind::App => (r.state == "truncated" && c.hot.len() as u64 > r.blocks) || c.est_hot + c.est_hot / 8 > r.slot_size,
             // Speed 35: the same library at the same address (only the translator / code-shaping flags changed, e.g. a
-            // codegen bump) is rebuilt in its own slot too: a codegen bump keeps the image's layout and coverage
-            Some(r) if r.slot_size > 0 && r.ident == c.src.ident && r.addr == c.src.addr && c.src.kind != Kind::App => false,
+            // codegen bump) is rebuilt in its own slot too: a codegen bump keeps the image's layout and coverage. Not one whose
+            // slot was too small: it is translated again anyway, and stayed cut off (BiomeLibrary: half of its blocks)
+            Some(r) if r.slot_size > 0 && r.ident == c.src.ident && r.addr == c.src.addr && c.src.kind != Kind::App => r.state == "truncated" && c.hot.len() as u64 > r.blocks,
             _ => true,
         }
     };
@@ -1753,7 +1850,6 @@ fn build_once(p: &Paths, cfg: &Config, opts: &BuildOpts, first: Option<Plan>, on
         ent_paths.insert(c.src.name.clone(), ep);
     }
 
-    let repo = repo_root();
     // AOT cache 1: every runtime's builders run in the one test prefix, and each build ends with `darling shutdown` of
     // it: two builds at once (two runtimes, or before the cache dir lock, two phones' app installs) killed each other's
     // builders ("only 0 of 1 chunks finished"). One build at a time per prefix.
@@ -1798,32 +1894,12 @@ fn build_once(p: &Paths, cfg: &Config, opts: &BuildOpts, first: Option<Plan>, on
         }
         std::fs::write(&jp, s)?;
         let log = std::fs::File::create(work.join(format!("w{i}.log")))?;
-        // capped and low priority: nice 19, idle IO class; one builder per core
-        let mut cmd = Command::new("nice");
-        cmd.args(["-n", "19", "ionice", "-c", "3"])
-            .arg(repo.join("tests/arm64/run.sh"))
-            .arg(repo.join(builder_exe(&cfg.runtime_root)))
-            .current_dir(&repo)
-            .env("A64_DPREFIX", &cfg.test_prefix)
-            // Speed 23: the builder maps this runtime's cache (run.sh defaults to 27.0: another runtime's image
-            // was 27.0 code under the other cache's UUID, and its processes jumped to garbage)
-            .env("A64_RUNTIME", &cfg.runtime_root)
-            .env("TIMEOUT", "86400")
-            .env("X86SIM_A64_AOT_BUILD", "1")
+        // one builder per core
+        let mut cmd = guest_process(cfg, &p.builder_jc(), 86400, log)?;
+        cmd.env("X86SIM_A64_AOT_BUILD", "1")
             .env("X86SIM_A64_AOT_DEVICE_DATA", cfg.device.as_ref().map(|d| d.join("data")).unwrap_or_default())
             .env("X86SIM_A64_AOT_JOB", &jp)
-            .env("X86SIM_A64_JITCACHE_DIR", p.builder_jc())
-            .env("X86SIM_A64_CODECACHE_MB", SLAB_MB.to_string())
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+            .env("X86SIM_A64_CODECACHE_MB", SLAB_MB.to_string());
         let mut child = cmd.spawn().context("starting a builder")?;
         if children.is_empty() {
             // the first one starts the container. A second builder started while the first one's darlingserver had
@@ -2019,7 +2095,7 @@ fn build_once(p: &Paths, cfg: &Config, opts: &BuildOpts, first: Option<Plan>, on
     prog.state = "assembling".into();
     publish(&mut prog, on_progress);
     let prev_chunks = man.image.as_ref().map(|i| i.chunks);
-    let img = assemble(p, &plan, &mut man, &mut prog.pool_clash)?;
+    let img = assemble(p, &plan, &mut man, &mut prog.pool_clash, &opts.cancel)?;
     write_json(&p.manifest(), &man)?;
     if !p.is_staged() {
         drop_other_images(p, &img.file);
@@ -2043,6 +2119,98 @@ fn build_once(p: &Paths, cfg: &Config, opts: &BuildOpts, first: Option<Plan>, on
     }
     publish(&mut prog, on_progress);
     Ok(prog)
+}
+
+/// A process of the builder program in the test prefix, with `jc` as its cache dir: nice 19, idle IO class, a process group
+/// of its own, stopped after `secs`.
+fn guest_process(cfg: &Config, jc: &Path, secs: u32, log: std::fs::File) -> Result<Command> {
+    use std::os::unix::process::CommandExt;
+    let repo = repo_root();
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19", "ionice", "-c", "3"])
+        .arg(repo.join("tests/arm64/run.sh"))
+        .arg(repo.join(builder_exe(&cfg.runtime_root)))
+        .current_dir(&repo)
+        .env("A64_DPREFIX", &cfg.test_prefix)
+        // Speed 23: the builder maps this runtime's cache (run.sh defaults to 27.0: another runtime's image
+        // was 27.0 code under the other cache's UUID, and its processes jumped to garbage)
+        .env("A64_RUNTIME", &cfg.runtime_root)
+        .env("TIMEOUT", secs.to_string())
+        .env("X86SIM_A64_JITCACHE_DIR", jc)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    Ok(cmd)
+}
+
+/// The relocated copy of `image` that a phone's processes map (`<name>.<layout>.map` and its index, 2.4 GB, written by
+/// the first process that finds none while every other one waits for it): made before any process looks for the image.
+/// One process outside the phones loads the image, under its final `name`, from a folder of its own. It runs without
+/// address randomization as theirs do, so it has their layout; the layout's hash also takes the image's inode, so the
+/// folder holds a hard link. Returns the files, moved beside the image.
+fn relocate(p: &Paths, cfg: &Config, image: &Path, name: &str, cancel: &AtomicBool) -> Result<HashSet<String>> {
+    use std::os::unix::process::CommandExt;
+    // another runtime's build may hold the prefix for an hour; the new image does not wait for that
+    let t0 = std::time::Instant::now();
+    let lock = loop {
+        if let Some(lock) = Lock::try_acquire(&prefix_lock_path(cfg))? {
+            break lock;
+        }
+        if t0.elapsed().as_secs() >= 60 || cancel.load(Ordering::Relaxed) {
+            bail!("another build holds the builders' test prefix");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    let _prefix = PrefixHold(lock, cfg);
+    // a container that a killed build left has another layout, and its processes may still write to the folder
+    shutdown_test_prefix(cfg);
+    let dir = p.aot.join("relocate");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let made = (|| {
+        if p.placement().exists() {
+            std::fs::copy(p.placement(), dir.join("placement.txt"))?;
+        }
+        std::fs::hard_link(image, dir.join(name))?;
+        let mut cmd = guest_process(cfg, &dir, 300, std::fs::File::create(dir.join("log"))?)?;
+        // SAFETY: one system call. Darling's container, which this process starts, and what runs in it inherit it
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::personality(libc::ADDR_NO_RANDOMIZE as libc::c_ulong);
+                Ok(())
+            });
+        }
+        let mut child = [(cmd.spawn()?, PathBuf::new(), 0)];
+        while child[0].0.try_wait()?.is_none() {
+            if cancel.load(Ordering::Relaxed) {
+                stop_builders(&mut child);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        publish_copy(&dir, name, &p.jc)?.with_context(|| std::fs::read_to_string(dir.join("log")).ok().and_then(|l| l.lines().last().map(String::from)).unwrap_or_default())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    made
+}
+
+/// Moves the files derived from the image `name` from `dir` to `jc`; None, and nothing moved, unless they are complete:
+/// the index is the last one written.
+fn publish_copy(dir: &Path, name: &str, jc: &Path) -> Result<Option<HashSet<String>>> {
+    let mut files: HashSet<String> = std::fs::read_dir(dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    files.retain(|n| n.starts_with(name) && n != name && !n.contains(".tmp.") && !n.ends_with(".lock"));
+    if !files.iter().any(|n| n.ends_with(".map.idx")) {
+        return Ok(None);
+    }
+    for n in &files {
+        std::fs::rename(dir.join(n), jc.join(n))?;
+    }
+    Ok(Some(files))
 }
 
 /// SIGTERM to each builder's process group (they run in their own), then reaped
@@ -2252,7 +2420,7 @@ impl ChunkFile {
 
 /// Assembles the image from every built chunk of the plan. `dropped` gets the chunks left out because their constant
 /// pool clashed with another chunk's (their records are marked "conflict": stale, rebuilt by the next build).
-pub fn assemble(p: &Paths, plan: &Plan, man: &mut Manifest, dropped: &mut Vec<String>) -> Result<Image> {
+pub fn assemble(p: &Paths, plan: &Plan, man: &mut Manifest, dropped: &mut Vec<String>, cancel: &AtomicBool) -> Result<Image> {
     // X86SIM_AOT_DEBUG=1: the plan's chunks this image leaves out, and why
     if std::env::var_os("X86SIM_AOT_DEBUG").is_some() {
         for c in plan.chunks.iter().filter(|c| c.want > 0) {
@@ -2373,11 +2541,15 @@ pub fn assemble(p: &Paths, plan: &Plan, man: &mut Manifest, dropped: &mut Vec<St
     w.write_all(&pool)?;
     w.flush()?;
     drop(w);
+    let copy = relocate(p, &plan.cfg, &tmp, &plan.image_name, cancel).unwrap_or_else(|e| {
+        eprintln!("x86sim-aot: no relocated copy of the new image, the first process that uses it writes one: {e:#}");
+        HashSet::new()
+    });
     std::fs::rename(&tmp, &out)?;
     let size = std::fs::metadata(&out)?.len();
     // the replaced image's derived files (.map/.idx/.prelude of any layout); images of other keys go once the
     // placement that names this image is the current one (drop_other_images)
-    remove_image_files(&p.jc, |n| n.starts_with(&plan.image_name) && n != plan.image_name)?;
+    remove_image_files(&p.jc, |n| n.starts_with(&plan.image_name) && n != plan.image_name && !copy.contains(n))?;
     let img = Image { file: plan.image_name.clone(), size, code_size, chunks: files.len(), blocks: n[0], built_at: crate::now_s() };
     man.image = Some(img.clone());
     Ok(img)
@@ -2585,6 +2757,55 @@ mod tests {
     }
 
     #[test]
+    fn an_image_stays_while_a_phone_runs_on_its_translator() {
+        let jc = crate::dev::testutil::tmp("images-in-use");
+        let uuid = "0112233445566778899aabbccddeeff0";
+        let keep = format!("{uuid}-1bd40a900006005b.aot");
+        let old = format!("{uuid}-1bd40a900006005a.aot");
+        let old_map = format!("{old}.0000000000000001.map");
+        // an older translator's still, and the old one's with another placement table
+        let gone = [format!("{uuid}-1bd40a900006004d.aot"), format!("{uuid}-7702d5fd0006005a.aot")];
+        std::fs::create_dir_all(&jc).unwrap();
+        for f in [&keep, &old, &old_map, &gone[0], &gone[1]] {
+            std::fs::write(jc.join(f), "data").unwrap();
+        }
+        let phone = |codegen, scheme| key::TranslatorFacts { codegen: Some(codegen), key_scheme: Some(scheme), dyld_patches: None };
+        let left = || std::fs::read_dir(&jc).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect::<HashSet<_>>();
+        // a phone whose translator can't be read: in doubt all stay
+        drop_images(&jc, &keep, &[Default::default()]);
+        assert_eq!(left().len(), 5);
+        // a translator that keys the same table another way
+        drop_images(&jc, &keep, &[phone(0x5a, key::KEY_SCHEME - 1)]);
+        assert_eq!(left(), HashSet::from([keep.clone(), old.clone(), old_map.clone(), gone[1].clone()]));
+        drop_images(&jc, &keep, &[phone(0x5b, key::KEY_SCHEME), phone(0x5a, key::KEY_SCHEME)]);
+        assert_eq!(left(), HashSet::from([keep.clone(), old.clone(), old_map.clone()]));
+        // the last phone on the old translator stopped
+        drop_images(&jc, &keep, &[phone(0x5b, key::KEY_SCHEME)]);
+        assert_eq!(left(), HashSet::from([keep]));
+        std::fs::remove_dir_all(jc).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_relocated_copy_is_published() {
+        let jc = crate::dev::testutil::tmp("publish-copy");
+        let dir = jc.join("relocate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "0112233445566778899aabbccddeeff0-1111111111111111.aot";
+        let (map, idx, prelude) = (format!("{name}.0000000000000001.map"), format!("{name}.0000000000000001.map.idx"), format!("{name}.prelude.01"));
+        // the writer was killed: the map has its final name, the index does not
+        for f in [name, &map, &format!("{map}.lock"), &format!("{idx}.tmp.7"), &prelude, "placement.txt", "log"] {
+            std::fs::write(dir.join(f), "data").unwrap();
+        }
+        assert!(publish_copy(&dir, name, &jc).unwrap().is_none());
+        assert!(dir.join(&map).exists() && !jc.join(&map).exists());
+        std::fs::write(dir.join(&idx), "index").unwrap();
+        assert_eq!(publish_copy(&dir, name, &jc).unwrap(), Some(HashSet::from([map, idx, prelude])));
+        // the image itself, the lock, the table and the log stay behind
+        assert_eq!(std::fs::read_dir(&jc).unwrap().count(), 4);
+        std::fs::remove_dir_all(jc).unwrap();
+    }
+
+    #[test]
     fn app_dirs_prefer_the_build_phone_and_keep_one_path_per_device() {
         let var = scratch().join(format!("app-dirs-{}", std::process::id()));
         let a = var.join("device-a64-a");
@@ -2786,7 +3007,7 @@ mod tests {
     #[test]
     fn a_key_changed_by_the_translator_alone_reads_as_a_translator_update() {
         // same file, address and codegen, another key: the translator's flags or the host CPU features changed (as
-        // every chunk did with a663a2dd). The boot rebuilds on "[translator update" by itself.
+        // every chunk did with a663a2dd). Status::rebuild_due looks for these words.
         let d = std::env::temp_dir().join(format!("aot-keychg-test-{}", std::process::id()));
         let p = Paths::new(&d);
         std::fs::create_dir_all(p.chunks()).unwrap();
@@ -2809,6 +3030,44 @@ mod tests {
         let (state, why) = chunk_state(&p, &m, &c);
         assert_eq!(state, "stale");
         assert!(why[0].starts_with("translator update"), "{why:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_boot_rebuilds_the_image_for_a_hundredth_of_its_trained_blocks() {
+        let d = std::env::temp_dir().join(format!("aot-due-test-{}", std::process::id()));
+        let p = Paths::new(&d);
+        std::fs::create_dir_all(p.chunks()).unwrap();
+        for f in [d.join("i.aot"), p.chunks().join("c.aotc")] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        // chunks as (name, their build's key: "k" is this translator's, when they were built, trained blocks) with an
+        // image assembled at 10
+        let due = |chunks: &[(&str, &str, u64, usize)]| {
+            let mut m = Manifest { image: Some(Image { file: "i.aot".into(), chunks: chunks.len(), built_at: 10, ..Default::default() }), ..Default::default() };
+            let mut pl = Plan { cfg: Config::default(), cache_uuid: String::new(), build: 0, image_name: "i.aot".into(), chunks: vec![], hot: Hot { blocks: vec![], files: 0, total: 0, live: vec![] } };
+            for &(name, key, built_at, hot) in chunks {
+                m.chunks.insert(name.into(), ChunkRec { name: name.into(), key: key.into(), ident: "u.1".into(), file: Some("c.aotc".into()), state: "built".into(), built_at, ..Default::default() });
+                let kind = if name.starts_with("Containers/") { Kind::App } else { Kind::Cache };
+                let src = Source { name: name.into(), kind, ident: "u.1".into(), addr: 0, ranges: vec![], code_bytes: 0 };
+                let rank = if name == "live" { hot::LIVE_RANK } else { 1 };
+                pl.chunks.push(PlanChunk { key: "k".into(), src, hot: vec![(0, rank); hot], est_hot: 0, est_full: 0, want: 1 << 20, feature: None, placed_path: None, foreign: false });
+            }
+            write_json(&p.manifest(), &m).unwrap();
+            pl.status(&p).rebuild_due()
+        };
+        assert_eq!(due(&[("a", "k", 5, 99_000), ("b", "old", 5, 900)]), None);
+        assert!(due(&[("a", "k", 5, 99_000), ("b", "old", 5, 1000)]).is_some());
+        // blocks phones translated live never do it (X86SIM_AOT_AUTOUPDATE=1 does)
+        assert_eq!(due(&[("a", "k", 5, 99_000), ("live", "k", 5, 50_000)]), None);
+        // an update stopped near its end, or while it assembled the image: what it built is not in there either
+        assert!(due(&[("a", "k", 5, 97_000), ("b", "k", 20, 2900), ("c", "old", 5, 100)]).is_some());
+        assert!(due(&[("a", "k", 5, 97_000), ("b", "k", 20, 3000)]).is_some());
+        // the libsystem stubs and this phone's apps: however few blocks they hold
+        assert!(due(&[("a", "k", 5, 99_000), ("x86sim-stubs/libsystem_platform.dylib", "old", 5, 1)]).is_some());
+        assert!(due(&[("a", "k", 5, 99_000), ("Containers/X/A.app/A", "old", 5, 1)]).is_some());
+        std::fs::remove_file(d.join("i.aot")).unwrap();
+        assert!(due(&[("a", "k", 5, 99_000)]).is_some());
         std::fs::remove_dir_all(&d).ok();
     }
 

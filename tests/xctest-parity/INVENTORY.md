@@ -7,7 +7,7 @@ Apple's simulator. Status:
 
 - **covered**: a scenario runs it on both sides and the comparison passes (field by field, see `golden/`)
 - **differs**: a scenario runs it; the comparison fails (the report names the fields), work open
-- **tolerated**: covered, with an allowlist entry (`allowlist.py`) tied to docs/TESTING.md "Differences from Xcode"
+- **tolerated**: covered, with an allowlist entry (`allowlist.py`) tied to docs/reference/TESTING.md "Differences from Xcode"
 - **gap**: not checked yet (reason)
 - **n/a**: Apple's simulator does not do it (evidence)
 

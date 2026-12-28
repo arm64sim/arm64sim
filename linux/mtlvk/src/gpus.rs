@@ -4,8 +4,9 @@
 //! A GPU is named by its Vulkan deviceUUID, which the spec keeps the same across processes, reboots and driver
 //! versions, with its PCI vendor:device as a fallback (RADV derives its UUID from the PCI address, so a card moved to
 //! another slot gets a new one): MTLVK_DEVICE_ID="<uuid>,<vendor>:<device>" takes the first that matches. "cpu" is a
-//! software device (lavapipe: everything on the CPU, no GPU at all), "auto" (or unset) mtlvk's own pick. The loader's
-//! order, which MTLVK_DEVICE=<n> indexes, can change between boots.
+//! software device (lavapipe: everything on the CPU, no GPU at all), "auto" (or unset) mtlvk's own pick. vrooom, the
+//! other software device that comes with x86Sim, is taken only when its id names it. The loader's order, which
+//! MTLVK_DEVICE=<n> indexes, can change between boots.
 
 use metal2vulkan_runtime::PhysicalDevice;
 use std::io::Write;
@@ -25,9 +26,16 @@ pub struct Gpu {
     pub missing: Vec<String>,
 }
 
+/// vrooom's vendor:device
+const VROOOM: &str = "1ae0:56520001";
+
 impl Gpu {
     pub fn pci(&self) -> String {
         format!("{:04x}:{:04x}", self.vendor_id, self.device_id)
+    }
+    /// Never auto's pick nor what "cpu" means: newer and less tested than lavapipe
+    fn only_by_name(&self) -> bool {
+        self.pci() == VROOOM
     }
     /// The setting's form: the UUID, then vendor:device
     pub fn id(&self) -> String {
@@ -83,13 +91,12 @@ pub fn want() -> String {
     }
 }
 
-/// The lavapipe that comes with x86Sim (build/lavapipe.sh: Mesa's CPU Vulkan driver with LLVM linked in, and a copy of
-/// the Vulkan loader): `<mtlvk's dir>/../lavapipe`, which is linux/mtlvk/target/lavapipe in a checkout and in an
-/// AppImage's payload
-fn bundled_dir() -> Option<std::path::PathBuf> {
+/// A software driver that comes with x86Sim, by its manifest: "lavapipe/x86sim_lvp_icd.json" (build/lavapipe.sh: Mesa's CPU
+/// Vulkan driver with LLVM linked in, and a copy of the Vulkan loader) or "vrooom/vrooom_icd.json" (build/vrooom.sh),
+/// under `<mtlvk's dir>/..`, which is linux/mtlvk/target in a checkout and in an AppImage's payload
+fn bundled(manifest: &str) -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let d = exe.parent()?.parent()?.join("lavapipe");
-    d.join("lvp_icd.json").exists().then_some(d)
+    Some(exe.parent()?.parent()?.join(manifest)).filter(|p| p.exists())
 }
 
 /// $XDG_DATA_HOME, else ~/.local/share
@@ -106,9 +113,13 @@ fn system_lavapipe() -> bool {
     dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("lvp_icd"))
 }
 
+/// The manifest of the lavapipe that comes with x86Sim. Its name is not the distribution's (lvp_icd.json,
+/// lvp_icd.x86_64.json), so the loader can be told to leave theirs out by name and keep ours
+const OWN_LAVAPIPE: &str = "x86sim_lvp_icd.json";
+
 /// A software Vulkan driver's manifest to add to the loader's search: MTLVK_LAVAPIPE_ICD, else
-/// $XDG_DATA_HOME/x86sim/lavapipe/lvp_icd.json (a user's own unpacked lavapipe), else, when the distribution has none
-/// installed (the loader finds that one itself, and two would list the CPU twice), the one that comes with x86Sim.
+/// $XDG_DATA_HOME/x86sim/lavapipe/lvp_icd.json (a user's own unpacked lavapipe), else the one that comes with x86Sim,
+/// also when the distribution has one (`prefer_own_lavapipe`)
 fn lavapipe_icd() -> Option<String> {
     if let Some(p) = std::env::var_os("MTLVK_LAVAPIPE_ICD").filter(|p| !p.is_empty()) {
         return Some(p.to_string_lossy().into_owned());
@@ -116,10 +127,28 @@ fn lavapipe_icd() -> Option<String> {
     if let Some(p) = data_home().map(|d| d.join("x86sim/lavapipe/lvp_icd.json")).filter(|p| p.exists()) {
         return Some(p.to_string_lossy().into_owned());
     }
-    if system_lavapipe() {
-        return None;
+    bundled(&format!("lavapipe/{OWN_LAVAPIPE}")).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// When ours is the lavapipe to use and the distribution has one too: the loader leaves the distribution's out
+/// (VK_LOADER_DRIVERS_DISABLE, by manifest name; loaders before 1.3.234 ignore it and list the CPU twice) and loads
+/// ours, for every choice, as it loaded theirs for every choice before. Ours is built with an LLVM that is checked
+/// against x86sim#905 (LLVM 20, which Ubuntu 24.04's Mesa uses, drew no SwiftUI path fills in one winding direction).
+fn prefer_own_lavapipe() {
+    let Some(icd) = lavapipe_icd().filter(|p| p.ends_with(OWN_LAVAPIPE)) else { return };
+    if !system_lavapipe() {
+        return;
     }
-    bundled_dir().map(|d| d.join("lvp_icd.json").to_string_lossy().into_owned())
+    let mut v = std::env::var("VK_LOADER_DRIVERS_DISABLE").unwrap_or_default();
+    if !v.split(',').any(|p| p == "lvp_icd*") {
+        if !v.is_empty() {
+            v.push(',');
+        }
+        v.push_str("lvp_icd*");
+        // main's first steps, before any other thread starts
+        std::env::set_var("VK_LOADER_DRIVERS_DISABLE", v);
+    }
+    add_driver(Some(icd));
 }
 
 /// A host with no Vulkan loader at all (a server, a container): load the copy beside the bundled lavapipe, so the
@@ -130,7 +159,7 @@ fn ensure_loader() {
         if !libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null() {
             return;
         }
-        let Some(lib) = bundled_dir().map(|d| d.join("libvulkan.so.1")).filter(|p| p.exists()) else { return };
+        let Some(lib) = bundled("lavapipe/libvulkan.so.1") else { return };
         let Ok(c) = std::ffi::CString::new(lib.to_string_lossy().as_bytes()) else { return };
         if libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null() {
             eprintln!("mtlvk: no Vulkan loader on this computer, and {} did not load", lib.display());
@@ -144,8 +173,8 @@ fn ensure_loader() {
 /// Other drivers ignore the name.
 const DRIVER_OPTIONS: &[(&str, &str)] = &[("hk_enable_vertex_pipeline_stores_atomics", "true")];
 
-/// Before the Vulkan instance: the driver options, and let the loader also find a lavapipe that is not installed
-/// system-wide, when the list or a CPU device is wanted (a GPU choice does not load it)
+/// Before the Vulkan instance: the driver options, and let the loader also find a lavapipe that is not installed system-wide, and vrooom, when
+/// the list or that device is wanted (a GPU choice loads neither, but ours instead of a distribution's, as above)
 pub fn prepare_loader(listing: bool) {
     for (k, v) in DRIVER_OPTIONS {
         if std::env::var_os(k).is_none() {
@@ -153,11 +182,29 @@ pub fn prepare_loader(listing: bool) {
             std::env::set_var(k, v);
         }
     }
-    if !(listing || want() == "cpu") {
+    prefer_own_lavapipe();
+    let want = want();
+    let vrooom = want.to_ascii_lowercase().contains(VROOOM);
+    if !(listing || want == "cpu" || vrooom) {
         return;
     }
     ensure_loader();
-    let Some(icd) = lavapipe_icd() else { return };
+    if listing || want == "cpu" {
+        add_driver(lavapipe_icd());
+    }
+    if listing || vrooom {
+        add_driver(bundled("vrooom/vrooom_icd.json").map(|p| p.to_string_lossy().into_owned()));
+    }
+    if vrooom && std::env::var_os("VROOOM_THREADS").is_none() {
+        // its own default is a worker per hardware thread but one: more than 8 cost CPU time and drew no more frames
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::env::set_var("VROOOM_THREADS", (n - 1).clamp(1, 8).to_string());
+    }
+}
+
+/// Add a driver's manifest to the loader's search
+fn add_driver(icd: Option<String>) {
+    let Some(icd) = icd else { return };
     let mut v = std::env::var("VK_ADD_DRIVER_FILES").unwrap_or_default();
     if !v.split(':').any(|p| p == icd) {
         if !v.is_empty() {
@@ -235,8 +282,8 @@ pub fn describe(instance: &ash::Instance, physical: &[PhysicalDevice]) -> Vec<Gp
 }
 
 /// mtlvk's own pick among the usable, in order: discrete GPUs, then integrated ones, then the rest, a CPU device last
-/// (in the loader's order within each). The floor reads only what a device reports; the next is tried when creating
-/// the first fails (`main::open_device`).
+/// (in the loader's order within each), never vrooom. The floor reads only what a device reports; the next is tried
+/// when creating the first fails (`main::open_device`).
 fn auto(g: &[Gpu]) -> Vec<usize> {
     let rank = |k: &str| match k {
         "discrete" => 0,
@@ -244,7 +291,7 @@ fn auto(g: &[Gpu]) -> Vec<usize> {
         "cpu" => 3,
         _ => 2,
     };
-    let mut v: Vec<&Gpu> = g.iter().filter(|g| g.usable).collect();
+    let mut v: Vec<&Gpu> = g.iter().filter(|g| g.usable && !g.only_by_name()).collect();
     v.sort_by_key(|g| (rank(g.kind), g.index));
     v.into_iter().map(|g| g.index).collect()
 }
@@ -253,7 +300,7 @@ fn auto(g: &[Gpu]) -> Vec<usize> {
 fn named(g: &[Gpu], want: &str) -> Option<usize> {
     let ok = || g.iter().filter(|g| g.usable);
     if want == "cpu" {
-        return ok().find(|g| g.kind == "cpu").map(|g| g.index);
+        return ok().find(|g| g.kind == "cpu" && !g.only_by_name()).map(|g| g.index);
     }
     if let Some(n) = want.strip_prefix("index:") {
         // MTLVK_DEVICE=<n>: the n-th usable one, in the loader's order (as before)
@@ -410,5 +457,17 @@ mod tests {
         let (v, note) = pick(&l, "ffffffff-0000-0000-0000-000000000000").unwrap();
         assert!(v == [2, 0, 1] && note.is_some());
         assert_eq!(l[2].id(), "db9f2c19-5281-1700-f6e4-7ed08fa734f0,10de:2b85");
+    }
+    #[test]
+    fn vrooom_only_by_name() {
+        let vrooom = g(0, "cpu", "56524f4f-4f4d-2d44-4556-2d3030303031", 0x1ae0, 0x5652_0001);
+        assert_eq!(vrooom.pci(), VROOOM);
+        let id = vrooom.id();
+        let mut l = vec![vrooom, g(1, "cpu", "6d657361-3236-2e32-2e35-000000000000", 0x10005, 0)];
+        assert_eq!(pick(&l, "auto").unwrap(), (vec![1], None));
+        assert_eq!(pick(&l, "cpu").unwrap(), (vec![1], None));
+        assert_eq!(pick(&l, &id).unwrap(), (vec![0], None));
+        l.pop();
+        assert!(pick(&l, "auto").is_none() && pick(&l, "cpu").is_none());
     }
 }

@@ -84,7 +84,8 @@ impl Hub {
         *k.write() += 1;
     }
     pub fn phone(&self, id: &str) -> Option<Phone> {
-        self.phones.read().iter().find(|p| p.id == id || p.name == id).cloned()
+        let phones = self.phones.read();
+        phones.iter().find(|p| p.id == id).or_else(|| phones.iter().find(|p| p.name == id)).cloned()
     }
 }
 

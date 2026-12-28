@@ -108,16 +108,62 @@ static void ownInstall(NSString* path) {
 	MSG(void, id, SEL, id, BOOL, id, id)(NSClassFromString(@"IXAppInstallCoordinator"),
 		sel_getUid("installApplication:consumeSource:options:completion:"), url, NO, opts, completion);
 	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+	saveApps();
 	fprintf(logf_, "install %s (%s): %s\n", path.UTF8String, bid.UTF8String ?: "?", result.UTF8String); fflush(logf_);
 }
+
+#if !TARGET_OS_SIMULATOR
+// x86Sim (retail): iDroid's installer installs without installd (the bundle in a container of containermanagerd's,
+// then registered with LaunchServices), and InstallCoordination drops an uninstall's request there
+// (NSCocoaErrorDomain 4097). The other way round: core has removed the app's containers from the device's disk (core
+// apps.rs; they are root's in the device, this job is the mobile user), and LaunchServices forgets the app, as
+// SpringBoard then does: the app alone, as installd's uninstall does (unregisterApplication: with its bundle's URL,
+// which LaunchServices still has; installd's entitlements com.apple.private.coreservices.can-register-install-results
+// and can-perform-rebuild-registration: 0.2 s), else a rebuild of the database (installd enumerates every installed
+// item for that: some 30 s on an iPhone 14).
+static BOOL forgetApp(NSString* bid, NSError** err) {
+	id ws = MSG(id, id, SEL)(NSClassFromString(@"LSApplicationWorkspace"), sel_getUid("defaultWorkspace"));
+	id proxy = MSG(id, id, SEL, id)(NSClassFromString(@"LSApplicationProxy"), sel_getUid("applicationProxyForIdentifier:"), bid);
+	NSURL* url = MSG(id, id, SEL)(proxy, sel_getUid("bundleURL"));
+	if (url && MSG(BOOL, id, SEL, id)(ws, sel_getUid("unregisterApplication:"), url) && !MSG(BOOL, id, SEL, id)(ws, sel_getUid("applicationIsInstalled:"), bid))
+		return YES;
+	MSG(BOOL, id, SEL, BOOL, BOOL, BOOL)(ws, sel_getUid("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:"), YES, NO, NO);
+	if (!MSG(BOOL, id, SEL, id)(ws, sel_getUid("applicationIsInstalled:"), bid)) return YES;
+	if (err) *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:@{ NSLocalizedDescriptionKey: @"LaunchServices still lists the app (is its bundle still there?)" }];
+	return NO;
+}
+#endif
 
 static void ownUninstall(NSString* bid) {
 	dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
 	NSError* err = nil;
+#if TARGET_OS_SIMULATOR
 	BOOL ok = MSG(BOOL, id, SEL, id, BOOL, BOOL, NSError**)(NSClassFromString(@"IXAppInstallCoordinator"),
 		sel_getUid("uninstallAppWithBundleID:requestUserConfirmation:waitForDeletion:error:"), bid, NO, YES, &err);
+#else
+	BOOL ok = forgetApp(bid, &err);
+#endif
+	saveApps();
 	fprintf(logf_, "uninstall %s: %s %s\n", bid.UTF8String, ok ? "ok" : "failed", err.description.UTF8String ?: "");
 	fflush(logf_);
+}
+
+// x86Sim: an app FrontBoard can open, asked every 250 ms for up to `wait` s. A retail device's installs are not
+// installd's (iDroid's installer: core retail/install.rs), and FrontBoard learns such an app a few seconds after
+// LaunchServices does: an open meanwhile failed (FBSOpenApplicationServiceErrorDomain 4), so the install answers once
+// this does, as an install a simulator answers can be launched at once.
+static NSDictionary* ownCanOpen(NSString* bid, double wait) {
+	dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+	id svc = MSG(id, id, SEL)(NSClassFromString(@"FBSSystemService"), sel_getUid("sharedService"));
+	SEL can = sel_getUid("canOpenApplication:reason:");
+	if (![bid isKindOfClass:NSString.class] || ![svc respondsToSelector:can]) return @{ @"ok": @NO, @"error": @"no bundle id, or no canOpenApplication:reason:" };
+	NSDate* end = [NSDate dateWithTimeIntervalSinceNow:wait];
+	long long reason = 0;
+	while (!MSG(BOOL, id, SEL, id, long long*)(svc, can, bid, &reason)) {
+		if (end.timeIntervalSinceNow <= 0) return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"FrontBoard cannot open %@ (reason %lld)", bid, reason] };
+		usleep(250000);
+	}
+	return @{ @"ok": @YES, @"ms": @((long) ((wait - end.timeIntervalSinceNow) * 1000)) };
 }
 
 // simctl terminate. FrontBoard (FBSSystemService) ends the app, as CoreSimulatorBridge asks it; its completion often

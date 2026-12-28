@@ -44,8 +44,12 @@ pub fn extends(name: &str, a: &Value) -> bool {
     name == "wait_for" && axact::Expect::of(a).conditions()
 }
 
-/// A call of one of its tools (mod.rs FAMILIES asks it for no other)
+/// A call of one of its tools (mod.rs FAMILIES asks it for no other); None: `batch`, which mod.rs runs (its steps go
+/// through mod.rs's dispatch)
 pub fn call(name: &str, a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::Instance>) -> Option<anyhow::Result<String>> {
+    if name == "batch" {
+        return None;
+    }
     if name == "wait" && a["still"] != true && !a["seconds"].is_null() {
         return Some(wait(&a["seconds"]));
     }

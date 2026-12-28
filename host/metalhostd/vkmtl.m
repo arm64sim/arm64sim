@@ -1584,6 +1584,7 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 - (void)setFrontFacingWinding:(MTLWinding)w { uint32_t c[2] = { (uint32_t)w, 0 }; [self cmd:VKMTL_C_RE_WINDING data:c size:8]; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)m { uint32_t c[2] = { (uint32_t)m, 0 }; [self cmd:VKMTL_C_RE_FILL data:c size:8]; }
 - (void)setDepthClipMode:(MTLDepthClipMode)m { uint32_t c[2] = { (uint32_t)m, 0 }; [self cmd:VKMTL_C_RE_DEPTH_CLIP data:c size:8]; }
+- (void)setDepthClipModeSPI:(MTLDepthClipMode)m { [self setDepthClipMode:m]; }  // the simulator's client calls this one
 - (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)cl {
 	struct { float b, s, cl; uint32_t pad; } c = { b, s, cl, 0 };
 	[self cmd:VKMTL_C_RE_DEPTH_BIAS data:&c size:sizeof(c)];

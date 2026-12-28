@@ -73,8 +73,10 @@ bool is_fast_fill(const void *fn) {
     return false;
 }
 void *dsym(const char *name) {
-    if (!(getenv("X86SIM_A64_FASTFILL") && atoi(getenv("X86SIM_A64_FASTFILL")) == 0))
+    static const bool fast_fill = !(getenv("X86SIM_A64_FASTFILL") && atoi(getenv("X86SIM_A64_FASTFILL")) == 0);
+    if (fast_fill)
         for (const auto &f : kFast) if (!strcmp(name, f.n)) return f.f;
+    if (const auto p = native_export(name)) return *p;
     return g_darwin->dlsym((void *)-2 /* RTLD_DEFAULT */, name);
 }
 
@@ -236,15 +238,16 @@ static bool load_cached_paths(const std::string &cache, const std::string &root)
                     if (mt || ino) { close(fd); return true; }
                 }
                 if (const char *e = getenv("X86SIM_A64_DYLD_HIDE_CACHED"); e && atoi(e) == 0) { close(fd); return false; }
-                g_cached_paths.reserve(ic);
-                for (uint32_t i = 0; i < ic; i++) {
-                    uint32_t po;  // dyld_cache_image_info.pathFileOffset
-                    memcpy(&po, raw.data() + (size_t)i * 32 + 24, 4);
-                    char p[512];
-                    ssize_t n = pread(fd, p, sizeof p - 1, po);
-                    if (n <= 0) continue;
-                    p[n] = 0;
-                    g_cached_paths.emplace(p);
+                // dyld_cache_image_info.pathFileOffset: the paths lie together, so one read has them all
+                auto path_off = [&raw](uint32_t i) { uint32_t po; memcpy(&po, raw.data() + (size_t)i * 32 + 24, 4); return po; };
+                uint32_t lo = ~0u, hi = 0;
+                for (uint32_t i = 0; i < ic; i++) { lo = std::min(lo, path_off(i)); hi = std::max(hi, path_off(i)); }
+                const size_t len = hi - lo < (64u << 20) ? (size_t)(hi - lo) + 1024 : 0;  // PATH_MAX past the last one's start
+                std::vector<char> paths(len + 1);  // and a NUL
+                if (len && pread(fd, paths.data(), len, lo) > 0) {
+                    g_cached_paths.reserve(ic);
+                    for (uint32_t i = 0; i < ic; i++)
+                        if (const char *p = &paths[path_off(i) - lo]; *p) g_cached_paths.emplace(p);
                 }
             }
         }
@@ -306,6 +309,36 @@ static int open_rooted_dir(const char *path, int flags) {
     g_rooted_dir_fds[fd] = real + g_sim_root.size();
     return fd;
 }
+// x86sim#951: dyld_sim keeps the shared cache's file (and its images') by its file system ID and inode (FileIdTuple) and asks
+// fsgetpath for the path again: _dyld_shared_cache_file_path() answered NULL, and CloudKit's cloudd, which makes a string of it,
+// ended at every start on iOS 26.5. Darling's fsgetpath finds no file by its ID, so it answers from the files dyld_sim opened.
+static std::mutex g_opened_mu;
+static std::unordered_map<u64, std::string> g_opened;  // inode -> the path dyld_sim opened the file by
+static void remember_opened(int fd, const char *path) {
+    static auto *dfstat = (int (*)(int, void *))dsym("fstat$INODE64");
+    u64 st[18];  // Darwin's struct stat64: st_ino at 8
+    if (dfstat(fd, st) != 0) return;
+    std::lock_guard<std::mutex> l(g_opened_mu);
+    g_opened[st[1]] = path;
+}
+// fsgetpath(buf, size, fsid, objid): the path's length with its NUL
+static void h_helper_fsgetpath(GuestThread &t, u32 i) {
+    {
+        std::lock_guard<std::mutex> l(g_opened_mu);
+        if (auto it = g_opened.find(t.x(3)); it != g_opened.end()) {
+            const size_t n = it->second.size() + 1;
+            if (n > t.x(1)) {
+                set_guest_errno(63);  // ENAMETOOLONG
+                t.set_x(0, (u64)(int64_t)-1);
+            } else {
+                memcpy((void *)t.x(0), it->second.c_str(), n);
+                t.set_x(0, n);
+            }
+            return;
+        }
+    }
+    h_generic(t, i);
+}
 static void h_helper_open(GuestThread &t, u32) {
     const char *path = (const char *)t.x(0);
     int fd = stub_fd_for_path(path);
@@ -330,6 +363,7 @@ static void h_helper_open(GuestThread &t, u32) {
         return;
     }
     if (g_trace) logf("dyld_sim open %s -> %d", path, fd);
+    if (fd >= 0) remember_opened(fd, path);
     tl_open_place = fd >= 0 ? placement_find(path) : nullptr;
     // RAM 14: placement keys are real paths; a framework moved into the OS cryptex is opened through its symlink
     // (System/Library/PrivateFrameworks/MobileSafariUI.framework -> ../../../System/Cryptexes/OS/...), so the suffix
@@ -561,13 +595,21 @@ static void h_helper_abort(GuestThread &t, u32 i) {
     else abort();
 }
 
+// vm_protect(task, address, size, set_maximum, protection). dyld makes the 128 KB pools of its own heap read-only between
+// uses: ~290 calls in each process start, each with a TLB flush (~5 ms in all). They stay writable instead: the calls that
+// make them writable again then change nothing.
+static void h_helper_vm_protect(GuestThread &t, u32 i) {
+    if (t.x(1) >= 0x100000000000ull && t.x(2) == 0x20000 && !(u32)t.x(3) && (u32)t.x(4) == 1 /* VM_PROT_READ */) { t.set_x(0, 0); return; }
+    h_generic(t, i);
+}
+
 static u64 build_syscall_helpers() {
     struct H { const char *native; Handler h; };
     static const H table[] = {
         {"open", h_helper_open}, {"close", nullptr}, {"pread", nullptr}, {"write", nullptr}, {"mmap", h_helper_mmap},
         {"munmap", nullptr}, {"madvise", nullptr}, {"stat", h_helper_stat}, {"fcntl", h_helper_fcntl}, {"ioctl", h_variadic},
         {"issetugid", nullptr}, {"getcwd", nullptr}, {"realpath$DARWIN_EXTSN", nullptr}, {"vm_allocate", h_helper_vm_allocate},
-        {"vm_deallocate", nullptr}, {"vm_protect", nullptr}, {"vlog", h_helper_vlog}, {"vwarn", h_helper_vlog},
+        {"vm_deallocate", nullptr}, {"vm_protect", h_helper_vm_protect}, {"vlog", h_helper_vlog}, {"vwarn", h_helper_vlog},
         {"pthread_mutex_lock", nullptr}, {"pthread_mutex_unlock", nullptr}, {"mach_thread_self", nullptr},
         {"mach_port_deallocate", nullptr}, {"task_self_trap", nullptr}, {"mach_timebase_info", nullptr},
         {"OSAtomicCompareAndSwapPtrBarrier", h_generic_bool}, {"OSMemoryBarrier", nullptr},
@@ -585,7 +627,7 @@ static u64 build_syscall_helpers() {
         {"notifyMonitorOfMainCalled", h_noop}, {"notifyMonitorOfImageListChanges", h_helper_image_list_changes},
         {"mach_msg_destroy", nullptr}, {"mach_port_construct", nullptr}, {"mach_port_destruct", nullptr},
         {"fstat$INODE64", nullptr}, {"vm_copy", nullptr}, {"task_dyld_process_info_notify_get", h_helper_notify_get},
-        {"fsgetpath", nullptr}, {"getattrlistbulk", nullptr}, {"getattrlist", nullptr}, {"getfsstat$INODE64", nullptr},
+        {"fsgetpath", h_helper_fsgetpath}, {"getattrlistbulk", nullptr}, {"getattrlist", nullptr}, {"getfsstat$INODE64", nullptr},
         {"notifyMonitorOfDyldBeforeInitializers", h_noop}, {"sysctlbyname", nullptr},
     };
     constexpr size_t n = sizeof table / sizeof table[0];
@@ -618,6 +660,13 @@ static struct sigaction g_old_segv, g_old_bus;
 // completed by dynarmic's fallback; those faults are not reported.
 static u64 g_const_lo[8], g_const_hi[8];
 static int g_nconst;
+// The cache's code mappings (mach headers and load commands are in them), mapped as long as the process lives
+static u64 g_text_lo[8], g_text_hi[8];
+static int g_ntext;
+bool in_cache_text(u64 a, u64 n) {
+    for (int i = 0; i < g_ntext; i++) if (a >= g_text_lo[i] && a < g_text_hi[i] && n <= g_text_hi[i] - a) return true;
+    return false;
+}
 static void read_const_mappings(const std::string &cache) {
     static const char *suffixes[] = {"", ".01", ".02", ".03", ".04", ".05"};
     for (const char *sfx : suffixes) {
@@ -628,6 +677,7 @@ static void read_const_mappings(const std::string &cache) {
         for (uint32_t i = 0; i < cnt && i < 16 && g_nconst < 8; i++) {
             u64 m[7];
             if (pread(fd, m, sizeof m, off + 56 * i) != (ssize_t)sizeof m) break;
+            if ((m[6] >> 32 & 4) && g_ntext < 8) { g_text_lo[g_ntext] = m[0]; g_text_hi[g_ntext++] = m[0] + m[1]; }
             if (m[5] & 4) { g_const_lo[g_nconst] = m[0]; g_const_hi[g_nconst++] = m[0] + m[1]; }
         }
         close(fd);
@@ -963,10 +1013,8 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
             const int gcode = gsig == 11 ? 2 /* SEGV_ACCERR, as XNU reports it */ : sig == SIGBUS ? 2 /* BUS_ADRERR */ : 1;
             const bool write = ctx->uc_mcontext.gregs[REG_ERR] & 2;
             const uint32_t esr = 0x24u << 26 | 1u << 25 | (write ? 1u << 6 : 0) | (gsig == 11 ? 0x07 : 0x0F);
-            u64 h[4] = {(u64)ctx->uc_mcontext.gregs[REG_R12], (u64)ctx->uc_mcontext.gregs[REG_R13],
-                        (u64)ctx->uc_mcontext.gregs[REG_R14], (u64)ctx->uc_mcontext.gregs[REG_RBP]};
             if (blk) {
-                t->jit->LoadPinnedFromHost(h);
+                t->jit->LoadPinnedFromHost(context_registers(ctx));
                 gpc = guest_fault_pc(*t, *blk, a, write);
             } else gpc = t->jit->GetPC();
             // a debugger sees the fault first (EXC_BAD_ACCESS, KERN_INVALID_ADDRESS / KERN_PROTECTION_FAILURE, the address)
@@ -975,9 +1023,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
             if (res == 1) return;  // the access runs again (fixed, or faults again)
             if (res == 2) {
                 if (blk) {  // leave the block; Run() resumes from the handler's state
-                    t->jit->StorePinnedToHost(h);
-                    ctx->uc_mcontext.gregs[REG_R12] = (greg_t)h[0]; ctx->uc_mcontext.gregs[REG_R13] = (greg_t)h[1];
-                    ctx->uc_mcontext.gregs[REG_R14] = (greg_t)h[2]; ctx->uc_mcontext.gregs[REG_RBP] = (greg_t)h[3];
+                    auto regs = context_registers(ctx);
+                    t->jit->StorePinnedToHost(regs);
+                    set_context_registers(ctx, regs);
                     ctx->uc_mcontext.gregs[REG_RIP] = (greg_t)t->jit->ForceReturnAddress();
                 } else if (interp) {  // abandon the interpreted instruction; the interpreter returns to the dispatcher
                     pthread_sigmask(SIG_SETMASK, &ctx->uc_sigmask, nullptr);
@@ -1354,38 +1402,48 @@ static void start_memlog() {
 // data can be lost: read-only shared mappings (a shared page lives in the page cache anyway), and the parts of a
 // dyld shared cache's private mappings whose cache mapping can never be written (max protection without write:
 // __TEXT, __LINKEDIT), page by page from /proc/self/pagemap (only present file pages, bit 61; a COW'd page is kept).
-// libarm64jit's own patches of guest __TEXT (mprotect, write, mprotect) hold g_text_patch_mu, as does each 2 MB step.
+// libarm64jit's own patches of guest __TEXT (mprotect, write, mprotect) hold g_text_patch_mu, as does each step.
 // The AOT image (.map, MAP_PRIVATE rwx: link sites are written at run time) the same way, page by page, with the
-// shared emitter lock held for each 2 MB step (every write to translated code happens under it), so a site being
+// shared emitter lock held for each step (every write to translated code happens under it), so a site being
 // linked can never lose its new copy-on-write page. X86SIM_A64_FILETRIM_IMAGE=0: leave the image alone.
 std::mutex g_text_patch_mu;
-// Issue #53: the 2 MB chunks of [a, b) that hold a present file page, from one PAGEMAP_SCAN ioctl (Linux 6.7+) instead
-// of a 4 KB pread of pagemap per chunk (thousands per trim across a cache's read-only gigabytes, every 3 s in every
-// process). Only those chunks are stepped; the step still re-reads its chunk's pagemap under its lock before any
-// madvise, so a page made private meanwhile is never dropped. false: no PAGEMAP_SCAN (an older kernel), walk them all.
 struct PmRegion { u64 start, end, categories; };
 struct PmScanArg { u64 size, flags, start, end, walk_end, vec, vec_len, max_pages, category_inverted, category_mask,
                    category_anyof_mask, return_mask; };
-static bool present_file_chunks(int pm, u64 a, u64 b, std::vector<u64> &out) {
+// Drops the page-table entries of [a, b) except those of pages the file does not hold (private or swapped out): one
+// madvise for each gap between such pages. A madvise per 2 MB chunk flushed the TLB of every CPU the process runs on for
+// each of a trim's hundreds of chunks. A range of whole page tables also gives those back (CONFIG_PT_RECLAIM).
+// The pages to keep come from PAGEMAP_SCAN (Linux 6.7+), else from reading pagemap. false: neither works.
+static bool drop_file_pages(int pm, u64 a, u64 b) {
+    constexpr u64 kFile = 1u << 2, kPresent = 1u << 3, kSwapped = 1u << 4;  // PAGE_IS_* (linux/fs.h)
+    constexpr unsigned long kScan = 0xc0606610;  // PAGEMAP_SCAN = _IOWR('f', 16, struct pm_scan_arg)
     static bool unsupported;
-    if (unsupported) return false;
-    constexpr u64 kPresent = 1u << 3, kFile = 1u << 2;  // PAGE_IS_PRESENT, PAGE_IS_FILE (linux/fs.h)
-    constexpr unsigned long kScan = 0xc0606610;          // PAGEMAP_SCAN = _IOWR('f', 16, struct pm_scan_arg)
-    static PmRegion vec[256];
-    out.clear();
+    static union { PmRegion region[256]; u64 entry[0x200]; } buf;
+    u64 from = a;
+    auto keep = [&](u64 s, u64 e) {
+        if (s > from) madvise((void *)from, s - from, MADV_DONTNEED);
+        from = e;
+    };
     for (u64 s = a; s < b;) {
-        PmScanArg arg{sizeof(PmScanArg), 0, s, b, 0, (u64)vec, 256, 0, 0, kPresent | kFile, 0, kPresent | kFile};
-        const long n = ioctl(pm, kScan, &arg);
-        if (n < 0) {
-            if (errno == ENOTTY || errno == EINVAL || errno == EOPNOTSUPP) unsupported = true;
-            return false;
+        if (!unsupported) {
+            PmScanArg arg{sizeof(PmScanArg), 0, s, b, 0, (u64)buf.region, 256, 0, kFile, kFile, kPresent | kSwapped, kPresent};
+            const long n = ioctl(pm, kScan, &arg);
+            if (n < 0 && errno != ENOTTY && errno != EINVAL && errno != EOPNOTSUPP) return false;
+            if (n >= 0) {
+                for (long i = 0; i < n; i++) keep(buf.region[i].start, buf.region[i].end);
+                if (arg.walk_end <= s) return false;
+                s = arg.walk_end;
+                continue;
+            }
+            unsupported = true;
         }
-        for (long i = 0; i < n; i++)
-            for (u64 c = vec[i].start & ~0x1fffffull; c < vec[i].end; c += 0x200000)
-                if (out.empty() || out.back() != std::max(c, a)) out.push_back(std::max(c, a));
-        if (arg.walk_end <= s) break;
-        s = arg.walk_end;
+        const u64 n = std::min<u64>((b - s) >> 12, 0x200);
+        if (pread(pm, buf.entry, n * 8, (off_t)(s >> 12) * 8) != (ssize_t)(n * 8)) return false;
+        for (u64 i = 0; i < n; i++)
+            if ((buf.entry[i] >> 62) && !(buf.entry[i] >> 61 & 1)) keep(s + (i << 12), s + ((i + 1) << 12));
+        s += n << 12;
     }
+    keep(b, b);
     return true;
 }
 std::shared_mutex g_cache_prot_mu;
@@ -1458,32 +1516,12 @@ static void file_trim_once() {
     }
     int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pm < 0) return;
+    // in steps, so that a thread waiting for the lock (a patch, a translation) waits for one step at most
+    constexpr u64 kStep = 64ull << 20;
     struct Step { int pm; u64 s, e; bool ok; } st{pm, 0, 0, true};
-    // drops the present file pages of [s, e) (at most 2 MB), keeping every private page
     static void (*const step)(void *) = [](void *p) {
         auto &q = *(Step *)p;
-        static u64 ent[0x200];
-        const u64 n = (q.e - q.s) >> 12;
-        if (pread(q.pm, ent, n * 8, (off_t)(q.s >> 12) * 8) != (ssize_t)(n * 8)) { q.ok = false; return; }
-        auto file = [&](u64 k) { return (ent[k] >> 63 & 1) && (ent[k] >> 61 & 1); };
-        // Idle 1: a whole 2 MB-aligned chunk with no page to keep (no private page, nothing swapped) goes in one
-        // madvise. The kernel frees a page table (CONFIG_PT_RECLAIM) only when one MADV_DONTNEED covers all of it, so
-        // the per-run zaps below left the page table of every chunk ever touched: 2.5-4.5 MB of page tables per
-        // process (a trivial daemon: 3.5 MB of page tables for 1 MB of present pages; ~150 MB on an idle iPhone),
-        // memory that no PSS shows. Chunks with nothing present go too (the kernel's own reclaim of clean file pages
-        // also leaves their tables).
-        if (n == 0x200 && !(q.s & 0x1fffff)) {
-            bool keep = false;
-            for (u64 i = 0; i < n && !keep; i++) keep = ((ent[i] >> 63 & 1) && !(ent[i] >> 61 & 1)) || (ent[i] >> 62 & 1);
-            if (!keep) { madvise((void *)q.s, 0x200000, MADV_DONTNEED); return; }
-        }
-        for (u64 i = 0; i < n;) {
-            if (!file(i)) { i++; continue; }
-            u64 j = i;
-            while (j < n && file(j)) j++;
-            madvise((void *)(q.s + (i << 12)), (j - i) << 12, MADV_DONTNEED);
-            i = j;
-        }
+        q.ok = drop_file_pages(q.pm, q.s, q.e);
     };
     // RAM 6: the dyld cache's __DATA_CONST / __AUTH_CONST (max protection read-write, mapped read-only): ~50-140 MB of
     // clean fault-around file pages per UI process, never written here (0 anonymous pages in them at home). A write
@@ -1522,34 +1560,20 @@ static void file_trim_once() {
             }
             fclose(f);
         }
-        std::vector<u64> cs;
         for (const V &m : w) {
             st.ok = true;
-            const bool scanned = present_file_chunks(pm, m.a, m.b, cs);
-            size_t k = 0;
-            for (u64 s = m.a; s < m.b && st.ok; s = st.e) {  // 2 MB-aligned chunks (a page table each)
-                if (scanned) {
-                    if (k == cs.size()) break;
-                    s = cs[k++];
-                }
-                st.s = s; st.e = std::min(m.b, (s | 0x1fffff) + 1);
+            for (st.s = m.a; st.s < m.b && st.ok; st.s = st.e) {
+                st.e = std::min(m.b, (st.s | (kStep - 1)) + 1);
                 if (m.kind == 4) { std::lock_guard t(g_text_patch_mu); step(&st); }
                 else step(&st);
             }
         }
     }
-    std::vector<u64> cs;
     for (const V &m : v) {
         if (m.kind == 1) { madvise((void *)m.a, m.b - m.a, MADV_DONTNEED); continue; }
         st.ok = true;
-        const bool scanned = present_file_chunks(pm, m.a, m.b, cs);
-        size_t k = 0;
-        for (u64 s = m.a; s < m.b && st.ok; s = st.e) {
-            if (scanned) {
-                if (k == cs.size()) break;
-                s = cs[k++];
-            }
-            st.s = s; st.e = std::min(m.b, (s | 0x1fffff) + 1);
+        for (st.s = m.a; st.s < m.b && st.ok; st.s = st.e) {
+            st.e = std::min(m.b, (st.s | (kStep - 1)) + 1);
             if (m.kind == 0) { std::lock_guard g(g_text_patch_mu); step(&st); }
             else if (!with_shared_code_lock(step, &st)) break;
         }
@@ -1558,8 +1582,8 @@ static void file_trim_once() {
 }
 // RAM 4 diagnostics: X86SIM_A64_COWDIFF=<secs> X86SIM_A64_COWDIFF_DIR=<dir>: once, <secs> after start, compare
 // every private (COW'd) page of the AOT image mapping with the file and classify the changed bytes by the site kind
-// they hit (link head: 8-byte aligned `mov rax, imm64` unlinked / jmp/jcc linked; RSB `mov rcx, imm64`; other), and
-// where a linked jump now points (inside the image or not). Written to <dir>/cowdiff-<exe>-<pid>.txt.
+// they hit (a link: the 4-byte aligned displacement of a jmp, call or jcc; other), and where a link now points (inside the
+// image or not). Written to <dir>/cowdiff-<exe>-<pid>.txt.
 static void cow_diff_once() {
     const char *dir = getenv("X86SIM_A64_COWDIFF_DIR");
     if (!dir) return;
@@ -1587,8 +1611,7 @@ static void cow_diff_once() {
     FILE *o = fopen(out, "w");
     if (pm < 0 || fd < 0 || !o) { if (o) fclose(o); if (pm >= 0) close(pm); if (fd >= 0) close(fd); return; }
     u64 pages = 0, same = 0, resident = 0, runs = 0;
-    u64 k_head_link = 0, k_head_unlink = 0, k_rcx = 0, k_other = 0, to_image = 0, to_outside = 0;
-    u64 rcx_to_image = 0, rcx_to_outside = 0, rcx_to_ret = 0;
+    u64 k_link = 0, k_other = 0, to_image = 0, to_outside = 0;
     uint8_t fp[4096 + 16];
     int samples = 0;
     for (u64 s = a; s < b; s += 4096) {
@@ -1607,24 +1630,13 @@ static void cow_diff_once() {
             u64 k = j;
             while (k < 4096 && m[k] != fp[k]) k++;
             runs++;
-            const u64 al = j & ~7ull;  // shared link heads are 8-byte aligned; rcx imm64 too
-            const u64 at = s + al;
-            if (fp[al] == 0x48 && fp[al + 1] == 0xB8) {
-                if (m[al] == 0xE9 || (m[al] == 0x0F && (m[al + 1] == 0x8F || m[al + 1] == 0x84))) {
-                    k_head_link++;
-                    const int len = m[al] == 0xE9 ? 5 : 6;
-                    int32_t rel; memcpy(&rel, m + al + (len - 4), 4);
-                    const u64 t = at + len + rel;
-                    (t >= a && t < b ? to_image : to_outside)++;
-                } else k_head_unlink++;
-                k = std::max<u64>(k, al + 8);
-            } else if (al >= 2 && fp[al - 2] == 0x48 && fp[al - 1] == 0xB9) {
-                k_rcx++;
-                u64 t; memcpy(&t, m + al, 8);
-                if (t >= a && t < b) rcx_to_image++; else rcx_to_outside++;
-                k = std::max<u64>(k, al + 8);
-            } else if (al < 4096 - 8 && al >= 8 && j == al + 2 && fp[al] == 0x48 && fp[al + 1] == 0xB9) {
-                k_rcx++; rcx_to_ret++;
+            const u64 al = j & ~3ull;
+            if ((al >= 1 && (fp[al - 1] == 0xE9 || fp[al - 1] == 0xE8)) || (al >= 2 && fp[al - 2] == 0x0F && (fp[al - 1] & 0xF0) == 0x80)) {
+                k_link++;
+                int32_t rel; memcpy(&rel, m + al, 4);
+                const u64 t = s + al + 4 + rel;
+                (t >= a && t < b ? to_image : to_outside)++;
+                k = std::max<u64>(k, al + 4);
             } else {
                 k_other++;
                 if (samples < 40) {
@@ -1641,10 +1653,8 @@ static void cow_diff_once() {
     }
     fprintf(o, "image %s\nresident %lu private %lu identical-to-file %lu diff-runs %lu\n", path, (unsigned long)resident,
             (unsigned long)pages, (unsigned long)same, (unsigned long)runs);
-    fprintf(o, "link heads linked %lu (to image %lu, outside %lu), unlinked %lu; rcx imm %lu (image %lu outside %lu ret %lu); other %lu\n",
-            (unsigned long)k_head_link, (unsigned long)to_image, (unsigned long)to_outside, (unsigned long)k_head_unlink,
-            (unsigned long)k_rcx, (unsigned long)rcx_to_image, (unsigned long)rcx_to_outside, (unsigned long)rcx_to_ret,
-            (unsigned long)k_other);
+    fprintf(o, "links %lu (to image %lu, outside %lu); other %lu\n", (unsigned long)k_link, (unsigned long)to_image,
+            (unsigned long)to_outside, (unsigned long)k_other);
     fclose(o);
     close(pm);
     close(fd);
@@ -1706,6 +1716,13 @@ static void start_file_trim() {
         const char *se = getenv("X86SIM_A64_FILETRIM_SETTLE");
         const long settle_kb = (se && *se ? atol(se) : 64) << 10;
         double c0 = cpu(), w0 = now(), fc0 = c0, fw0 = w0, last_trim = 0;
+        // An idle process that wakes regularly (a timer, a poll) maps the same few MB again after every trim: dropped and
+        // faulted back in each tick, for good. A trim that comes soon after the last one doubles the wait before the next
+        // (up to kTrimWaitMax ms); a longer quiet spell starts it over, and a burst (kTrimBurstKb: a launch,
+        // SpringBoard's clock) does not wait.
+        constexpr double kTrimWaitMax = 60e3;
+        constexpr long kTrimBurstKb = 64 << 10;
+        double wait = 0;
         for (;;) {
             sleep(tick);
             const double c1 = cpu(), w1 = now(), busy = pct(c1 - c0, w1 - w0);
@@ -1730,6 +1747,10 @@ static void start_file_trim() {
                                       w1 - last_trim >= 60e3;
             if (busy >= 3.0 && !settled && !busy_settled) continue;
             if (r < 0 || r - base < 2048) continue;
+            const double since = w1 - last_trim;
+            if (r - base < kTrimBurstKb && since < wait) continue;
+            const double unit = std::max(wait, tick * 1e3);
+            wait = since < 4 * unit ? std::min(2 * unit, kTrimWaitMax) : 0;
             timespec t0, t1;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             file_trim_once();
@@ -1961,7 +1982,9 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
     native_objc_prepare(cache);
     astc_prepare(cache);  // Speed 31: libate's ASTC decode entry (astc.cpp)
     lzfse_prepare(cache);  // Speed 32: libcompression's LZFSE buffer decode entries (lzfse.cpp)
+    audio_prepare(cache);  // CoreAudio's HAL entries for libsimaudio (audio.cpp)
     ax_euid_prepare(cache, exe);  // libAccessibility & fileproviderd root check (handlers.cpp h_geteuid)
+    cache_exports_done();
     jitcache_prepare(cache, exe);
     atlas_set_paths(root, cache);
     read_const_mappings(cache);
@@ -1980,6 +2003,13 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
         std::none_of(genv.begin(), genv.end(), [](const char *v) { return !strncmp(v, "DYLD_SHARED_REGION=", sizeof("DYLD_SHARED_REGION=") - 1); }))
         genv.push_back(strdup("DYLD_SHARED_REGION=private"));
     genv.push_back(nullptr);
+    // launchd_sim starts every job as xpcproxy_sim, which sets the job up and then becomes its program. It needs libSystem and libobjc (~45
+    // images); with the device's DYLD_INSERT_LIBRARIES dyld loaded ~460 into it, in half of a boot's processes. So dyld does not see
+    // that variable there, and it is back before main: the job's program gets it. X86SIM_A64_PROXY_INSERT=1: xpcproxy_sim loads them too.
+    char *insert = nullptr;
+    if (const char *e = getenv("X86SIM_A64_PROXY_INSERT"); exe.ends_with("/xpcproxy_sim") && !(e && atoi(e) == 1))
+        for (char *v : genv)
+            if (v && !strncmp(v, "DYLD_INSERT_LIBRARIES=", 22)) insert = v, *insert = '_';
     Mapped dyld = map_macho(root + "/usr/lib/dyld_sim", true);
     g_dyld_path = root + "/usr/lib/dyld_sim";
     dyld_sim_patches(dyld.slide);
@@ -2016,11 +2046,14 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
     dbg_init_from_env();  // x86sim debug: X86SIM_A64_DEBUG=1|wait (gdbstub.cpp)
     gsample_start(&t);
     install_fault_report();
+    native_exports_done();
     double t_setup = ms_since(g_t0);
     svc_bench(t);
     u64 glue = 0;
     u64 args[9] = {(u64)argc, gargv, genvp, gapple, main_exe.mh, dyld.mh, dyld.slide, helpers, (u64)&glue};
     u64 main_fn = t.call(dyld.entry, args, 9).rax;
+    if (insert) *insert = 'D';
+    install_handed_hook();
     g_stub_guard_armed = true;  // stub dylibs are mapped now: refuse later unmaps of them (handlers.cpp)
     logf("stubs %.1f ms, setup %.1f ms, dyld_sim prepare done at %.1f ms; thunk calls %lu", t_stubs, t_setup, ms_since(g_t0),
              (unsigned long)t.svc_count);
@@ -2039,8 +2072,8 @@ extern "C" __attribute__((visibility("default"))) int a64_host_main(int argc, ch
 static u32 g_conf_key_bits;         // hash of its code-shaping settings (0: none)
 // Knobs that never change translated code (keep in step with core/src/jitconf.rs RUNTIME_ONLY)
 static const char *const kRuntimeOnly[] = {
-    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT",
-    "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG",
+    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "BACKGROUND", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE",
+    "AOT", "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG",
     "UNMAPLOG", "CHECKLOG", "ICLOG", "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME",
     "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE", "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD",
     "COUNT", "SYSCALL_LOG",

@@ -31,6 +31,9 @@ pub fn debug_dir(dev: &Dev) -> PathBuf {
 }
 
 pub fn udid(dev: &Dev) -> Result<String> {
+    if crate::retail::is_retail(&dev.dir) {
+        return dev.dir.file_name().and_then(|n| n.to_str()).map(String::from).ok_or_else(|| anyhow!("no device name ({})", dev.dir.display()));
+    }
     dev.sim_env("SIMULATOR_UDID").map(|u| u.trim().to_string()).ok_or_else(|| anyhow!("no device ({})", dev.dir.join("sim.env").display()))
 }
 
@@ -41,6 +44,62 @@ fn argv0(hp: i32) -> Option<String> {
 
 /// The process ended before its stub was up (--wait looks for the app again)
 struct Gone;
+
+fn retail_procs(dev: &Dev) -> Option<Vec<crate::procs::GuestProc>> {
+    crate::procs::list(&crate::instance::load(&dev.dir), None, None).ok()
+}
+
+/// A guest path on a retail device as the host sees it (expanding /var, /etc, /tmp symlinks inside the root)
+fn retail_host_path(dev: &Dev, guest: &str) -> PathBuf {
+    let norm = if matches!(guest, "/var" | "/etc" | "/tmp") || guest.starts_with("/var/") || guest.starts_with("/etc/") || guest.starts_with("/tmp/") {
+        format!("/private{guest}")
+    } else {
+        guest.to_string()
+    };
+    crate::retail::guest::at_root(&dev.dir, &norm)
+}
+
+fn ensure_stub_retail(dev: &Dev, dir: &Path, udid: &str, gpid: i32, wait: bool) -> Result<Result<PathBuf, Gone>> {
+    let pre = format!("x86sim-dbg-{udid}-");
+    let sock = dir.join(format!("{pre}{gpid}.sock"));
+    if let Some(procs) = retail_procs(dev) {
+        let alive = |p: i32| procs.iter().any(|gp| gp.pid as i32 == p);
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let Some(p) = n.strip_prefix(&pre).and_then(|r| r.strip_suffix(".sock")).and_then(|p| p.parse().ok()) {
+                if !alive(p) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        if !alive(gpid) {
+            let _ = std::fs::remove_file(&sock);
+            return if wait { Ok(Err(Gone)) } else { Err(anyhow!("no process {gpid} in this device")) };
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut asked: Option<Instant> = None;
+    while Instant::now() < end {
+        if sock.exists() {
+            return Ok(Ok(sock));
+        }
+        if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            if asked.is_some() && retail_procs(dev).is_some_and(|ps| !ps.iter().any(|gp| gp.pid as i32 == gpid)) {
+                return if wait { Ok(Err(Gone)) } else { Err(anyhow!("process {gpid} exited before its debug stub was up")) };
+            }
+            asked = Some(Instant::now());
+            let _ = std::fs::File::create(dir.join(format!("x86sim-dbg-req-{udid}-{gpid}")));
+            let hs = dev.dir.join("data/simhid.sock");
+            let hs = std::fs::canonicalize(&hs).unwrap_or(hs);
+            if let Ok(mut s) = UnixStream::connect(&hs) {
+                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+                let _ = write!(s, "debug {gpid}\n");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!("process {gpid} did not start its debug stub on retail device (use --launch)"))
+}
 
 /// The process's stub socket: a running process is asked to start it (request file + SIGUSR1, again every 2 s). With
 /// `exe`, first waits until the process runs it: a process found by bundle id can still be the launch helper.
@@ -119,21 +178,28 @@ fn macho_platform(exe: &Path) -> &'static str {
         macho::Header::parse(&b[o..o + n])?.platform
     });
     match plat {
-        Some(8) => "tvos",
-        Some(9) => "watchos",
-        Some(12) => "xros",
+        Some(3 | 8) => "tvos",
+        Some(4 | 9) => "watchos",
+        Some(11 | 12) => "xros",
         _ => "ios",
     }
 }
 
 /// (Darwin pid, executable's Linux path) of a bundle id or pid; launches stopped or waits as asked
 fn resolve(dev: &Dev, udid: &str, target: &str, launch: bool, wait: bool) -> Result<(i32, Option<PathBuf>)> {
+    let retail = crate::retail::is_retail(&dev.dir);
     if let Ok(gpid) = target.parse::<i32>() {
-        let exe = linux_pid(gpid, udid).and_then(argv0).map(|a| PathBuf::from(crate::appstate::linux_path(&a)));
+        let exe = if retail {
+            retail_procs(dev).and_then(|ps| ps.into_iter().find(|p| p.pid as i32 == gpid)).filter(|p| p.path.starts_with('/')).map(|p| retail_host_path(dev, &p.path))
+        } else {
+            linux_pid(gpid, udid).and_then(argv0).map(|a| PathBuf::from(crate::appstate::linux_path(&a)))
+        };
         return Ok((gpid, exe));
     }
     let app = sc::app_info(dev, target)?;
-    let exe = Path::new(&crate::appstate::linux_path(app["Path"].as_str().unwrap_or_default())).join(app["CFBundleExecutable"].as_str().unwrap_or_default());
+    let app_path = app["Path"].as_str().unwrap_or_default();
+    let bin = app["CFBundleExecutable"].as_str().unwrap_or_default();
+    let exe = if retail { retail_host_path(dev, app_path).join(bin) } else { Path::new(&crate::appstate::linux_path(app_path)).join(bin) };
     if launch {
         // the stub parks the main thread before dyld_sim runs (X86SIM_A64_DEBUG=wait) until the debugger continues
         let mut l = sc::Launch { bundle: target.into(), terminate: true, ..Default::default() };
@@ -159,24 +225,27 @@ fn find_symbols(exe: Option<&Path>, given: Option<&str>) -> Option<PathBuf> {
     [app, exe].iter().find_map(|p| dwarf(&PathBuf::from(format!("{}.dSYM", p.display()))))
 }
 
-/// The simulator SDK the debug info names (DW_AT_LLVM_sysroot, the Swift AST's -sdk), if it is still there
-fn recorded_sdk(files: &[&Path]) -> Option<PathBuf> {
+/// The SDK the debug info names (DW_AT_LLVM_sysroot, the Swift AST's -sdk), if it is still there
+fn recorded_sdk(files: &[&Path], retail: bool) -> Option<PathBuf> {
+    let needles: &[&[u8]] = if retail { &[b"iPhoneOS", b"AppleTVOS", b"WatchOS", b"XROS"] } else { &[b"Simulator"] };
     for f in files {
         let Ok(file) = std::fs::File::open(f) else { continue };
         let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { continue };
         let data = &map[..map.len().min(256 << 20)];
-        let mut at = 0;
-        while let Some(i) = data[at..].windows(9).position(|w| w == b"Simulator").map(|i| at + i) {
-            at = i + 9;
-            let rest = &data[at..];
-            let digits = rest.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
-            // `.sdk` after the version and a path end after it ("Simulator.sdk/", "Simulator27.2.sdk\0")
-            let Some(k) = (0..=digits).rev().find(|&k| rest[k..].starts_with(b".sdk") && matches!(rest.get(k + 4), Some(b'/' | 0 | b'"'))) else { continue };
-            let start = data[..i].iter().rposition(|c| matches!(c, 0 | b'\n' | b'"')).map_or(0, |s| s + 1);
-            let Some(slash) = data[start..i].iter().position(|c| *c == b'/') else { continue };
-            let sdk = PathBuf::from(String::from_utf8_lossy(&data[start + slash..at + k + 4]).into_owned());
-            if sdk.join("SDKSettings.json").is_file() {
-                return Some(sdk);
+        for &needle in needles {
+            let mut at = 0;
+            while let Some(i) = data[at..].windows(needle.len()).position(|w| w == needle).map(|i| at + i) {
+                at = i + needle.len();
+                let rest = &data[at..];
+                let digits = rest.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+                // `.sdk` after the version and a path end after it ("Simulator.sdk/", "iPhoneOS27.3.sdk\0")
+                let Some(k) = (0..=digits).rev().find(|&k| rest[k..].starts_with(b".sdk") && matches!(rest.get(k + 4), Some(b'/' | 0 | b'"'))) else { continue };
+                let start = data[..i].iter().rposition(|c| matches!(c, 0 | b'\n' | b'"')).map_or(0, |s| s + 1);
+                let Some(slash) = data[start..i].iter().position(|c| *c == b'/') else { continue };
+                let sdk = PathBuf::from(String::from_utf8_lossy(&data[start + slash..at + k + 4]).into_owned());
+                if sdk.join("SDKSettings.json").is_file() {
+                    return Some(sdk);
+                }
             }
         }
     }
@@ -251,8 +320,14 @@ pub fn prepare(dev: &Dev, r: &Request, ll: &Lldb) -> Result<Attach> {
     let (mut gpid, mut exe) = resolve(dev, &u, r.target, r.launch, r.wait)?;
     // --wait: the first process found can be one that never becomes the app (a replaced launch): look again
     let mut sock = None;
+    let retail = crate::retail::is_retail(&dev.dir);
     for i in 0..20 {
-        match ensure_stub(&dir, &u, gpid, exe.as_deref().filter(|_| r.wait), r.launch && i == 0)? {
+        let res = if retail {
+            ensure_stub_retail(dev, &dir, &u, gpid, r.wait)?
+        } else {
+            ensure_stub(&dir, &u, gpid, exe.as_deref().filter(|_| r.wait), r.launch && i == 0)?
+        };
+        match res {
             Ok(s) => {
                 sock = Some(s);
                 break;
@@ -275,12 +350,13 @@ pub fn prepare(dev: &Dev, r: &Request, ll: &Lldb) -> Result<Attach> {
         // po / expression compile against the SDK the app was built with: another copy would define every shim twice.
         // Global (-g): lldb-dap selects a target of its own first, and new targets copy the global value
         let files: Vec<&Path> = syms.iter().chain(exe.iter()).map(|p| p.as_path()).collect();
-        if let Some(sdk) = recorded_sdk(&files).or_else(|| swiftlldb::sim_sdk(plat)) {
+        if let Some(sdk) = recorded_sdk(&files, retail).or_else(|| if retail { swiftlldb::os_sdk(plat) } else { swiftlldb::sim_sdk(plat) }) {
             setup.push(format!("settings set -g target.sdk-path \"{}\"", sdk.display()));
         }
     }
     if let Some(e) = &exe {
-        setup.push(format!("target create --arch arm64-apple-{plat}-simulator \"{}\"", e.display()));
+        let triple = if retail { format!("arm64-apple-{plat}") } else { format!("arm64-apple-{plat}-simulator") };
+        setup.push(format!("target create --arch {triple} \"{}\"", e.display()));
         if let Some(s) = &syms {
             setup.push(format!("target symbols add \"{}\"", s.display()));
         }
@@ -292,7 +368,13 @@ pub fn prepare(dev: &Dev, r: &Request, ll: &Lldb) -> Result<Attach> {
 // ---- the session (lldb-dap) ----------------------------------------------------------------------------------------
 
 pub fn session_sock(dev: &Dev) -> PathBuf {
-    dev.data().join("tmp/x86sim-lldb.sock")
+    let p = dev.data().join("tmp/x86sim-lldb.sock");
+    // retail dev.data() goes through /proc/<ikernel>/root/..., which easily exceeds Linux's 108-byte SUN_LEN
+    if crate::retail::is_retail(&dev.dir) || p.as_os_str().len() >= 100 {
+        let name = dev.dir.file_name().and_then(|n| n.to_str()).unwrap_or("device");
+        return debug_dir(dev).join(format!("x86sim-lldb-{name}.sock"));
+    }
+    p
 }
 
 fn pidfile(dev: &Dev) -> PathBuf {
@@ -310,7 +392,7 @@ pub fn start(dev: &Dev, a: &Attach, ll: &Lldb, extra: &[String]) -> Result<Value
         return Err(anyhow!("a debug session is already running on this device (x86sim debug --stop)"));
     }
     let dap = ll.dap.as_ref().ok_or_else(|| anyhow!("no lldb-dap next to {} (the session needs it)", ll.lldb.display()))?;
-    let log = dev.data().join("tmp/x86sim-lldb.log");
+    let log = if crate::retail::is_retail(&dev.dir) { dev.dir.join("data/x86sim-lldb.log") } else { dev.data().join("tmp/x86sim-lldb.log") };
     let logf = std::fs::File::create(&log).with_context(|| log.display().to_string())?;
     let cfg = json!({"dap": dap, "setup": a.setup, "extra": extra, "device": dev.dir});
     let mut c = ll.command(&crate::aot::bin());
@@ -632,12 +714,16 @@ mod tests {
     #[test]
     fn sdk_in_debug_info() {
         let d = std::env::temp_dir().join(format!("dbg-sdk-{}", std::process::id()));
-        let sdk = d.join("sdks/iPhoneSimulator27.2.sdk");
-        std::fs::create_dir_all(&sdk).unwrap();
-        std::fs::write(sdk.join("SDKSettings.json"), "{}").unwrap();
+        let sim = d.join("sdks/iPhoneSimulator27.2.sdk");
+        let os = d.join("sdks/iPhoneOS27.3.sdk");
+        for s in [&sim, &os] {
+            std::fs::create_dir_all(s).unwrap();
+            std::fs::write(s.join("SDKSettings.json"), "{}").unwrap();
+        }
         let f = d.join("dwarf");
-        std::fs::write(&f, format!("junk\0Simulator\0-sdk\0{}\0more", sdk.display())).unwrap();
-        assert_eq!(recorded_sdk(&[&f]), Some(sdk));
+        std::fs::write(&f, format!("junk\0Simulator\0-sdk\0{}\0-sdk\0{}\0more", sim.display(), os.display())).unwrap();
+        assert_eq!(recorded_sdk(&[&f], false), Some(sim));
+        assert_eq!(recorded_sdk(&[&f], true), Some(os));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -56,6 +56,7 @@ pub mod bootwatch;
 pub mod fsx;
 /// The virtual camera (host/simcam): its source (an image, a video, a webcam) and what streams to the phone
 pub mod camera;
+pub mod clock;
 // ---- captures: a device's screen, last seconds, snapshot and logs in one folder (x86sim capture, sim_capture) ----
 pub mod capture;
 pub mod appcache;
@@ -82,6 +83,8 @@ pub mod dyldcache;
 /// a command's failure with its exit status (x86sim ctl)
 pub mod exit;
 pub mod features;
+#[cfg(test)]
+mod flagscan;
 /// flows: tests as files of steps, run, shrunk (with ddmin) and recorded (x86sim flow)
 pub mod flow;
 pub mod framecheck;
@@ -98,6 +101,10 @@ pub mod compare;
 pub mod config;
 pub mod hot;
 pub mod instance;
+/// What a device can do, by groups of commands (the CLI, MCP and the hub ask it)
+pub mod caps;
+/// Retail devices: Apple's iPhone firmware (not the Simulator runtime) under iDroid's ikernel (docs/RETAIL.md)
+pub mod retail;
 pub mod jitconf;
 pub mod json;
 pub mod limits;
@@ -115,6 +122,7 @@ pub mod pairs;
 /// The AOT placement table of a device's apps (placeapp, mkplacement)
 pub mod placement;
 pub mod pool;
+pub mod populated;
 pub mod queue;
 pub mod procs;
 /// Permission prompts answered from the screen's text (x86sim dismiss)
@@ -132,6 +140,8 @@ pub mod mksimdevice;
 // arm64sim: debug stub and profiler for natively run simulator code (an arm64 host has no libarm64jit)
 #[cfg(target_arch = "aarch64")]
 pub mod native;
+/// Frames with their times on ffmpeg's stdin (io recordVideo)
+pub mod mkv;
 /// CoreMotion's sensors for apps (host/simmotion): constant samples and recordings apps read
 pub mod motion;
 /// Background work for apps (host/simbg): BGTaskScheduler tasks on demand, content-available pushes
@@ -151,6 +161,8 @@ pub mod ring;
 /// Web Inspector: Safari and WKWebView pages over webinspectord (RWI)
 pub mod rwi;
 pub mod repath;
+/// lsd's database (LaunchServices' .csstore) with a device's paths rewritten, for repath
+mod csstore;
 /// A booted phone's stuck backboardd or SpringBoard restarted through its own launchd (x86sim recover, sim_recover)
 pub mod recover;
 pub mod repos;
@@ -169,6 +181,8 @@ pub mod share;
 pub mod sim;
 /// simctl's developer commands for a device (x86sim ctl simctl): host/openurl requests, apps, the screen, spawn
 pub mod simctl;
+/// x86sim skill: the skill file for coding agents, installed where they look
+pub mod skill;
 /// the Swift toolchain's lldb set up for x86sim debug
 pub mod swiftlldb;
 /// simctl getenv / logverbose / upgrade / monitor / darwinup for a device (x86sim ctl simdevice)

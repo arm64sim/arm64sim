@@ -7,6 +7,7 @@
 //   shared cache (plugins, daemons' own code), which is where these calls come from.
 #include "simshim_real.h"
 #include "simshim_log.h"
+#include "playing.h"
 #include <IOKit/IOKitLib.h>
 #include <TargetConditionals.h>
 #include <Block.h>
@@ -42,45 +43,8 @@
 #include <stdarg.h>
 #include <xpc/xpc.h>
 
-// simshim_log.h: the translator's log of this process (the file libarm64jit names <exe>.<pid>.log), else stderr
-void shim_log(const char* line, size_t n)
-{
-	const char* dir = getenv("X86SIM_A64_LOG");
-	char exe[1024], path[1536];
-	uint32_t len = sizeof(exe);
-	int fd = -1;
-	if (dir && *dir && _NSGetExecutablePath(exe, &len) == 0) {
-		static int made;
-		if (!made) {
-			made = 1;
-			mkdir(dir, 0777);
-		}
-		const char* b = strrchr(exe, '/');
-		snprintf(path, sizeof(path), "%s/%s.%d.log", dir, b ? b + 1 : exe, (int) getpid());
-		fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
-	}
-	if (fd < 0) {
-		write(2, line, n);
-		return;
-	}
-	write(fd, line, n);
-	close(fd);
-}
-
-void shim_logf(const char* fmt, ...)
-{
-	char line[1024];
-	va_list ap;
-	va_start(ap, fmt);
-	int n = vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
-	if (n > 0)
-		shim_log(line, (size_t) n < sizeof(line) ? (size_t) n : sizeof(line) - 1);
-}
-
-#define DYLD_INTERPOSE(_replacement, _replacee) \
-	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
-	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
+// shim_log, and the libraries libsimshim loads where they are wanted (also a retail device's libsimshim)
+#include "simshim_load.c"
 
 typedef void (*IOServiceInterestCallback)(void* refcon, io_service_t service, uint32_t messageType, void* messageArgument);
 extern io_connect_t IORegisterForSystemPower(void* refcon, IONotificationPortRef* thePortRef,
@@ -1148,6 +1112,143 @@ __attribute__((constructor)) static void shim_mtlerr_setup(void)
 	_dyld_register_func_for_add_image(shim_mtlerr_added);
 }
 
+// A device build's Metal may ask about any format every iPhone GPU has, without asking for its support first: MoltenVK
+// goes through all of them for vkCreateInstance's limits. The simulator's Metal has no ABGR4, A1BGR5, B5G6R5, R8 sRGB
+// and RG8 sRGB, and MTLSimDevice ends the process for a format it doesn't have ("MTLPixelFormatInvalid is not supported
+// on this device"). For these five it answers the alignment metalhostd gives for every format.
+#define SHIM_FMT_ALIGN 256   // vkmtl.m, minimumLinearTextureAlignmentForPixelFormat:
+static unsigned long (*shim_fmtlin_orig)(id, SEL, unsigned long);
+static unsigned long (*shim_fmtbuf_orig)(id, SEL, unsigned long);
+static bool shim_fmt_device_only(unsigned long format)
+{
+	switch (format) {
+	case 11:  // MTLPixelFormatR8Unorm_sRGB
+	case 31:  // MTLPixelFormatRG8Unorm_sRGB
+	case 40:  // MTLPixelFormatB5G6R5Unorm
+	case 41:  // MTLPixelFormatA1BGR5Unorm
+	case 42:  // MTLPixelFormatABGR4Unorm
+		return true;
+	}
+	return false;
+}
+static unsigned long shim_fmtlin(id self, SEL sel, unsigned long format)
+{
+	return shim_fmt_device_only(format) ? SHIM_FMT_ALIGN : shim_fmtlin_orig(self, sel, format);
+}
+static unsigned long shim_fmtbuf(id self, SEL sel, unsigned long format)
+{
+	return shim_fmt_device_only(format) ? SHIM_FMT_ALIGN : shim_fmtbuf_orig(self, sel, format);
+}
+// A device build (.ipa) is written for iPhones, whose GPUs are all of family Apple3 or later; MTLSimDevice answers
+// Apple2, as Apple's simulator does for the builds made for it. MoltenVK then gives comparison samplers no compare
+// function (every shadow map reads as shadow) and draws no base vertices or indirect draws. `x86sim install` marks the
+// Info.plist of a build it converts (core/src/devapp.rs), and such an app hears Apple3 too. X86SIM_METAL_APPLE3=1: every
+// app, 0: none.
+#define SHIM_FAMILY_APPLE3 1003   // MTLGPUFamilyApple3
+static BOOL (*shim_family_orig)(id, SEL, long);
+static bool shim_family_device_build(void)
+{
+	static int known;   // 1 no, 2 yes; two threads that both ask first find the same
+	int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
+	if (!k) {
+		const char* e = getenv("X86SIM_METAL_APPLE3");
+		CFBundleRef b = CFBundleGetMainBundle();
+		bool yes = e && *e ? strcmp(e, "0") != 0 : b && CFBundleGetValueForInfoDictionaryKey(b, CFSTR("X86SimDeviceBuild")) == kCFBooleanTrue;
+		__atomic_store_n(&known, k = yes ? 2 : 1, __ATOMIC_RELAXED);
+	}
+	return k == 2;
+}
+static BOOL shim_family(id self, SEL sel, long family)
+{
+	return shim_family_orig(self, sel, family) || (family == SHIM_FAMILY_APPLE3 && shim_family_device_build());
+}
+
+static bool shim_fmt_done;
+static void shim_fmt_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	Class d = __atomic_load_n(&shim_fmt_done, __ATOMIC_ACQUIRE) ? Nil : objc_getClass("MTLSimDevice");
+	if (!d || __atomic_exchange_n(&shim_fmt_done, true, __ATOMIC_ACQ_REL))
+		return;
+	struct { const char* sel; IMP mine; void** orig; } h[] = {
+		{"minimumLinearTextureAlignmentForPixelFormat:", (IMP) shim_fmtlin, (void**) &shim_fmtlin_orig},
+		{"minimumTextureBufferAlignmentForPixelFormat:", (IMP) shim_fmtbuf, (void**) &shim_fmtbuf_orig},
+		{"supportsFamily:", (IMP) shim_family, (void**) &shim_family_orig},
+	};
+	for (size_t i = 0; i < sizeof h / sizeof h[0]; i++) {
+		Method m = class_getInstanceMethod(d, sel_registerName(h[i].sel));
+		if (m) {
+			*h[i].orig = (void*) method_getImplementation(m);  // the original first, as for shim_mtllib_init
+			method_setImplementation(m, h[i].mine);
+		}
+	}
+}
+__attribute__((constructor)) static void shim_fmt_setup(void)
+{
+	_dyld_register_func_for_add_image(shim_fmt_added);
+}
+
+// iPhone GPUs have heaps in shared memory, MTLSimDevice ends the process for one ("MTLStorageModePrivate is required for
+// heaps"). A device build's MoltenVK puts Vulkan memory into such heaps, unless this setting of its own says not to; one
+// the app sets itself stays.
+__attribute__((constructor)) static void shim_mvk_setup(void)
+{
+	setenv("MVK_CONFIG_USE_MTLHEAP", "0", 0);
+}
+
+// When a drawable was shown: a device's CAMetalDrawable has addPresentedHandler:, presentedTime and
+// presentAfterMinimumDuration:, the simulator's has none of them (a device build's MoltenVK adds a handler to every frame:
+// "unrecognized selector"). The handlers run one frame of 60 Hz after they were added, with that time: apps add them
+// right before they present.
+static char shim_drw_key;
+static double shim_drw_time(id self, SEL sel)
+{
+	(void) sel;
+	CFNumberRef n = (CFNumberRef) objc_getAssociatedObject(self, &shim_drw_key);
+	double t = 0;
+	if (n)
+		CFNumberGetValue(n, kCFNumberDoubleType, &t);
+	return t;
+}
+static void shim_drw_handler(id self, SEL sel, void (^handler)(id))
+{
+	(void) sel;
+	if (!handler)
+		return;
+	void (^kept)(id) = Block_copy(handler);
+	CFRetain((CFTypeRef) self);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 60), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+		double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;   // CACurrentMediaTime()
+		CFNumberRef n = CFNumberCreate(NULL, kCFNumberDoubleType, &now);
+		objc_setAssociatedObject(self, &shim_drw_key, (id) n, OBJC_ASSOCIATION_RETAIN);
+		CFRelease(n);
+		kept(self);
+		Block_release(kept);
+		CFRelease((CFTypeRef) self);
+	});
+}
+static void shim_drw_after(id self, SEL sel, double duration)
+{
+	(void) sel; (void) duration;
+	((void (*)(id, SEL)) objc_msgSend)(self, sel_registerName("present"));
+}
+static bool shim_drw_done;
+static void shim_drw_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	Class c = __atomic_load_n(&shim_drw_done, __ATOMIC_ACQUIRE) ? Nil : objc_getClass("CAMetalDrawable");
+	if (!c || __atomic_exchange_n(&shim_drw_done, true, __ATOMIC_ACQ_REL))
+		return;
+	// class_addMethod leaves a method the class has alone
+	class_addMethod(c, sel_registerName("addPresentedHandler:"), (IMP) shim_drw_handler, "v24@0:8@?16");
+	class_addMethod(c, sel_registerName("presentedTime"), (IMP) shim_drw_time, "d16@0:8");
+	class_addMethod(c, sel_registerName("presentAfterMinimumDuration:"), (IMP) shim_drw_after, "v24@0:8d16");
+}
+__attribute__((constructor)) static void shim_drw_setup(void)
+{
+	_dyld_register_func_for_add_image(shim_drw_added);
+}
+
 // The device's limits (docs/METAL.md, "Device limits"; off by default). MTLSimDriver's MTLSimDevice answers fixed
 // limits whatever the host can do: maxBufferLength 256 MB (`mov w0, #0x10000000`), recommendedMaxWorkingSetSize 0 (not
 // forwarded from the host), featureProfile 1, whose limits table gives maxTotalComputeThreadsPerThreadgroup 512, and
@@ -1284,6 +1385,53 @@ __attribute__((constructor)) static void shim_mtllim_setup(void)
 		}
 }
 
+#if TARGET_OS_IOS
+// MTLSimDriver writes a command buffer into blocks of 64 KB and sends each whole to metalhostd, however little it holds.
+// libxpc puts data over 16 KB in a memory entry of its own: a port and several darlingserver calls on both sides, and in
+// metalhostd a mapping, a 64 KB copy and an unmap, for each of the ~58 blocks of a frame while a list scrolls. A block
+// begins with the length of what it holds (these 4 bytes too), and the reader (MetalSerializer, decodeSegments:) cuts it
+// to that before it reads on. So a block that holds little enough to travel in the message is sent as just that.
+#define SHIM_SEG_BLOCK 0x10000
+#define SHIM_SEG_INLINE 0x4000   // the most libxpc sends in the message (_xpc_data_serialize)
+static __thread bool shim_seg_submitting;
+static void (*shim_seg_submit_orig)(id, SEL, const id*, unsigned long);
+static void shim_seg_submit(id self, SEL sel, const id* cbs, unsigned long n)
+{
+	shim_seg_submitting = true;
+	shim_seg_submit_orig(self, sel, cbs, n);
+	shim_seg_submitting = false;
+}
+static xpc_object_t shim_xpc_data_create_with_dispatch_data(dispatch_data_t d)
+{
+	__block xpc_object_t held = NULL;
+	if (shim_seg_submitting && dispatch_data_get_size(d) == SHIM_SEG_BLOCK)
+		dispatch_data_apply(d, ^bool(dispatch_data_t region, size_t offset, const void* p, size_t n) {
+			(void) region; (void) offset;
+			const uint32_t length = *(const uint32_t*) p;
+			if (n == SHIM_SEG_BLOCK && length >= 8 && length <= SHIM_SEG_INLINE)
+				held = xpc_data_create(p, length);
+			return false;
+		});
+	return held ? held : SHIM_REAL(xpc_data_create_with_dispatch_data)(d);
+}
+DYLD_INTERPOSE(shim_xpc_data_create_with_dispatch_data, xpc_data_create_with_dispatch_data)
+static bool shim_seg_done;
+static void shim_seg_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	Class q = __atomic_load_n(&shim_seg_done, __ATOMIC_ACQUIRE) ? Nil : objc_getClass("MTLSimCommandQueue");
+	Method m = q ? class_getInstanceMethod(q, sel_registerName("submitCommandBuffers:count:")) : NULL;
+	if (!m || __atomic_exchange_n(&shim_seg_done, true, __ATOMIC_ACQ_REL))
+		return;
+	shim_seg_submit_orig = (void*) method_getImplementation(m);  // the original first, as for shim_mtllib_init
+	method_setImplementation(m, (IMP) shim_seg_submit);
+}
+__attribute__((constructor)) static void shim_seg_setup(void)
+{
+	_dyld_register_func_for_add_image(shim_seg_added);
+}
+#endif
+
 // dyld calls the add-image callbacks of a dlopen before the image's classes are registered: Metal loads its
 // simulator driver (MTLSimDriver, MTLSimDevice) with dlopen when the first device is made, so a process that loaded
 // nothing after it never got the pipeline hook (and one that dlopens Metal itself, the library hook). After the real
@@ -1292,7 +1440,6 @@ __attribute__((constructor)) static void shim_mtllim_setup(void)
 // the address dlopen was called from, which behind this interposer was libsimshim (a dlopen("@loader_path/x") looked
 // in host/simshim/arm64/compat). Both through SHIM_REAL (#231).
 extern void* dlopen_from(const char* path, int mode, void* addressInCaller) __attribute__((weak_import));
-static void shim_applibs_load(void);
 void shim_arkit_load(void);   // simshim_arkit.c
 void shim_nfc_load(void);   // simshim_nfc.c
 static void* shim_metal_dlopen(const char* path, int mode)
@@ -1305,6 +1452,14 @@ static void* shim_metal_dlopen(const char* path, int mode)
 		shim_mtlerr_added(NULL, 0);
 	if (h && shim_mtllim_on && !__atomic_load_n(&shim_mtllim_done, __ATOMIC_ACQUIRE))
 		shim_mtllim_added(NULL, 0);
+	if (h && !__atomic_load_n(&shim_fmt_done, __ATOMIC_ACQUIRE))
+		shim_fmt_added(NULL, 0);
+	if (h && !__atomic_load_n(&shim_drw_done, __ATOMIC_ACQUIRE))
+		shim_drw_added(NULL, 0);
+#if TARGET_OS_IOS
+	if (h && !__atomic_load_n(&shim_seg_done, __ATOMIC_ACQUIRE))
+		shim_seg_added(NULL, 0);
+#endif
 	if (h && !__atomic_load_n(&shim_fp_home_done, __ATOMIC_ACQUIRE))
 		shim_fp_home_added(NULL, 0);
 	if (h) {
@@ -1733,16 +1888,24 @@ DYLD_INTERPOSE(shim_getpwuid_r, getpwuid_r)
 // processes). _lock_suspend is objc_direct (not swizzlable): -supportsBackgroundAudio answers NO when called from
 // that one site, found by its log string in RunningBoard's __TEXT (the bl right before the cbz w0 that skips the
 // message), so it holds for any runtime's build. The audio domain checks (RBPropertyDomainRestriction) see the
-// real value.
+// real value. An app that plays (host/simaudio/playing.h) keeps the real answer there too, and runs on.
 static uintptr_t shim_rb_site;   // return address of _lock_suspend's [props supportsBackgroundAudio]
 static IMP shim_rb_audio_orig[2];
+static BOOL shim_rb_playing(id props)
+{
+	int fd = playing_open(((CFStringRef (*)(id, SEL)) objc_msgSend)(props, sel_registerName("bundleIdentifier")), 0);
+	BOOL held = fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
+	if (fd >= 0)
+		close(fd);
+	return held;
+}
 static BOOL shim_rb_audio(id self, SEL sel, int k, uintptr_t ret)
 {
 	BOOL r = ((BOOL (*)(id, SEL)) shim_rb_audio_orig[k])(self, sel);
-	if (ret != shim_rb_site)
+	if (ret != shim_rb_site || !r || shim_rb_playing(self))
 		return r;
 	static int n;
-	if (r && n++ < 20)
+	if (n++ < 20)
 		shim_log("simshim: RunningBoard suspends a background-audio app\n", 54);
 	return NO;
 }
@@ -1851,9 +2014,7 @@ static void shim_quiet_os_log(void)
 	// up com.apple.diagnosticd: ~45,000 failed lookups in a few minutes, the reason for the quiet mode.)
 	if (access("/private/var/tmp/x86sim-os-log-off", F_OK) != 0)
 		return;
-	char exe[1024];
-	uint32_t exelen = sizeof exe;
-	if (_NSGetExecutablePath(exe, &exelen) == 0 && strstr(exe, "/Containers/Bundle/Application/"))
+	if (shim_app_exe())
 		return;
 	if (!getenv("OS_ACTIVITY_MODE") && !getenv("OS_ACTIVITY_DT_MODE"))
 		setenv("OS_ACTIVITY_MODE", "disable", 1);
@@ -1893,113 +2054,6 @@ __attribute__((constructor)) static void shim_app_stderr_init(void)
 	shim_quiet_os_log();
 }
 
-
-// x86Sim (agents): host/simax, the accessibility reader agents read the screen through (x86sim snapshot, the MCP
-// server's snapshot / tap tools), runs in every process with UIKit: apps, SpringBoard, view services. It links UIKit
-// and WebKit, so it is not inserted everywhere: processes that have UIKitCore at launch dlopen it here
-// (X86SIM_AX_DYLIB, set by mksimdevice; X86SIM_AX_OFF=1 turns it off).
-static void shim_ax_load(void* ax)
-{
-	if (!dlopen((const char*) ax, RTLD_NOW | RTLD_LOCAL)) {
-		char b[512]; int k = snprintf(b, sizeof b, "simshim: simax: %s\n", dlerror() ?: "dlopen failed"); shim_log(b, k);
-	}
-}
-
-static int shim_is_uikitcore(const char* n)
-{
-	size_t l = n ? strlen(n) : 0;
-	return l >= 10 && !strcmp(n + l - 10, "/UIKitCore");
-}
-
-// UIKit loaded after launch: a Unity app's executable links no UIKit; its main() loads UnityFramework, which does.
-// dlopen is not allowed inside dyld's add-image callback, so it waits for the main queue (UIApplicationMain's run loop);
-// simax then starts itself in the running app.
-static void shim_ax_added(const struct mach_header* mh, intptr_t slide)
-{
-	static int queued;
-	Dl_info di;
-	(void) slide;
-	if (queued || !dladdr(mh, &di) || !shim_is_uikitcore(di.dli_fname))
-		return;
-	queued = 1;
-	dispatch_async_f(dispatch_get_main_queue(), (void*) getenv("X86SIM_AX_DYLIB"), shim_ax_load);
-}
-
-__attribute__((constructor)) static void shim_ax_init(void)
-{
-	const char* ax = getenv("X86SIM_AX_DYLIB");
-	if (!ax || !*ax || getenv("X86SIM_AX_OFF"))
-		return;
-	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-		if (shim_is_uikitcore(_dyld_get_image_name(i))) {
-			shim_ax_load((void*) ax);
-			return;
-		}
-	}
-	_dyld_register_func_for_add_image(shim_ax_added);
-}
-
-// x86Sim: libraries mksimdevice names, each with its device feature (off by default), for third-party apps
-// (executables under .../Containers/Bundle/Application/, as simnet), the code developers test; system processes keep
-// Apple's simulator behaviour. Each is dlopened once the image it works with is loaded: at launch (a UIKit app has
-// UIKitCore, and CoreMotion, which UIKitCore links), or right after the dlopen that brought it (a Unity app's
-// UnityFramework; shim_metal_dlopen).
-//   - libsimmotion (X86SIM_MOTION_DYLIB, feature "motion", with CoreMotion; apps and their extensions): CoreMotion's
-//     sensors (`x86sim motion`, host/simmotion, docs/protocols/MOTION.md). Apple's simulator CoreMotion answers every
-//     CMMotionManager call with "not available" (simmotion.m says why).
-//   - libsimbg (X86SIM_BG_DYLIB, feature "bgtask", with UIKit; apps, not their extensions, which BackgroundTasks
-//     refuses): BGTaskScheduler tasks and content-available pushes on demand (`x86sim bgtask`, `x86sim push`,
-//     host/simbg, docs/protocols/BGTASK.md), which Apple's simulator never delivers (simbg.m says why).
-//   - libsimcam (X86SIM_CAMERA_DYLIB, feature "camera", with CMCapture, which AVFoundation's capture classes load; apps
-//     and their extensions): a virtual camera (`x86sim camera`, host/simcam). Apple's simulator CMCapture lists no
-//     capture device and its capture session never runs (simcam.m says why).
-static struct shim_applib {
-	const char *env, *image, *name;
-	int no_extensions, wanted, loaded;
-} shim_applibs[] = {
-	{ "X86SIM_MOTION_DYLIB", "/CoreMotion.framework/CoreMotion", "simmotion", 0, -1, 0 },
-	{ "X86SIM_BG_DYLIB", "/UIKitCore", "simbg", 1, -1, 0 },
-	{ "X86SIM_CAMERA_DYLIB", "/CMCapture", "simcam", 0, -1, 0 },
-};
-
-static int shim_has_image(const char* suffix)
-{
-	size_t s = strlen(suffix);
-	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-		const char* n = _dyld_get_image_name(i);
-		size_t l = n ? strlen(n) : 0;
-		if (l >= s && !strcmp(n + l - s, suffix))
-			return 1;
-	}
-	return 0;
-}
-
-static void shim_applibs_load(void)
-{
-	for (size_t i = 0; i < sizeof shim_applibs / sizeof *shim_applibs; i++) {
-		struct shim_applib* a = &shim_applibs[i];
-		if (a->wanted < 0) {
-			const char* lib = getenv(a->env);
-			char exe[1024];
-			uint32_t exelen = sizeof exe;
-			a->wanted = lib && *lib && _NSGetExecutablePath(exe, &exelen) == 0 && strstr(exe, "/Containers/Bundle/Application/") &&
-				!(a->no_extensions && strstr(exe, ".appex/"));
-		}
-		if (!a->wanted || __atomic_load_n(&a->loaded, __ATOMIC_ACQUIRE) || !shim_has_image(a->image) ||
-		    __atomic_exchange_n(&a->loaded, 1, __ATOMIC_ACQ_REL))
-			continue;
-		if (!dlopen(getenv(a->env), RTLD_NOW | RTLD_LOCAL)) {
-			char b[512];
-			int k = snprintf(b, sizeof b, "simshim: %s: %s\n", a->name, dlerror() ?: "dlopen failed");
-			shim_log(b, k);
-		}
-	}
-}
-
-__attribute__((constructor)) static void shim_applibs_init(void)
-{
-	shim_applibs_load();
-}
 
 // x86Sim (Web Inspector): webinspectord's debugger socket. The job (com.apple.webinspectord) declares a launchd socket
 // (SecureSocketWithKey RWI_LISTEN_SOCKET, the socket Safari's Develop menu connects to on a Mac). launchd_sim binds it in

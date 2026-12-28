@@ -376,22 +376,30 @@ pub fn swift_log_tree(text: &str, tests: &[Test], start: f64) -> Vec<LogNode> {
             .map(|(k, _)| k)
             .collect();
         let mine = own.first().map(|a| lines[*a..=*own.last().unwrap()].to_vec()).unwrap_or_default();
-        let cases: Vec<Option<&Case>> = if t.arguments.is_empty() { vec![None] } else { t.arguments.iter().map(Some).collect() };
-        for a in cases {
-            let r = a.map(|a| a.result.as_str()).filter(|r| !r.is_empty()).unwrap_or(&t.result);
+        // (its result, start, duration, failures, expected failures; one per run of a repeated test)
+        type Ran<'a> = (&'a str, Option<f64>, Option<f64>, &'a [Issue], &'a [Issue]);
+        let cases: Vec<Ran> = if !t.arguments.is_empty() {
+            t.arguments.iter().map(|a| (a.result.as_str(), a.started, a.duration, &a.failures[..], &a.expected_failures[..])).collect()
+        } else if !t.iterations.is_empty() {
+            t.iterations.iter().map(|r| (r.result.as_str(), r.started, r.duration, &r.failures[..], &r.expected_failures[..])).collect()
+        } else {
+            vec![(t.result.as_str(), t.started, t.duration, &t.failures[..], &t.expected_failures[..])]
+        };
+        for (r, started, duration, failures, expected) in cases {
+            let r = if r.is_empty() { &t.result } else { r };
             let mut n = LogNode {
                 title: format!("Run test case {}", t.name),
                 suite: t.suite().last().cloned(),
                 test: Some(t.name.clone()),
-                start: a.and_then(|a| a.started).or(t.started).unwrap_or(start),
-                duration: a.map_or(t.duration, |a| a.duration).unwrap_or(0.0),
+                start: started.or(t.started).unwrap_or(start),
+                duration: duration.unwrap_or(0.0),
                 output: mine.concat(),
                 summary: mine.last().map(|x| x.to_string()).unwrap_or_default(),
                 skipped: r == "skipped",
                 ..Default::default()
             };
-            n.messages.extend(failure_msgs(a.map_or(&t.expected_failures, |a| &a.expected_failures), "test expected failure", false));
-            n.messages.extend(failure_msgs(a.map_or(&t.failures, |a| &a.failures), "test failure", false));
+            n.messages.extend(failure_msgs(expected, "test expected failure", false));
+            n.messages.extend(failure_msgs(failures, "test failure", false));
             if r == "skipped" {
                 let title = match t.skip_message.as_deref().filter(|m| !m.is_empty()) {
                     Some(m) => format!("Test skipped: {m}"),
@@ -717,12 +725,8 @@ impl Writer<'_> {
                 // Xcode installs before every launch (a logic test's: nothing)
                 let ins = ln.install.clone().filter(|v| v.len() == 2).unwrap_or(vec![start, start]);
                 let env: Vec<String> = ln.env.iter().filter(|(k, _)| !k.starts_with("X86SIM_")).map(|(k, v)| format!("{k}={v}")).collect();
-                let mut args = ln.args.clone();
-                if args.ends_with(&["-DisableDiagnosticScreenshots".to_string(), "YES".to_string()]) {
-                    args.truncate(args.len() - 2); // (x86sim test's own, not Xcode's)
-                }
                 // (always an environment: x86sim test's launches have one)
-                let details = launch_details(&[env.join("\n")], &args);
+                let details = launch_details(&[env.join("\n")], &ln.args);
                 let msgs = launching(ln.bid.as_deref().unwrap_or(&tg.name), &ln.path, &tg.name, ln.pid);
                 let kids = vec![installing(ins[0], ins[1] - ins[0]), section(format!("Launching {}", tg.name), start, ln.duration, details, msgs)];
                 let first = start.min(ins[0]);
@@ -1096,6 +1100,25 @@ mod tests {
         assert_eq!(passed_string([3, 1, 1, 0, 0]), "3 tests total, 1 passed, 1 skipped");
         assert_eq!(passed_string([1, 0, 0, 1, 0]), "1 test total, 0 passed, 1 uncaught exception");
         assert_eq!(passed_string([2, 0, 0, 0, 1]), "2 tests total, 1 passed, 1 expected failure");
+    }
+
+    /// a retried Swift Testing test: a case for each of its runs, with that run's failures; counted once
+    #[test]
+    fn swift_repetitions() {
+        let f = Issue::new(None, None, "once");
+        let run = |iteration, result: &str, failures: &[Issue]| Iteration { iteration, result: result.into(), failures: failures.to_vec(), ..Default::default() };
+        let t = Test {
+            name: "f()".into(),
+            suite: Some(vec!["S".into()]),
+            swift_testing: true,
+            result: "passed".into(),
+            iterations: vec![run(1, "failed", std::slice::from_ref(&f)), run(2, "passed", &[])],
+            failures: vec![f],
+            ..Default::default()
+        };
+        let tree = swift_log_tree("", &[t], 0.0);
+        assert_eq!(tree[0].children.iter().map(|n| n.messages.len()).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(tree[0].counts, [1, 0, 0, 0, 0]);
     }
 
     #[test]

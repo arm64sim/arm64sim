@@ -97,7 +97,7 @@ fn realpath(p: &Path) -> PathBuf {
 fn darwin_resource_dir() -> Option<PathBuf> {
     [sdk_bundle().join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"), repo_root().join("sdks/swift-lib")]
         .into_iter()
-        .find(|d| d.join("iphonesimulator").is_dir())
+        .find(|d| d.join("iphonesimulator").is_dir() || d.join("iphoneos").is_dir())
         .map(|d| realpath(&d))
 }
 
@@ -108,6 +108,20 @@ pub fn sim_sdk(platform: &str) -> Option<PathBuf> {
         "watchos" => "WatchSimulator",
         "xros" => "XRSimulator",
         _ => "iPhoneSimulator",
+    };
+    [crate::dev::sdk_path(&sdk_bundle(), name), repo_root().join(format!("sdks/{name}.sdk"))]
+        .into_iter()
+        .find(|d| d.join("SDKSettings.json").is_file())
+        .map(|d| realpath(&d))
+}
+
+/// The device OS SDK of ios / tvos / watchos / xros
+pub fn os_sdk(platform: &str) -> Option<PathBuf> {
+    let name = match platform {
+        "tvos" => "AppleTVOS",
+        "watchos" => "WatchOS",
+        "xros" => "XROS",
+        _ => "iPhoneOS",
     };
     [crate::dev::sdk_path(&sdk_bundle(), name), repo_root().join(format!("sdks/{name}.sdk"))]
         .into_iter()

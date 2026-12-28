@@ -4,20 +4,22 @@
 // (bootstrap_look_up2 "com.apple.audio.audiohald", forwarded by launchd_sim to the Mac's bootstrap) and every
 // device, IOProc and IO cycle is the Mac's (AudioHardwareStartServer is an empty stub in the simulator's
 // CoreAudio). Linux has no coreaudiod and its MIG protocol is private, so this library stands in for the host HAL
-// inside each process instead: it interposes CoreAudio's public HAL API (AudioObject*, AudioDevice*, the only
+// inside each process instead: it stands in for CoreAudio's public HAL API (AudioObject*, AudioDevice*, the only
 // entry points AudioToolbox/AVFAudio use) and presents one output and one input device. Their IO
 // thread runs the clients' IOProcs on a clock and moves PCM over a Unix socket to x86sim-ctl simaudio on Linux,
 // which plays it on PipeWire/PulseAudio (pw-cat) and records the microphone from there.
 // It is the whole HAL of the process: nothing falls through to CoreAudio's own HAL client (HALC), which has no server
 // here and answered every call with "[AMCP] HALC_ProxyObjectMap::_CreateSystemObject: there is no system object" (once a
-// second, its retry) and no objects. Callers inside the dyld shared cache reach these replacements too: every CoreAudio
-// export another cache image uses (all of them public HAL API, the deprecated AudioDevice/AudioHardware*Property ones
-// included) has patch-table entries, and dyld rebinds those uses to an inserted library's __interpose tuples.
+// second, its retry) and no objects.
+// arm64sim: the replacements (entries.h) are __interpose tuples. x86Sim hands them to its translator instead (svc #0xffe8,
+// linux/arm64jit/audio.cpp), which saves an app ~19 ms at start; there is no translator on an arm64 host, where that svc is
+// a Linux system call with whatever x8 holds. Callers inside the dyld shared cache reach them too: every CoreAudio export
+// another cache image uses has patch-table entries, and dyld rebinds those uses to an inserted library's tuples.
+// Linked flat-namespace with weak references: a process that does not load CoreAudio is left untouched.
 //
 // Socket: $X86SIM_AUDIO_SOCKET (Darling path). Per stream one connection: a 16-byte header
 //   "x86A" | u32 direction (0 output, 1 input) | u32 sample rate | u32 channels
 // then raw float32 interleaved frames (output: sim -> Linux; input: Linux -> sim).
-// Linked flat-namespace with weak references: a process that does not load CoreAudio is left untouched.
 // X86SIM_AUDIO_LOG=1: log calls on our objects and unknown properties to stderr.
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +37,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <os/object.h>
 #include <os/workgroup.h>
+#include <objc/message.h>
+#include "playing.h"
 
 typedef int32_t OSStatus;
 typedef uint32_t UInt32;
@@ -70,47 +74,6 @@ enum { kSys = 1, kOutDev = 0x5801, kInDev = 0x5802, kOutStream = 0x5803, kInStre
 #define TS_SAMPLE 1
 #define TS_HOST 2
 #define TS_RATE 4
-
-// ---- the original entry points (weak: absent when the process has no CoreAudio) ----
-#define W __attribute__((weak_import))
-extern OSStatus AudioObjectGetPropertyData(AudioObjectID, const AudioObjectPropertyAddress*, UInt32, const void*, UInt32*, void*) W;
-extern OSStatus AudioObjectGetPropertyDataSize(AudioObjectID, const AudioObjectPropertyAddress*, UInt32, const void*, UInt32*) W;
-extern Boolean AudioObjectHasProperty(AudioObjectID, const AudioObjectPropertyAddress*) W;
-extern OSStatus AudioObjectIsPropertySettable(AudioObjectID, const AudioObjectPropertyAddress*, Boolean*) W;
-extern OSStatus AudioObjectSetPropertyData(AudioObjectID, const AudioObjectPropertyAddress*, UInt32, const void*, UInt32, const void*) W;
-extern OSStatus AudioObjectAddPropertyListener(AudioObjectID, const AudioObjectPropertyAddress*, AudioObjectPropertyListenerProc, void*) W;
-extern OSStatus AudioObjectAddPropertyListenerInternal(AudioObjectID, const AudioObjectPropertyAddress*, AudioObjectPropertyListenerProc, void*, uintptr_t) W;
-extern OSStatus AudioObjectRemovePropertyListener(AudioObjectID, const AudioObjectPropertyAddress*, AudioObjectPropertyListenerProc, void*) W;
-extern OSStatus AudioObjectAddPropertyListenerBlock(AudioObjectID, const AudioObjectPropertyAddress*, dispatch_queue_t, AudioObjectPropertyListenerBlock) W;
-extern OSStatus AudioObjectRemovePropertyListenerBlock(AudioObjectID, const AudioObjectPropertyAddress*, dispatch_queue_t, AudioObjectPropertyListenerBlock) W;
-extern Boolean AudioObjectExists(AudioObjectID) W;
-extern void AudioObjectShow(AudioObjectID) W;
-extern OSStatus AudioDeviceCreateIOProcID(AudioObjectID, AudioDeviceIOProc, void*, AudioDeviceIOProcID*) W;
-extern OSStatus AudioDeviceCreateIOProcIDWithBlock(AudioDeviceIOProcID*, AudioObjectID, dispatch_queue_t, AudioDeviceIOBlock) W;
-extern OSStatus AudioDeviceDestroyIOProcID(AudioObjectID, AudioDeviceIOProcID) W;
-extern OSStatus AudioDeviceStart(AudioObjectID, AudioDeviceIOProcID) W;
-extern OSStatus AudioDeviceStartAtTime(AudioObjectID, AudioDeviceIOProcID, AudioTimeStamp*, UInt32) W;
-extern OSStatus AudioDeviceStop(AudioObjectID, AudioDeviceIOProcID) W;
-extern OSStatus AudioDeviceGetCurrentTime(AudioObjectID, AudioTimeStamp*) W;
-extern OSStatus AudioDeviceTranslateTime(AudioObjectID, const AudioTimeStamp*, AudioTimeStamp*) W;
-extern OSStatus AudioDeviceGetNearestStartTime(AudioObjectID, AudioTimeStamp*, UInt32) W;
-extern OSStatus AudioHardwareCreateAggregateDevice(CFDictionaryRef, AudioObjectID*) W;
-extern OSStatus AudioHardwareDestroyAggregateDevice(AudioObjectID) W;
-// the deprecated API (AudioToolbox, CoreMedia, ... in the cache still call some of it)
-extern OSStatus AudioDeviceGetProperty(AudioObjectID, UInt32, Boolean, UInt32, UInt32*, void*) W;
-extern OSStatus AudioDeviceGetPropertyInfo(AudioObjectID, UInt32, Boolean, UInt32, UInt32*, Boolean*) W;
-extern OSStatus AudioDeviceSetProperty(AudioObjectID, const AudioTimeStamp*, UInt32, Boolean, UInt32, UInt32, const void*) W;
-extern OSStatus AudioHardwareGetProperty(UInt32, UInt32*, void*) W;
-extern OSStatus AudioHardwareGetPropertyInfo(UInt32, UInt32*, Boolean*) W;
-extern OSStatus AudioHardwareSetProperty(UInt32, UInt32, const void*) W;
-extern OSStatus AudioDeviceAddPropertyListener(AudioObjectID, UInt32, Boolean, UInt32, void*, void*) W;
-extern OSStatus AudioDeviceRemovePropertyListener(AudioObjectID, UInt32, Boolean, UInt32, void*) W;
-extern OSStatus AudioHardwareAddPropertyListener(UInt32, void*, void*) W;
-extern OSStatus AudioHardwareRemovePropertyListener(UInt32, void*) W;
-extern OSStatus AudioDeviceAddIOProc(AudioObjectID, AudioDeviceIOProc, void*) W;
-extern OSStatus AudioDeviceRemoveIOProc(AudioObjectID, AudioDeviceIOProc) W;
-extern OSStatus AudioDeviceDuck(AudioObjectID, float, const AudioTimeStamp*, float) W;
-extern OSStatus AudioHardwareUnload(void) W;
 
 static int logon;
 #define LOG(...) do { if (logon) { fprintf(stderr, "simaudio[%d]: ", getpid()); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
@@ -293,6 +256,25 @@ static void stamp(struct dev* d, double sample, AudioTimeStamp* t) {
 	t->mFlags = TS_SAMPLE | TS_HOST | TS_RATE;
 }
 
+// Holds or releases this process's lock of playing.h. RunningBoard decides whether to suspend an app only when its state
+// changes: an app in the background whose sound ended would run on, so it starts and ends an activity, and is suspended.
+static void playing(int on) {
+	static int fd = -2, held;   // -2: not opened yet
+	if (on == held) return;
+	if (fd == -2) fd = playing_open(CFBundleGetIdentifier(CFBundleGetMainBundle()), O_CREAT);
+	if (fd < 0 || flock(fd, on ? LOCK_EX | LOCK_NB : LOCK_UN) != 0) return;
+	held = on;
+	if (!on) dispatch_async(dispatch_get_global_queue(0, 0), ^{
+		id info = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+		((void (*)(id, SEL, CFStringRef, void (^)(BOOL)))objc_msgSend)(info,
+			sel_registerName("performExpiringActivityWithReason:usingBlock:"), CFSTR("x86Sim: sound ended"), ^(BOOL expired) { (void)expired; });
+	});
+}
+static int silent(const float* s, size_t n) {
+	for (size_t i = 0; i < n; i++) if (s[i] > 1e-6f || s[i] < -1e-6f) return 0;
+	return 1;
+}
+
 static void* iothread(void* arg) {
 	struct dev* d = arg;
 	pthread_setname_np(d->input ? "com.x86sim.simaudio.input" : "com.x86sim.simaudio.output");
@@ -300,7 +282,7 @@ static void* iothread(void* arg) {
 	struct sched_param sp = { .sched_priority = 47 }; pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
 	UInt32 ch = d->channels;
 	float *mix = NULL, *buf = NULL, *in = NULL, *din = NULL; size_t cap = 0, dcap = 0;
-	uint64_t n = 0;
+	uint64_t n = 0, quiet = 0;
 	while (d->threadrun) {
 		UInt32 frames = d->frames; double rate = d->rate;
 		size_t need = (size_t)frames * ch;
@@ -340,6 +322,9 @@ static void* iothread(void* arg) {
 			if (!d->input) for (size_t k = 0; k < need; k++) mix[k] += buf[k];
 		}
 		if (!d->input) {
+			// AudioToolbox keeps its IOProc running, silent, after an engine stopped: 2 s of silence is not playing
+			quiet = silent(mix, need) ? quiet + frames : 0;
+			playing(quiet < 2 * rate);
 			if (d->sock < 0) d->sock = connect_linux(d);
 			if (d->sock >= 0) {
 				float g = d->mute || d->appmute ? 0 : d->volume * d->appvol;
@@ -354,6 +339,7 @@ static void* iothread(void* arg) {
 			d->sample0 = sample + frames; d->t0 = mach_absolute_time(); n = 0;
 		}
 	}
+	if (!d->input) playing(0);
 	free(mix); free(buf); free(in); free(din);
 	return NULL;
 }
@@ -979,42 +965,11 @@ __attribute__((constructor)) static void init(void) {
 	timebase();
 }
 
-#define INTERPOSE(rep, orig) __attribute__((used)) static struct { const void* r; const void* o; } _ip_##orig \
-	__attribute__((section("__DATA,__interpose"))) = { (const void*)&rep, (const void*)&orig }
-INTERPOSE(my_GetPropertyData, AudioObjectGetPropertyData);
-INTERPOSE(my_GetPropertyDataSize, AudioObjectGetPropertyDataSize);
-INTERPOSE(my_HasProperty, AudioObjectHasProperty);
-INTERPOSE(my_IsPropertySettable, AudioObjectIsPropertySettable);
-INTERPOSE(my_SetPropertyData, AudioObjectSetPropertyData);
-INTERPOSE(my_AddPropertyListener, AudioObjectAddPropertyListener);
-INTERPOSE(my_AddPropertyListenerInternal, AudioObjectAddPropertyListenerInternal);
-INTERPOSE(my_RemovePropertyListener, AudioObjectRemovePropertyListener);
-INTERPOSE(my_AddPropertyListenerBlock, AudioObjectAddPropertyListenerBlock);
-INTERPOSE(my_RemovePropertyListenerBlock, AudioObjectRemovePropertyListenerBlock);
-INTERPOSE(my_ObjectExists, AudioObjectExists);
-INTERPOSE(my_ObjectShow, AudioObjectShow);
-INTERPOSE(my_CreateIOProcID, AudioDeviceCreateIOProcID);
-INTERPOSE(my_CreateIOProcIDWithBlock, AudioDeviceCreateIOProcIDWithBlock);
-INTERPOSE(my_DestroyIOProcID, AudioDeviceDestroyIOProcID);
-INTERPOSE(my_Start, AudioDeviceStart);
-INTERPOSE(my_StartAtTime, AudioDeviceStartAtTime);
-INTERPOSE(my_Stop, AudioDeviceStop);
-INTERPOSE(my_GetCurrentTime, AudioDeviceGetCurrentTime);
-INTERPOSE(my_TranslateTime, AudioDeviceTranslateTime);
-INTERPOSE(my_GetNearestStartTime, AudioDeviceGetNearestStartTime);
-INTERPOSE(my_CreateAggregateDevice, AudioHardwareCreateAggregateDevice);
-INTERPOSE(my_DestroyAggregateDevice, AudioHardwareDestroyAggregateDevice);
-INTERPOSE(my_DeviceGetProperty, AudioDeviceGetProperty);
-INTERPOSE(my_DeviceGetPropertyInfo, AudioDeviceGetPropertyInfo);
-INTERPOSE(my_DeviceSetProperty, AudioDeviceSetProperty);
-INTERPOSE(my_HardwareGetProperty, AudioHardwareGetProperty);
-INTERPOSE(my_HardwareGetPropertyInfo, AudioHardwareGetPropertyInfo);
-INTERPOSE(my_HardwareSetProperty, AudioHardwareSetProperty);
-INTERPOSE(my_DeviceAddPropertyListener, AudioDeviceAddPropertyListener);
-INTERPOSE(my_DeviceRemovePropertyListener, AudioDeviceRemovePropertyListener);
-INTERPOSE(my_HardwareAddPropertyListener, AudioHardwareAddPropertyListener);
-INTERPOSE(my_HardwareRemovePropertyListener, AudioHardwareRemovePropertyListener);
-INTERPOSE(my_DeviceAddIOProc, AudioDeviceAddIOProc);
-INTERPOSE(my_DeviceRemoveIOProc, AudioDeviceRemoveIOProc);
-INTERPOSE(my_DeviceDuck, AudioDeviceDuck);
-INTERPOSE(my_HardwareUnload, AudioHardwareUnload);
+// The tuples, from the list x86Sim's translator reads too (entries.h). The originals are weak: absent when the process has
+// no CoreAudio.
+#define X(orig, rep) \
+	extern void orig(void) __attribute__((weak_import)); \
+	__attribute__((used)) static struct { const void* r; const void* o; } _ip_##orig \
+		__attribute__((section("__DATA,__interpose"))) = { (const void*)&rep, (const void*)&orig };
+#include "entries.h"
+#undef X

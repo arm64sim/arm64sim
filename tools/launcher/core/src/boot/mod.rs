@@ -23,7 +23,7 @@
 //! Its knobs are environment variables (as the launcher and the scripts pass them): A64_KEEP, SECS, A64_JOBS
 //! (min|slim|std|full), X86SIM_METAL (0|1|backboardd|all, default all), MTLVK_DEVICE_ID (default: the phone's own GPU
 //! setting, crate::gpu) / MTLVK_DEVICE, A64_MTLVK_SOCKET
-//! (share a running helper), A64_MTLVK_WAIT (a paired partner's state dir: wait for its helper), A64_ENV (extra K=V for
+//! (share a running helper), A64_MTLVK_WAIT (the state dir of a phone starting too: wait for its helper), A64_ENV (extra K=V for
 //! launchd_sim), A64_RUNTIME, A64_DROP, A64_PARK, A64_SLIM, A64_KEEP_WIDGETS, A64_CLONE_FROM, A64_GATE_ONLY,
 //! X86SIM_LIMITS(_WAIT), A64_LAUNCH_WAIT, A64_PREFETCH (0: off; A64_PREFETCH_EARLY_CAPPED, A64_PREFETCH_EARLY_SECS), A64_BOOTWATCH, A64_MTLVK_WATCH, A64_PREFIX_HEAL, A64_HOST_DAEMONS, X86SIM_MDNS,
 //! X86SIM_JETSAM, X86SIM_AUDIO, X86SIM_OS_LOG, X86SIM_FM_RELAY, X86SIM_HID (auto|apple|own|0), X86SIM_BRIDGE (auto|apple|own|standin|0), X86SIM_AOT_AUTOUPDATE, X86SIM_AOT_POOL_WAIT. Everything else comes
@@ -394,6 +394,17 @@ fn raise_nofile() {
     }
 }
 
+/// Marks this process, and so the whole phone it starts (the flag is inherited across fork and exec), for the kernel's
+/// same-page merging. In the boot, so that a phone shares its memory however it was started, and whoever started it
+/// (a hub, a pool's worker) is not marked with it. Only while KSM is on (root's choice, crate::pool::ksm): before Linux
+/// 6.17 the flag alone keeps the kernel from joining a process's new mappings to their neighbours. Needs no root.
+fn opt_in_ksm() {
+    if crate::pool::ksm().running {
+        // SAFETY: a plain libc call; fails harmlessly on kernels before 6.4
+        unsafe { libc::prctl(libc::PR_SET_MEMORY_MERGE, 1, 0, 0, 0) };
+    }
+}
+
 fn sim_env(dev: &Path) -> Vec<String> {
     std::fs::read_to_string(dev.join("sim.env")).unwrap_or_default().lines().map(str::to_string).collect()
 }
@@ -430,6 +441,32 @@ fn service_of(args: &[String], st: &Path, state: impl FnOnce() -> Option<String>
         ("fmrelay", [s, _]) => socket(s, "fmrelay.sock"),
         ("simcam", [s, _]) => socket(s, "simcam.sock"),
         _ => false,
+    }
+}
+
+/// A phone that ended before lsd saved its changes (killed, or stopped within a second of an install or uninstall that
+/// did not wait for the save, host/openurl saveApps) left lsd's marker beside the old database. lsd went on with that one:
+/// an uninstalled app was still listed, and its next install failed ("Failed to install parallel placeholder for staged
+/// update"). The database goes. True when it did.
+fn drop_unsaved_apps_db(data: &Path) -> bool {
+    let marker = data.join("var/db/lsd/com.apple.LaunchServices.dirty");
+    if !marker.exists() {
+        return false;
+    }
+    drop_apps_db(data);
+    // last: a boot killed before this point drops it again
+    let _ = std::fs::remove_file(marker);
+    true
+}
+
+/// LaunchServices' database removed (its name starts with "System-" on iOS, not on tvOS and watchOS), not the system
+/// seed beside it: lsd builds it again from installd's apps
+pub(crate) fn drop_apps_db(data: &Path) {
+    for e in std::fs::read_dir(data.join("var/db/lsd")).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.ends_with(".csstore") && !n.starts_with("SystemDataOnly-") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -501,6 +538,8 @@ pub fn start(extra: &[String]) -> Result<i32> {
     // SAFETY: plain libc call with a NUL-terminated name
     unsafe { libc::prctl(libc::PR_SET_NAME, c"x86sim-boot".as_ptr()) };
     raise_nofile();
+    proc::free_to_system();
+    opt_in_ksm();
     if !crate::sim::is_device(&dev) {
         return Err(crate::sim::no_device(&dev));
     }
@@ -683,12 +722,11 @@ impl Boot {
         self.write_prefix(&root, &dev, &prefix);
         self.start_services(&st, &prefix, &fm_mac, &dev);
         let cmdfile = self.write_cmdfile(&root, &dev, &st, &senv, &fm_mac)?;
-        // Speed 14: fixed placement of non-cache Mach-Os (core placement.rs): the jitcache dir gets the committed table
-        // when it has none (it is part of the JIT cache key: the AOT image must be built with the same one)
-        std::fs::create_dir_all(&jc)?;
-        if !jc.join("placement.txt").exists() {
-            let b = if self.build.is_empty() { "24A434" } else { &self.build };
-            let _ = std::fs::copy(root.join(format!("cli/libexec/arm64/placement-{b}.txt")), jc.join("placement.txt"));
+        // Speed 14: fixed placement of non-cache Mach-Os (core placement.rs): the jitcache dir gets a table when it has
+        // none (it is part of the JIT cache key: the AOT image must be built with the same one)
+        let b = if self.build.is_empty() { "24A434" } else { &self.build };
+        if let Err(e) = crate::placement::ensure(&jc, b, &self.runtime) {
+            eprintln!("placement: {e}");
         }
         // Speed 14: the early set (pages in first-touch order up to ~home) is read in that order here, outside the
         // IO-capped scope: ~1-2 s of sequential reads instead of ~10-20 s at 40 MB/s; ranges already in the page cache
@@ -723,9 +761,7 @@ impl Boot {
                 watches.push(std::thread::spawn(move || mtlvk::watch(&bin, Path::new(sock.strip_suffix(".sock").unwrap_or(&sock)), &p, &env, &log)));
             }
         }
-        if let Some(t) = self.aot_upkeep(&dev, &st, &prefix, &jc) {
-            watches.push(t);
-        }
+        watches.push(self.start_upkeep(&dev, &st, &prefix, &jc));
         if prefetch {
             watches.push(self.prefetch_record(&st, &dev, &jc));
         }
@@ -840,22 +876,19 @@ impl Boot {
         if !self.metal() {
             return None;
         }
-        // a paired device booted with its partner (crate::pairs, "boot together"): A64_MTLVK_WAIT=<the partner's state
-        // dir> waits up to 30 s for the partner's boot to bring up its helper for this GPU and shares it (~370 MB less)
+        // booted while another phone that wants this GPU starts too (crate::instance::start_one):
+        // A64_MTLVK_WAIT=<that phone's state dir> waits for its boot to bring up its helper and shares it (with no mtlvk
+        // here that phone has none either)
+        let bin = PathBuf::from(self.cfg.or("MTLVK", &self.cfg.var("X86SIM_MTLVK")));
         let wait = self.cfg.var("A64_MTLVK_WAIT");
-        if !wait.is_empty() && self.cfg.var("A64_MTLVK_SOCKET").is_empty() {
+        if !wait.is_empty() && self.cfg.var("A64_MTLVK_SOCKET").is_empty() && is_exec(&bin) {
             let w = crate::rundir::sockets(Path::new(&wait)).join(format!("mtlvk{key}"));
-            match (0..60).find_map(|i| {
-                if i > 0 {
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                mtlvk::live(&w)
-            }) {
+            let t0 = Instant::now();
+            match mtlvk::await_live(&w) {
                 Some(_) => self.cfg.set("A64_MTLVK_SOCKET", sock(&w).to_string_lossy()),
-                None => info!("no mtlvk at {} after 30 s: starting this boot's own", w.display()),
+                None => info!("no mtlvk at {} after {} s: starting this boot's own", w.display(), t0.elapsed().as_secs()),
             }
         }
-        let bin = PathBuf::from(self.cfg.or("MTLVK", &self.cfg.var("X86SIM_MTLVK")));
         let shared = self.cfg.var("A64_MTLVK_SOCKET");
         if !shared.is_empty() {
             if std::fs::metadata(&shared).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())) {
@@ -939,7 +972,9 @@ impl Boot {
         if !f.changed.is_empty() {
             info!("features changed from the defaults: {}", f.changed.join(" "));
         }
-        if f.wallpaper_once {
+        if f.wallpaper_once && crate::setup::nonroot() {
+            info!("nonroot mode: PosterBoard draws the wallpaper (the saved snapshot shows black in this mode)");
+        } else if f.wallpaper_once {
             info!("no wallpaper snapshot for this screen: PosterBoard runs this boot to make one");
         }
         jobs.extend(f.add.iter().cloned());
@@ -964,6 +999,9 @@ impl Boot {
             }
             ["var/log", "var/run", "tmp"].iter().for_each(|g| drop(std::fs::create_dir_all(dev.join("data").join(g))));
             info!("cloned data/ from {from}");
+        }
+        if drop_unsaved_apps_db(&dev.join("data")) {
+            info!("LaunchServices had changes it had not saved: its database goes, lsd builds it again (about 35 s)");
         }
         if matches!(self.platform, "ios" | "watchos") {
             self.pair_jobs(dev, &mut jobs)?;
@@ -1065,6 +1103,7 @@ impl Boot {
             let _ = std::fs::remove_dir_all(run.join(m)).or_else(|_| std::fs::remove_file(run.join(m)));
         }
         let _ = std::fs::remove_file(run.join("x86sim-unsupported.log"));
+        prep::open_mobile(prefix);
         let tl = prefix.join("private/var/tmp/x86sim-a64");
         if tl.is_dir() {
             let prev = prefix.join("private/var/tmp/x86sim-a64.prev");
@@ -1246,14 +1285,39 @@ impl Boot {
         Ok(())
     }
 
+    /// `aot_upkeep` in a process of its own (`x86sim ctl boot upkeep`), in a scope beside the phone's with the same
+    /// caps. A pause freezes the phone's scope with this boot in it, and a pool freezes its members between leases
+    /// (crate::pool): in here the upkeep, put off while the phone is taken, stood still as soon as it was given back. A
+    /// runtime only pool phones boot stayed without an image after a translator update (2.3 GB of code translated by one
+    /// phone's own processes), and an update caught half-way kept the cache dir locked for every other phone.
+    fn start_upkeep(&self, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> std::thread::JoinHandle<()> {
+        let mut c = Self::upkeep_command(&self.cfg, dev, st, prefix, jc);
+        proc::end_with_us(&mut c);
+        std::thread::spawn(move || {
+            if let Err(e) = c.status() {
+                warn!(component = "aot", "no AOT upkeep for this boot: {e}");
+            }
+        })
+    }
+
+    fn upkeep_command(cfg: &Cfg, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> Command {
+        let me = crate::aot::bin();
+        let argv = [me.as_os_str(), "ctl".as_ref(), "boot".as_ref(), "upkeep".as_ref(), dev.as_ref(), st.as_ref(), prefix.as_ref(), jc.as_ref()];
+        let mut c = container::scope(&|k| cfg.var(k), &format!("x86sim-upkeep-{}", std::process::id()), &argv, false);
+        // (without the prefix, by which the phone's scope takes in what runs outside it: container::join_scope)
+        c.env_clear().envs(cfg.env.iter().filter(|(k, _)| !matches!(k.as_str(), "DPREFIX" | "A64_DPREFIX"))).stdin(Stdio::null());
+        c
+    }
+
     /// Speed 18: once the phone is idle, AOT cache upkeep (x86sim aot maintain: an image for the current placement from
     /// the chunks that are up to date, then the cleanup of what nothing uses), then the image checked against this
     /// runtime / placement / codegen (<state>/aot-status.txt, the launcher offers the rebuild). A missing image, one a
-    /// translator update made stale, or one far smaller than planned is rebuilt at once (2 builders, nice 19, idle
+    /// translator update made stale, or one far smaller than planned (aot::Status::rebuild_due, asked again once the
+    /// cache dir's lock is held) is rebuilt at once (2 builders, nice 19, idle
     /// IO); X86SIM_AOT_AUTOUPDATE=1 also a partly stale one, =0 never. RAM 14: the programs running then are this
     /// runtime's residents, ranked higher for the image (hot.rs RESIDENT_WEIGHT): the union over boots. When each
     /// command may start: `upkeep_wait` (a phone taken from a pool puts it off, X86SIM_AOT_POOL_WAIT).
-    fn aot_upkeep(&self, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> Option<std::thread::JoinHandle<()>> {
+    fn aot_upkeep(cfg: &Cfg, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> Option<std::thread::JoinHandle<()>> {
         let aot = crate::aot::bin();
         if !crate::aot::TRANSLATED || !is_exec(&aot) {
             return None;
@@ -1262,9 +1326,9 @@ impl Boot {
         if let Some(w) = crate::key::translator_mismatch() {
             warn!("NO AOT IMAGE for this phone's processes: {w}");
         }
-        let (dev, st, prefix, jc, env) = (dev.to_path_buf(), st.to_path_buf(), prefix.to_path_buf(), jc.to_path_buf(), self.cfg.env.clone());
-        let au = self.cfg.or("X86SIM_AOT_AUTOUPDATE", "translator");
-        let pool_wait = Duration::from_secs(self.cfg.or("X86SIM_AOT_POOL_WAIT", "1800").parse().unwrap_or(1800));
+        let (dev, st, prefix, jc, env) = (dev.to_path_buf(), st.to_path_buf(), prefix.to_path_buf(), jc.to_path_buf(), cfg.env.clone());
+        let au = cfg.or("X86SIM_AOT_AUTOUPDATE", "translator");
+        let pool_wait = Duration::from_secs(cfg.or("X86SIM_AOT_POOL_WAIT", "1800").parse().unwrap_or(1800));
         // this boot's phone: its launchd_sim as the launch found it (pid and start time; a reused pid is not it)
         let phone = crate::devlife::launchd_pid(&dev).and_then(ProcId::of);
         Some(std::thread::spawn(move || {
@@ -1302,25 +1366,19 @@ impl Boot {
                 // the upkeep is this boot's: `x86sim stop` ends the boot (SIGTERM), and with it the command (nice and
                 // ionice exec it: the same process), which then stops its builders and keeps what they finished for
                 // the next boot's upkeep to resume. Before, an update ran on after the stop (#592)
-                let boot = std::process::id();
-                // SAFETY: async-signal-safe libc calls between fork and exec
-                unsafe {
-                    c.pre_exec(move || {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        if libc::getppid() as u32 != boot {
-                            libc::raise(libc::SIGTERM);
-                        }
-                        Ok(())
-                    });
-                }
+                proc::end_with_us(&mut c);
                 let _ = c.env_clear().envs(&env).stdin(Stdio::null()).stdout(out.try_clone().expect("log")).stderr(out).status();
             };
             run(&["maintain"], "aot-maintain.log");
             run(&["status"], "aot-status.txt");
             let status = std::fs::read_to_string(st.join("aot-status.txt")).unwrap_or_default();
-            let stale = status.lines().any(|l| (l.starts_with("image ") && l.ends_with("(missing)")) || l.contains("[translator update") || l.starts_with("warning: the image holds"));
-            if ((au == "1" && status.contains("need rebuilding")) || (au == "translator" && stale)) && upkeep_wait(false, until, Instant::now, taken, usage, alive, wait).is_some() {
-                run(&["update", "--workers", "2"], "aot-update.log");
+            let update: &[&str] = match au.as_str() {
+                "1" if status.contains("need rebuilding") => &["update", "--workers", "2"],
+                "translator" if status.lines().any(|l| l.starts_with(crate::aot::REBUILD_DUE)) => &["update", "--if-due", "--workers", "2"],
+                _ => return,
+            };
+            if upkeep_wait(false, until, Instant::now, taken, usage, alive, wait).is_some() {
+                run(update, "aot-update.log");
             }
         }))
     }
@@ -1407,6 +1465,15 @@ fn summary(st: &Path, prefix: &Path) {
         let r = |f: &str| std::fs::read_to_string(format!("/sys/fs/cgroup{cg}/{f}")).unwrap_or_default().trim().to_string();
         println!("== scope {}: memory.current={} memory.max={}", cg.rsplit('/').next().unwrap_or(""), r("memory.current"), r("memory.max"));
     }
+}
+
+/// `x86sim ctl boot upkeep DEVICE STATE PREFIX JITCACHE` (Boot::start_upkeep), until the upkeep is done
+pub fn upkeep_cli(a: &[String]) -> Result<i32> {
+    let [dev, st, prefix, jc] = a else { anyhow::bail!("x86sim ctl boot upkeep DEVICE STATE PREFIX JITCACHE") };
+    if let Some(t) = Boot::aot_upkeep(&Cfg::load(&[])?, dev.as_ref(), st.as_ref(), prefix.as_ref(), jc.as_ref()) {
+        let _ = t.join();
+    }
+    Ok(0)
 }
 
 /// `x86sim ctl boot scope [--device DIR] CMD...`: CMD in the systemd scope a boot of DIR would get (its own caps, then
@@ -1538,6 +1605,24 @@ fn root_links_cmd(view: &str, root: &str, host_home: Option<&Path>, prefix_in_vi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsaved_apps_db_goes_and_the_system_seed_stays() {
+        let t = crate::dev::testutil::tmp("unsaved-apps-db");
+        let lsd = t.join("var/db/lsd");
+        std::fs::create_dir_all(&lsd).unwrap();
+        let [db, tvos, seed] = ["System-", "", "SystemDataOnly-"].map(|kind| lsd.join(format!("{kind}com.apple.LaunchServices-35651614-v2.csstore")));
+        for f in [&db, &tvos, &seed] {
+            std::fs::write(f, "db").unwrap();
+        }
+        // saved: nothing goes
+        assert!(!drop_unsaved_apps_db(&t));
+        assert!(db.exists() && tvos.exists());
+        std::fs::write(lsd.join("com.apple.LaunchServices.dirty"), "").unwrap();
+        assert!(drop_unsaved_apps_db(&t));
+        assert!(!db.exists() && !tvos.exists() && seed.exists() && !lsd.join("com.apple.LaunchServices.dirty").exists());
+        std::fs::remove_dir_all(t).unwrap();
+    }
 
     /// Dozen (WSL 2) gets SIMFB_MAX_INFLIGHT=2, other GPUs nothing (simfb's 1), and a value the user set stays
     #[test]
@@ -1702,6 +1787,19 @@ mod tests {
         assert_eq!(live_on(end, vec![stuck]), Some(End::Own));
         assert!(t0.elapsed() < Duration::from_secs(5));
         drop(tx);
+    }
+
+    /// The boot's sweep moves every process whose environment names the phone's prefix into the phone's scope
+    /// (container::join_scope), which a pause freezes: the upkeep must not be one of them
+    #[test]
+    fn the_upkeep_stays_out_of_the_phones_scope() {
+        let (dev, st, prefix, jc) = (Path::new("/v/device-a64-x"), Path::new("/v/run-a64-x"), Path::new("/c/a64prefix-x"), Path::new("/c/jc-24B8117"));
+        let env = [("DPREFIX", "/c/a64prefix-x"), ("A64_DPREFIX", "/c/a64prefix-x"), ("A64_DEVICE", "/v/device-a64-x")].map(|(k, v)| (k.to_string(), v.to_string()));
+        // (no scope: a unit test starts none, nor sets x86sim.slice's limits)
+        let cfg = Cfg { all: [("X86SIM_IO_MAX".to_string(), "0".to_string())].into(), env: env.into() };
+        let c = Boot::upkeep_command(&cfg, dev, st, prefix, jc);
+        assert_eq!(c.get_envs().map(|(k, _)| k).collect::<Vec<_>>(), ["A64_DEVICE"]);
+        assert_eq!(c.get_args().skip(2).collect::<Vec<_>>(), ["upkeep".as_ref(), dev.as_os_str(), st.as_os_str(), prefix.as_os_str(), jc.as_os_str()]);
     }
 
     #[test]

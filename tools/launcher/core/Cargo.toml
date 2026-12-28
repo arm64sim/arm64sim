@@ -68,6 +68,8 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 # device repath (repath.rs): byte search in the device's files, and its sqlite stores rewritten (SQLite built in, as
 # the binaries link nothing beyond libc / libstdc++)
 memchr = "2"
+# lsd's database in the copy (csstore.rs): zlib's crc32 with a start value of its own (flate2's Crc takes none)
+crc32fast = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # pbzx chunks are xz: Apple Archive (aar.rs), Xcode.xip (xip.rs); a current liblzma built in (xz2 bundled 5.2, 1.7x
 # slower on a .xip)

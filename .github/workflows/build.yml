@@ -1,10 +1,10 @@
 # x86Sim: build the AppImage (reusable; called by ci.yml and release.yml). Everything is built from source on the
 # runner; nothing from Apple is present or downloaded (the iOS runtime is fetched by each user's own setup wizard).
-# Each component (Darling + arm64host, arm64jit, mtlvk, launcher, lavapipe) is cached under a key of its own inputs
+# Each component (Darling + arm64host, arm64jit, mtlvk, launcher, retail, lavapipe, vrooom) is cached under a key of its own inputs
 # (build/release/ci.sh keys): a run builds only the components whose inputs changed, checks out only their submodules,
 # and frees disk / installs the toolchain only for what it builds. The run's summary lists what was built or cached.
 # `arch` picks the machine: x86_64 (ubuntu-24.04) or aarch64 (ubuntu-24.04-arm, GitHub's arm64 runner), each with its
-# own components (no arm64jit / arm64host on aarch64), caches and AppImage.
+# own components (no arm64jit / arm64host / retail on aarch64), caches and AppImage.
 name: build
 on:
   workflow_call:
@@ -88,6 +88,14 @@ jobs:
           path: build/release/out/parts/launcher
           key: ${{ steps.keys.outputs.launcher }}
 
+      - name: Cached retail
+        id: retail
+        if: ${{ !inputs.fresh && steps.keys.outputs.retail != '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build/release/out/parts/retail
+          key: ${{ steps.keys.outputs.retail }}
+
       - name: Cached lavapipe
         id: lavapipe
         if: ${{ !inputs.fresh }}
@@ -95,6 +103,13 @@ jobs:
         with:
           path: build/release/out/parts/lavapipe
           key: ${{ steps.keys.outputs.lavapipe }}
+      - name: Cached vrooom
+        id: vrooom
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build/release/out/parts/vrooom
+          key: ${{ steps.keys.outputs.vrooom }}
       - name: Cached dscbuilder
         id: dscbuilder
         if: ${{ !inputs.fresh }}
@@ -110,7 +125,9 @@ jobs:
           HIT_arm64jit: ${{ steps.arm64jit.outputs.cache-hit }}
           HIT_mtlvk: ${{ steps.mtlvk.outputs.cache-hit }}
           HIT_launcher: ${{ steps.launcher.outputs.cache-hit }}
+          HIT_retail: ${{ steps.retail.outputs.cache-hit }}
           HIT_lavapipe: ${{ steps.lavapipe.outputs.cache-hit }}
+          HIT_vrooom: ${{ steps.vrooom.outputs.cache-hit }}
           HIT_dscbuilder: ${{ steps.dscbuilder.outputs.cache-hit }}
           PACK: ${{ inputs.pack }}
           COMPONENTS: ${{ steps.keys.outputs.components }}
@@ -123,7 +140,7 @@ jobs:
               hits="$hits $c"; b=false; echo "| $c | cached |" >> "$GITHUB_STEP_SUMMARY"
             else
               b=true any=true; echo "| $c | **built** |" >> "$GITHUB_STEP_SUMMARY"
-              case $c in darling|arm64jit|dscbuilder) cc=true ;; mtlvk|launcher) rust=true ;; esac
+              case $c in darling|arm64jit|retail|dscbuilder) cc=true ;; mtlvk|launcher|vrooom) rust=true ;; esac
               [ $c = darling ] || rest="$rest $c"
             fi
             echo "$c=$b" >> "$GITHUB_OUTPUT"
@@ -144,13 +161,15 @@ jobs:
           B_DARLING: ${{ steps.plan.outputs.darling }}
           B_ARM64JIT: ${{ steps.plan.outputs.arm64jit }}
           B_MTLVK: ${{ steps.plan.outputs.mtlvk }}
+          B_RETAIL: ${{ steps.plan.outputs.retail }}
           PACK: ${{ inputs.pack }}
         run: |
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/" --add
           git submodule sync
           [ "$B_MTLVK" != true ] || git submodule update --init --depth 1 --jobs 8 external/metal2vulkan
-          [ "$B_ARM64JIT" != true ] || build/submodules.sh --depth 1 --jobs 8 external/dynarmic
+          [ "$B_ARM64JIT" != true ] && [ "$B_RETAIL" != true ] || build/submodules.sh --depth 1 --jobs 8 external/dynarmic
+          [ "$B_RETAIL" != true ] || git submodule update --init --depth 1 external/idroid
           if [ "$B_DARLING" = true ]; then
             # Darling's ICU keeps its data archive (icudt78l.dat.xz) in Git LFS: the checkout must run the LFS filter
             command -v git-lfs >/dev/null || sudo apt-get install -y -q git-lfs
@@ -227,7 +246,7 @@ jobs:
         run: |
           STEPS="${{ steps.plan.outputs.rest }}" JOBS=$(nproc) build/release/build.sh
           for c in ${{ steps.plan.outputs.rest }}; do build/release/ci.sh collect $c; done
-          rm -rf build/release/out/lavapipe-build build/release/out/dscbuilder-build   # source and build trees: room for packing
+          rm -rf build/release/out/lavapipe-build build/release/out/vrooom-build build/release/out/dscbuilder-build   # source and build trees: room for packing
           ccache -s 2>/dev/null || true
           df -h /
 
@@ -249,12 +268,24 @@ jobs:
         with:
           path: build/release/out/parts/launcher
           key: ${{ steps.keys.outputs.launcher }}
+      - name: Save retail
+        if: steps.plan.outputs.retail == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/release/out/parts/retail
+          key: ${{ steps.keys.outputs.retail }}
       - name: Save lavapipe
         if: steps.plan.outputs.lavapipe == 'true'
         uses: actions/cache/save@v4
         with:
           path: build/release/out/parts/lavapipe
           key: ${{ steps.keys.outputs.lavapipe }}
+      - name: Save vrooom
+        if: steps.plan.outputs.vrooom == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/release/out/parts/vrooom
+          key: ${{ steps.keys.outputs.vrooom }}
       - name: Save dscbuilder
         if: steps.plan.outputs.dscbuilder == 'true'
         uses: actions/cache/save@v4
@@ -303,3 +334,13 @@ jobs:
             build/release/out/SHA256SUMS
           retention-days: 14
           compression-level: 0
+
+      # after the upload: a failure here still leaves the AppImage to look at
+      - name: Darling's non-root mode (tests/cli/nonroot-shell.sh)
+        if: inputs.pack
+        timeout-minutes: 10
+        run: |
+          # in a PID namespace of its own and as the runner's user: a regression there signals every process of the
+          # user, which here would be the runner itself
+          sudo unshare --pid --fork --kill-child --mount-proc setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --reset-env \
+            env HOME="$HOME" PATH="$PATH" TMPDIR="$RUNNER_TEMP" tests/cli/nonroot-shell.sh build/release/out/x86sim-*.AppImage

@@ -44,7 +44,7 @@ bool enabled() {
         const char *e = getenv("X86SIM_A64_SWIFT_CONF_NATIVE");
         if (e && atoi(e) == 0) return false;
         kNextSection = swift_text_find(kExpect, nullptr, sizeof kExpect / 4);
-        if (!kNextSection) { logf("swift conformance step: code not found in libswiftCore; not used"); return false; }
+        if (!patch_found("libswiftCore conformance scan", kNextSection)) return false;
         kStep = kNextSection + 0x3c;
         kMatch = kNextSection + 0x6c;
         const u32 beq = swift_text_word(kNextSection + 0x10);  // b.eq kDone
@@ -230,8 +230,12 @@ const Index *index_for(u64 base, u64 count, Hazard &h) {
     return n;
 }
 
+bool swiftconf_found() { return enabled(); }
+
 std::optional<u32> swiftconf_read_code(u64 a) {
-    if (enabled() && a == kStep) return 0xd4000001u | (kSwiftConfSvc << 5);  // svc #kSwiftConfSvc
+    // The search reads libswiftCore's whole __TEXT (4.9 MB), and a process on the AOT image rarely translates any of it:
+    // only the word at the step (ldrsw x8, [x23]) asks for it, or the verify mode, which has sites of its own.
+    if ((g_verify || guest_code_word(a) == kExpect[0x3c / 4]) && enabled() && a == kStep) return 0xd4000001u | (kSwiftConfSvc << 5);  // svc #kSwiftConfSvc
     if (g_verify && g_state == 1 && (a == kMatched[0] || a == kMatched[1] || a == kMatched[2]))
         return 0xd4000001u | (kSwiftConfVerifySvc << 5);
     return std::nullopt;

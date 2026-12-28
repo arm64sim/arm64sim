@@ -28,9 +28,10 @@ const STALE_ACTIVITIES: [(&str, &[&str]); 1] = [("com.apple.searchd", &["com.app
 const SIMRUNTIME_ROOT: &str = "simruntime/Contents/Resources/RuntimeRoot";
 /// libsimshim's Metal switches (docs/METAL.md): sim.env carries them to every process of the phone, launchd jobs and
 /// XPC services such as MTLCompilerService included
-const SIMSHIM_METAL_KEYS: [&str; 9] = [
+const SIMSHIM_METAL_KEYS: [&str; 10] = [
     "X86SIM_METAL_RETARGET",
     "X86SIM_METAL_FBFETCH",
+    "X86SIM_METAL_APPLE3",
     "X86SIM_METAL_ERRLOG",
     "X86SIM_METAL_LIMITS",
     "X86SIM_METAL_MAX_BUFFER_MB",
@@ -995,9 +996,18 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     // libarm64jit's log per process, inside the container; the device's translator settings (`x86sim translator`)
     sim.put("X86SIM_A64_LOG", "/private/var/tmp/x86sim-a64".into());
     sim.put("X86SIM_A64_DEVICE_CONF", dev.join("translator.conf").display().to_string());
+    // a clock that can be slowed (x86sim clock), with the device feature "clock"
+    if let Some(p) = crate::aot::TRANSLATED.then(|| crate::clock::boot(&dev)).transpose()?.flatten() {
+        sim.put("X86SIM_A64_CLOCK", p.display().to_string());
+    }
     // two glibc malloc arenas for libarm64jit's process (one per thread kept tens of MB of freed JIT metadata)
     sim.put("GLIBC_TUNABLES", ["glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=1048576"].into_iter().chain(env.val("A64_GLIBC_TUNABLES_EXTRA")).collect::<Vec<_>>().join(":"));
     sim.put("SIMFB_RING", ring.clone());
+    // Core Animation without its generic shaders, as a retail Mac (retail/run.rs `gpu_env`): on a first start the render
+    // server's first frame waited up to 8 s for one on Intel's Direct3D 12 driver. iOS only: not tried on the others
+    if platform == Platform::Ios {
+        sim.put("CA_DISABLE_GENERIC_SHADERS", "1".into());
+    }
     // libarm64jit's debug stub and profiler requests: the host's run dir, where the tools look
     sim.put("X86SIM_A64_DEBUG_DIR", env.val("X86SIM_A64_DEBUG_DIR").map(String::from).unwrap_or_else(|| crate::rundir::run_dir().display().to_string()));
     // launchd jobs only see Bootstrap.Child: the JIT's flags and its scratch dir go through it, and libsimshim's Metal
@@ -1005,7 +1015,7 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     for (k, v) in &env.0 {
         if (k.starts_with("X86SIM_A64_") && k != "X86SIM_A64_EXE" && k != "X86SIM_A64_LOG")
             || SIMSHIM_METAL_KEYS.contains(&k.as_str())
-            || ["SIMFB_HZ", "SIMFB_MAX_INFLIGHT", "SIMFB_BEGIN_WAIT_MS", "DARLING_RPC_SPIN", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR"].contains(&k.as_str())
+            || ["SIMFB_HZ", "SIMFB_MAX_INFLIGHT", "SIMFB_BEGIN_WAIT_MS", "DARLING_RPC_SPIN", "DARLING_LAZY_PORT_SETS", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR"].contains(&k.as_str())
         {
             sim.put(k, v.clone());
         }

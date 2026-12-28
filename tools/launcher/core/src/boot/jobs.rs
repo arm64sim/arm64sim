@@ -179,6 +179,11 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // 27.2 simulator answers SFErrorDomain 1 (no such extension) (P27_Services.swift
 // func:SafariServices.p27-blockers-extensions-config). Its notifyd launch events start it once SpringBoard is up
 // (Apple's simulator runs it too); idle ~90 MB RSS (11 MB anonymous), no CPU, pressured exit.
+// SafariBookmarksSyncAgent (iOS and visionOS, on demand, with webbookmarksd): Safari's WBTabGroupSyncAgentProxy connects to
+// com.apple.SafariBookmarksSyncAgent at its first launch. Without the job the connection was invalidated at once, and
+// the proxy's invalidation handler freed it while another queue still sent through it: Safari's first launch on iOS
+// 26.5 crashed 1 to 3 times in 9 (objc_msgSend in -[NSXPCConnection remoteObjectProxy]), never in 20 on Apple's
+// simulator, which runs the agent. Mach services only, pressured exit: it starts at Safari's first lookup.
 // intelligencecontextd (iOS, on demand): holds com.apple.uiintelligencesupport.agent, a non-launching service UIKit
 // looks up in every app. Without the job the lookup failed ("unable to create XPCSession for service
 // com.apple.uiintelligencesupport.agent ... No such process" in every app's and hosted test's stderr), where Apple's
@@ -227,6 +232,10 @@ const MIN: &str = "com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.s
 // com.apple.generativeexperiences.ExternalProviderService. Without it, opening Settings -> Siri caused Preferences'
 // GenerativePartnerService to busy-retry the lookup ~1000/s with no backoff (~115% CPU in Preferences, flooding logd).
 // modelmanagerd, modelcatalogd and dasd stay gated behind X86SIM_FM_RELAY below.
+// splashboardd (iOS; on demand, pressured exit, as on the other platforms): draws the launch screen SpringBoard shows until
+// an app has drawn. Without it every app opened as a black window until its first frame, seconds under the JIT. Photos,
+// Calendar, Maps and Safari still do, as in Apple's simulators: SplashBoard refuses their launch storyboards, which the
+// runtime's code signatures do not seal (errSecCSBadResource; hasKnownBadLaunchImage in FrontBoard's applicationState.db).
 const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.apple.backboardd com.apple.SpringBoard
     com.apple.sleepd com.apple.TextInput.kbd com.apple.FileCoordination com.apple.usernotificationsd
     com.apple.InputUI com.apple.assistantd com.apple.assetsd com.apple.photos.ImageConversionService
@@ -248,9 +257,10 @@ const UI: &str = "com.apple.installcoordinationd com.apple.mobiletimerd com.appl
     com.apple.translationd com.apple.telephonyutilities.callservicesd com.apple.UsageTrackingAgent
     com.apple.ScreenTimeAgent com.apple.dmd com.apple.videosubscriptionsd com.apple.managedappdistributiond
     com.apple.shazamd com.apple.backgroundassets.user com.apple.merchantd com.apple.itunescloudd
-    com.apple.sensorkitd com.apple.biomed com.apple.WebBookmarks.webbookmarksd com.apple.intelligencecontextd
+    com.apple.sensorkitd com.apple.biomed com.apple.WebBookmarks.webbookmarksd com.apple.SafariBookmarksSyncAgent
+    com.apple.intelligencecontextd
     com.apple.akd com.apple.appstored com.apple.eligibilityd com.apple.ShortcutsUI com.apple.ClockAngel
-    com.apple.audio.systemsoundserver-simd com.apple.generativeexperiencesd";
+    com.apple.audio.systemsoundserver-simd com.apple.generativeexperiencesd com.apple.splashboardd";
 // eligibilityd (iOS since xctest-parity, as visionOS below): runs at boot until it has written
 // /var/db/eligibilityd/eligibility.plist (KeepAlive PathState), then exits, as in Apple's simulators. Without the file
 // every app's (and hosted test's) os_eligibility read logged "[library] load_eligibility_plist: Failed to open
@@ -438,6 +448,14 @@ const WATCH_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd
 // CopresenceUtilities XPCSession to com.apple.togetherd was cancelled at once and re-activated, forever: ~100% CPU and
 // ~300 MB of file pages (a busy process never gets the idle file trim) on an idle Vision Pro. (FaceTimeSupportService,
 // which callservicesd also asks for, ran the same loop on togetherd and leaked ~40 MB/s.)
+// #730: corespeechd, siriknowledged and assistant_cdmd (on demand, as in Apple's visionOS 27.2 simulator, which runs all
+// three within ~45 s of boot). corespeechd's com.apple.siri.localspeechrecognitionbridge starts localspeechrecognition,
+// which subscribes the UAF com.apple.siri.understanding set for the en-US Assistant ASR asset: mobileassetd downloads it
+// (~30 s on Apple's), and Speech then recognizes on device. Without them no subscriber asked for the asset,
+// SFSpeechRecognizer's on-device lookup found none ("No Assistant asset for language en-US") and a file recognition
+// took the server path, which asks TCC for kTCCServiceSpeechRecognition: the authorization prompt every time, where
+// Apple's answers on device (kLSRErrorDomain 300, no prompt). siriknowledged and assistant_cdmd are Siri's other
+// subscribers there (siri.nl, the query parser).
 const XR_UI: &str = "com.apple.togetherd com.apple.installcoordinationd com.apple.backboardd com.apple.SurfBoard com.apple.vhmdd
     com.apple.wakeboardd com.apple.homed com.apple.rapportd com.apple.healthd com.apple.geod com.apple.navd
     com.apple.RealityEnvironment com.apple.PointerUI.pointeruid com.apple.sleepd com.apple.TextInput.kbd
@@ -453,9 +471,11 @@ const XR_UI: &str = "com.apple.togetherd com.apple.installcoordinationd com.appl
     com.apple.remindd com.apple.assetsd com.apple.mediaremoted com.apple.gamed com.apple.gamesaved com.apple.linkd
     com.apple.mediaanalysisd com.apple.mediaanalysisd.service com.apple.siriactionsd com.apple.managedassetsd
     com.apple.eligibilityd com.apple.telephonyutilities.callservicesd com.apple.videosubscriptionsd
-    com.apple.shazamd com.apple.WebBookmarks.webbookmarksd com.apple.medialibraryd com.apple.backgroundassets.user
+    com.apple.shazamd com.apple.WebBookmarks.webbookmarksd com.apple.SafariBookmarksSyncAgent com.apple.medialibraryd
+    com.apple.backgroundassets.user
     com.apple.itunescloudd com.apple.biomed com.apple.akd com.apple.intelligencecontextd com.apple.ShortcutsUI
-    com.apple.audio.systemsoundserver-simd com.apple.generativeexperiencesd";
+    com.apple.audio.systemsoundserver-simd com.apple.generativeexperiencesd com.apple.corespeechd
+    com.apple.siriknowledged com.apple.assistant_cdmd";
 // slim: pasted and installcoordinationd as on iOS (#739, UI_SLIM).
 const XR_UI_SLIM: &str = "com.apple.installcoordinationd com.apple.backboardd com.apple.SurfBoard com.apple.vhmdd com.apple.wakeboardd
     com.apple.RealityEnvironment com.apple.TextInput.kbd com.apple.FileCoordination com.apple.pasteboard.pasted";
@@ -519,7 +539,10 @@ pub fn features(dev: &Path) -> Features {
     // which PosterKit keys by the screen. A phone made from another model's data (every new phone copies the main
     // phone's) has none for its own screen and its home was black. Such a boot runs the wallpaper's jobs once:
     // PosterBoard renders and saves this screen's snapshot, later boots find it and stay without.
-    let once = on.get("wallpaper") == Some(&false) && !has_snapshot(dev);
+    // In Darling's nonroot mode SpringBoard shows that snapshot black (the guest runs as the user's uid there, not 0;
+    // the snapshot files are the same as a userns phone's, and with PosterBoard running the wallpaper draws), so there
+    // the wallpaper's jobs run at every boot until the cause is found.
+    let once = on.get("wallpaper") == Some(&false) && (!has_snapshot(dev) || crate::setup::nonroot());
     if once {
         on.insert("wallpaper", true);
     }
@@ -607,9 +630,9 @@ mod tests {
             }
         }
         // on every platform: system sounds, notification sounds (AudioToolbox's system sound server); #734: AppIntents'
-        // relevant entities (CascadeSets' relay in biomed)
+        // relevant entities (CascadeSets' relay in biomed); apps' launch screens (splashboardd)
         for p in ["ios", "tvos", "watchos", "xros"] {
-            for j in ["com.apple.audio.systemsoundserver-simd", "com.apple.biomed"] {
+            for j in ["com.apple.audio.systemsoundserver-simd", "com.apple.biomed", "com.apple.splashboardd"] {
                 assert!(list(p, "arm64", "std", false, false).contains(&j.into()), "{p} {j}");
             }
         }

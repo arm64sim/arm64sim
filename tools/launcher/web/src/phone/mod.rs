@@ -544,9 +544,7 @@ pub fn PhoneView(id: String, #[props(default)] float: bool) -> Element {
                 span { class: "sr-only", role: "status", "{name} screen: {word}" }
                 if let Some(pp) = peer.clone().filter(|p| p.platform != "watchos") { PairBox { key: "{pp.id}", partner: pp, control, first: false } }
                 // in its own window beside the screen at every width
-                div { class: if float { "self-center" } else { "hidden self-center sm:block" },
-                    ToolColumn { vertical: true, onwidth: move |w: f64| if (*tools_w.peek() - w).abs() > 0.5 { tools_w.set(w) } }
-                }
+                ToolColumn { vertical: true, class: if float { "flex" } else { "hidden sm:flex" }, onwidth: move |w: f64| if (*tools_w.peek() - w).abs() > 0.5 { tools_w.set(w) } }
                 if !float {
                     Tip { text: "Panels", class: "absolute right-2 bottom-2 lg:hidden",
                         button { class: "btn outline icon-sm", r#type: "button", "aria-label": "Panels",
@@ -609,9 +607,11 @@ fn ScreenStart(p: Phone) -> Element {
 }
 
 /// The tools beside the screen (a column) or under it (a row that wraps, below 640 px): one toolbar, one Tab stop, the
-/// arrow keys between its tools; the device's buttons and gestures, then this browser's tools, then the rare ones
+/// arrow keys between its tools; the device's buttons and gestures, then this browser's tools, then the rare ones. The
+/// column is a row in vertical writing mode: where the stage is too low for it, it wraps into columns beside each other
+/// and its width grows with them (a wrapped flex-col keeps one column's width). `class`: its display
 #[component]
-fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
+fn ToolColumn(vertical: bool, #[props(default, into)] class: String, onwidth: Option<EventHandler<f64>>) -> Element {
     let v = use_context::<View>();
     let h = hub();
     let control = h.control();
@@ -619,6 +619,8 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
     let hl = v.hello.read().clone();
     let platform = hl["platform"].as_str().map(String::from).or(p.as_ref().map(|p| p.platform.clone())).unwrap_or_default();
     let ipad = hl["ipad"] == true || p.as_ref().is_some_and(|p| p.ipad);
+    // (rotation is the simulate group's, core caps.rs: a retail device has no orientation input yet)
+    let rotates = p.as_ref().is_some_and(|p| p.caps.iter().any(|c| c == "simulate"));
     let off = !v.running();
     let side: &'static str = if vertical { "right" } else { "bottom" };
     let engine = v.engine;
@@ -637,6 +639,8 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
     } else {
         match platform.as_str() {
             "tvos" => vec![("tv", "tv", "TV / home", None), ("volup", "volume-2", "Volume up", None), ("voldown", "volume-1", "Volume down", None), ("mute", "bell-off", "Mute", None), ("menu", "arrow-left", "Back (Esc)", None), ("playpause", "play", "Play / Pause", None)],
+            // a retail Mac: its keyboard and mouse only; HomeView: its screen only
+            "macos" | "homeos" => vec![],
             "watchos" | "xros" => vec![
                 ("home", "circle-dot", "Digital Crown: press", None),
                 ("crown-up", "chevron-up", "Digital Crown: turn up", Some(json!({"t": "crown", "d": -120}))),
@@ -648,9 +652,9 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
     };
     let gestures: Vec<(&'static str, &'static str, &'static str, Value)> = if !control {
         vec![]
-    } else if platform == "ios" {
+    } else if platform == "ios" && rotates {
         vec![("rotate-left", "rotate-ccw", "Rotate left", json!({"t": "rotate", "dir": "left"})), ("rotate-right", "rotate-cw", "Rotate right", json!({"t": "rotate", "dir": "right"}))]
-    } else if platform == "watchos" {
+    } else if platform == "watchos" && rotates {
         vec![("double-tap", "hand", "Double tap (hand gesture)", json!({"t": "sys", "a": "double_tap"})), ("wrist-flick", "waves-horizontal", "Wrist flick (hand gesture)", json!({"t": "sys", "a": "wrist_flick"}))]
     } else {
         vec![]
@@ -670,7 +674,7 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
     let tab_i = control.then(&mut next);
     let (sound_i, rec_i, shot_i, more_i) = (next(), next(), next(), next());
     let device_group = !hw.is_empty() || type_i.is_some();
-    let pill = if vertical { "flex flex-col items-center gap-0.5 rounded-xl border bg-white/80 p-1 backdrop-blur dark:bg-zinc-950/80" } else { "flex flex-wrap items-center justify-center gap-0.5" };
+    let pill = if vertical { "flex flex-wrap items-center gap-0.5 *:[writing-mode:horizontal-tb] rounded-xl border bg-white/80 p-1 backdrop-blur dark:bg-zinc-950/80" } else { "flex flex-wrap items-center justify-center gap-0.5" };
     let sep = if vertical { "my-1.5 h-px w-6 bg-zinc-200 dark:bg-zinc-800" } else { "mx-1 h-6 w-px bg-zinc-200 dark:bg-zinc-800" };
     let id = v.id.read().clone();
     let shot = api::with_token(&api::phone_path(&id, "screenshot.png"));
@@ -682,8 +686,9 @@ fn ToolColumn(vertical: bool, onwidth: Option<EventHandler<f64>>) -> Element {
     let ios = control && platform == "ios";
     rsx! {
         Toolbar { label: "Device tools", vertical,
-            class: if vertical { "flex flex-col items-center gap-2" } else { "flex flex-wrap items-center justify-center gap-1" },
-            onresize: move |e: ResizeEvent| if let (Some(f), Ok(s)) = (onwidth, e.get_border_box_size()) { f.call(s.width) },
+            class: if vertical { "{class} max-h-full shrink-0 flex-wrap items-center justify-center gap-2 [writing-mode:vertical-lr]" } else { "flex flex-wrap items-center justify-center gap-1" },
+            // (the box's block size, which Dioxus calls its height: the width in vertical writing mode)
+            onresize: move |e: ResizeEvent| if let (Some(f), Ok(s)) = (onwidth, e.get_border_box_size()) { f.call(s.height) },
             if device_group {
                 div { class: pill, role: "group", "aria-label": "Device buttons",
                     for (i, (k, icon, label, msg)) in hw {

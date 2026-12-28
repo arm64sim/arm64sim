@@ -105,17 +105,17 @@ fn line_request(data: &Path, line: &str, is_answer: impl Fn(&str) -> bool, timeo
 /// How an install / uninstall updates the app tier of the AOT cache (X86SIM_APP_AOT, cli/lib/config.sh)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AppAot {
-    /// unset or 1: queued, translated in the background (crate::appcache's drainer); the install returns at once
+    /// 1: queued, translated in the background (crate::appcache's drainer); the install returns at once
     Queued,
     /// sync: in the install, which waits for the cache dir's lock and the image (before #294, the only way)
     Sync,
-    /// 0 (anything else): never; apps run live
+    /// unset, 0 (anything else): never; apps run live, which opens them as fast (docs/ARCHITECTURE.md)
     Off,
 }
 
 pub fn app_aot_mode() -> AppAot {
     match std::env::var("X86SIM_APP_AOT").unwrap_or_default().trim() {
-        "" | "1" => AppAot::Queued,
+        "1" => AppAot::Queued,
         "sync" => AppAot::Sync,
         _ => AppAot::Off,
     }
@@ -152,8 +152,8 @@ fn aot_queue(dev: &Path, jc: &Path, path: &Path) -> Option<String> {
 }
 
 /// Installs a simulator .app on a running device: staged into its data dir (visible in Darling; installd copies it
-/// again), installed by installd, then translated ahead of time: queued (the default) or in the install
-/// (X86SIM_APP_AOT=sync). Returns the answer lines.
+/// again), installed by installd, then with X86SIM_APP_AOT translated ahead of time: queued (1) or in the install (sync).
+/// Returns the answer lines.
 fn install_app(dev: &Path, app: &Path) -> Result<String> {
     let base = app.file_name().context("no app name")?.to_string_lossy().into_owned();
     let data = dev.join("data");
@@ -200,6 +200,12 @@ fn install_app(dev: &Path, app: &Path) -> Result<String> {
 /// Installs an .app, .ipa, .xcarchive, zip / tarball or http(s) URL of one on a running device (simctl install):
 /// a device build is made a simulator .app first (crate::devapp; FairPlay-encrypted App Store apps are refused)
 pub fn install_at(dev: &Path, input: &str) -> Result<Installed> {
+    // a retail device: its own installer takes the .ipa / .app as it is (crate::retail::install)
+    if crate::retail::is_retail(dev) {
+        let src = crate::devapp::fetch(input)?;
+        let (bundle_id, answer) = crate::retail::install::install(&crate::instance::load(dev), &src)?;
+        return Ok(Installed { bundle_id, answer, build: None, notes: vec![], converted: None });
+    }
     crate::simctl::need_booted(&Dev::new(dev))?;
     let src = crate::devapp::fetch(input)?;
     let work = crate::devapp::work_dir().join(format!("install-{}-{}", std::process::id(), crate::simctl::rand_hex(8)));
@@ -218,7 +224,35 @@ pub fn install_at(dev: &Path, input: &str) -> Result<Installed> {
 /// so an uninstall writes no new image.
 pub fn uninstall_at(dev: &Path, bundle_id: &str) -> Result<String> {
     crate::simctl::need_booted(&Dev::new(dev))?;
-    line_request(&dev.join("data"), &format!("uninstall {bundle_id}"), |l| l.starts_with(&format!("uninstall {bundle_id}:")), 60)
+    if crate::retail::is_retail(dev) {
+        retail_remove(dev, bundle_id)?;
+    }
+    line_request(&crate::devlife::data(dev), &format!("uninstall {bundle_id}"), |l| l.starts_with(&format!("uninstall {bundle_id}:")), 60)
+}
+
+/// A retail device's app out of its disk before openurl's uninstall rebuilds LaunchServices without it (host/openurl
+/// own.m): its bundle and data containers, root's in the device and the host's here. Only a user app, by the paths the
+/// device itself answers with.
+fn retail_remove(dev: &Path, bundle_id: &str) -> Result<()> {
+    let app = crate::simctl::app_info(&Dev::new(dev), bundle_id)?;
+    anyhow::ensure!(app["ApplicationType"] == "User", crate::exit::fail(3, format!("{bundle_id} is not an installed user app")));
+    let bundle = crate::devlife::host_path(dev, app["Path"].as_str().unwrap_or(""));
+    let container = bundle.parent().filter(|c| is_container(c, "containers/Bundle/Application")).context("the app's bundle container")?;
+    std::fs::remove_dir_all(container).with_context(|| format!("{}", container.display()))?;
+    if let Some(d) = app["DataContainer"].as_str().filter(|d| !d.is_empty()) {
+        let data = crate::devlife::host_path(dev, d.trim_start_matches("file://"));
+        if is_container(&data, "Containers/Data/Application") {
+            let _ = std::fs::remove_dir_all(data);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `p`, which the device named, is a container folder right in `root` (no way up in it): only such a folder is
+/// deleted
+fn is_container(p: &Path, root: &str) -> bool {
+    use std::path::Component;
+    p.parent().is_some_and(|d| d.ends_with(root)) && matches!(p.components().next_back(), Some(Component::Normal(_))) && !p.components().any(|c| c == Component::ParentDir)
 }
 
 /// Installs an app on a running phone (install_at)
@@ -264,7 +298,7 @@ pub struct AppEntry {
 /// list by name
 pub fn on_disk(inst: &Instance) -> Vec<AppEntry> {
     let mut plists = vec![];
-    let user_root = inst.dir.join("data/Containers/Bundle/Application");
+    let user_root = crate::devlife::installed_apps(&inst.dir);
     let apps_in = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|a| a.path()).filter(|p| p.extension().is_some_and(|e| e == "app"));
     for c in std::fs::read_dir(&user_root).into_iter().flatten().flatten() {
         plists.extend(apps_in(&c.path()).map(|a| (true, a.join("Info.plist"))));
@@ -303,8 +337,17 @@ pub fn terminate(inst: &Instance, bundle_id: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-mod widget_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn only_container_folders_are_deleted() {
+        let is = |p: &str| is_container(Path::new(p), "Containers/Data/Application");
+        assert!(is("/proc/1/root/private/var/mobile/Containers/Data/Application/6F1C"));
+        for p in ["/r/private/var/mobile/Containers/Data/Application", "/r/Containers/Data/Application/..", "/r/../x/Containers/Data/Application/6F1C", "/r/private/var/mobile/Documents", ""] {
+            assert!(!is(p), "{p}");
+        }
+    }
 
     /// An app with a WidgetKit extension and another extension; NAME.app under a fresh temp dir
     fn app_with_extensions(tag: &str) -> PathBuf {

@@ -28,6 +28,12 @@
 	<true/>
 	<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key>
 	<true/>
+	<key>com.apple.private.coreservices.can-register-install-results</key>
+	<true/>
+	<key>com.apple.private.coreservices.can-perform-rebuild-registration</key>
+	<true/>
+	<key>com.apple.private.coreservices.can-force-database-save-for-testing</key>
+	<true/>
 	<key>com.apple.frontboard.debugapplications</key>
 	<true/>
 	<key>com.apple.backboardd.debugapplications</key>
@@ -76,6 +82,10 @@
 	<key>com.apple.private.alarmkit.authorizationManager</key>
 	<true/>
 	<key>com.apple.private.security.delete.all</key>
+	<true/>
+	<key>com.apple.timed</key>
+	<true/>
+	<key>com.apple.tzlink.allow</key>
 	<true/>
 </dict>
 </plist>

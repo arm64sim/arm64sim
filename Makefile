@@ -6,15 +6,18 @@ cfg = $(shell X86SIM_ROOT='$(ROOT)' sh -c '. cli/lib/config.sh; echo "$$$(1)"')
 PREFIX := $(call cfg,X86SIM_PREFIX)
 DBUILD := $(call cfg,X86SIM_DARLING_BUILD)
 
-.PHONY: all help submodules mtlvk lavapipe dsc-builder darling darling-configure darling-install sdks mac mac-diag clean
+.PHONY: all help submodules mtlvk retail lavapipe vrooom dsc-builder darling darling-configure darling-install sdks mac mac-diag clean
 
-all: mtlvk darling
+all: mtlvk darling retail
 
 help:
 	@echo "make submodules         init external/darling (recursive) and external/metal2vulkan"
 	@echo "make mtlvk              linux/mtlvk (Rust, Vulkan): Metal stand-in, Linux side"
+	@echo "make retail             build/retail/target: ikernel and fwprep from external/idroid, for retail devices"
+	@echo "                        (Apple's iPhone firmware; build/retail.sh, docs/RETAIL.md)"
 	@echo "make lavapipe           linux/mtlvk/target/lavapipe: Mesa's CPU Vulkan driver for a device's GPU setting \"cpu\""
 	@echo "                        (build/lavapipe.sh; needs an LLVM with static libraries, or use your distribution's lavapipe)"
+	@echo "make vrooom             linux/mtlvk/target/vrooom: another CPU Vulkan driver, for the GPU setting \"vrooom\" (build/vrooom.sh)"
 	@echo "make dsc-builder        linux/dsc-builder/target/x86sim-dsc-builder(-1323): build dyld_sim_shared_cache_arm64 on"
 	@echo "                        Linux for iOS 26.x runtimes (-1323: iOS 26.0-26.3; build/dsc-builder.sh)"
 	@echo "make darling            configure (once) and build Darling in $(DBUILD)"
@@ -29,12 +32,19 @@ submodules:
 	git submodule sync --recursive
 	git submodule update --init external/metal2vulkan
 	build/submodules.sh external/dynarmic external/darling   # without the nested ones nothing builds
+	git submodule update --init external/idroid
 
 mtlvk:
 	cd linux/mtlvk && cargo build --release
 
+retail:
+	build/retail.sh
+
 lavapipe:
 	build/lavapipe.sh
+
+vrooom:
+	build/vrooom.sh
 
 dsc-builder:
 	build/dsc-builder.sh

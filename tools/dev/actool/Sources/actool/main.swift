@@ -15,17 +15,19 @@ func fail(_ message: String) -> Never {
 
 // MARK: - Host programs
 
-/// AssetKit runs a host program for SVG, PDF and HEIC images. A catalog with one of them fails here when the program is
+/// AssetKit runs a host program for SVG, PDF and HEIC images. A catalog or an icon with one of them fails here when the program is
 /// missing, naming its package (the table in core hosttools.rs; its test checks these lines), not deep inside AssetKit.
 /// Returns the HEIC decoder: libheif's heif-dec, or heif-convert as older libheif names it.
-func hostPrograms(in catalog: URL) -> String {
+func hostPrograms(in folders: [URL]) -> String {
     let path = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
     func find(_ names: [String]) -> String? {
         names.lazy.flatMap { n in path.lazy.map { "\($0)/\(n)" } }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
     var exts = Set<String>()
-    let files = FileManager.default.enumerator(at: catalog, includingPropertiesForKeys: nil)
-    while let f = files?.nextObject() as? URL { exts.insert(f.pathExtension.lowercased()) }
+    for folder in folders {
+        let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)
+        while let f = files?.nextObject() as? URL { exts.insert(f.pathExtension.lowercased()) }
+    }
     let programs: [(exts: Set<String>, names: [String], what: String, packages: String)] = [
         (["svg"], ["rsvg-convert"], "SVG", "apt librsvg2-bin, dnf librsvg2-tools, pacman librsvg"),
         (["pdf"], ["pdftocairo"], "PDF", "apt poppler-utils, dnf poppler-utils, pacman poppler"),
@@ -213,7 +215,7 @@ do {
     let result = try await XCAssetCompiler(
             deploymentTarget: option("--minimum-deployment-target") ?? "17.0",
             platform: option("--platform") ?? "iphoneos",
-            heicDecoder: HeifConvertDecoder(executablePath: hostPrograms(in: source)))
+            heicDecoder: HeifConvertDecoder(executablePath: hostPrograms(in: [source] + ([iconComposer].compactMap { $0 } + alternateIconComposers).map(\.directory))))
         .compile(catalog: source, appIconName: appIcon, iconComposer: iconComposer,
                  alternateIconComposers: alternateIconComposers)
     var outputs: [URL] = []

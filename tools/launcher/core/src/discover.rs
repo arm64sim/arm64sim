@@ -63,10 +63,21 @@ pub fn cache_sources(cache: &Cache) -> Vec<Source> {
             let h = cache.header(img)?;
             let ranges = h.code_ranges();
             let code_bytes = ranges.iter().map(|r| r.1 - r.0).sum();
+            let mut ident = h.uuid.map(|u| hex(&u)).unwrap_or_else(|| format!("addr:{:x}", img.addr));
+            // the translator reads some of their code as its own: libobjc's _headerForAddress and thread-local variables
+            // (objc.cpp), CoreAudio's HAL functions (audio.cpp), BackBoardServices' UI sensor connect (objc.cpp)
+            const READ_DIFFERENTLY: [&str; 3] = [
+                "/usr/lib/libobjc.A.dylib",
+                "/System/Library/Frameworks/CoreAudio.framework/CoreAudio",
+                "/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
+            ];
+            if let (true, Some(rev)) = (READ_DIFFERENTLY.contains(&img.path.as_str()), crate::key::translator_facts().dyld_patches) {
+                ident = format!("{ident}.p{rev}");
+            }
             Some(Source {
                 name: img.path.clone(),
                 kind: Kind::Cache,
-                ident: h.uuid.map(|u| hex(&u)).unwrap_or_else(|| format!("addr:{:x}", img.addr)),
+                ident,
                 addr: img.addr,
                 ranges,
                 code_bytes,
@@ -120,7 +131,14 @@ pub fn placed_source(p: &Placement, path: &Path) -> Result<Option<PlacedFile>> {
         return Ok(None);
     }
     let base = header.base();
-    let ranges: Vec<(u64, u64)> = header.code_ranges().iter().map(|&(lo, hi)| (p.addr + lo - base, p.addr + hi - base)).collect();
+    let mut code = header.code_ranges();
+    if p.key == "usr/lib/dyld_sim" {
+        // the translator's replacements for some of its functions lie behind the last section of __TEXT (dyldsim.cpp text_padding)
+        let used = header.sections.iter().filter(|s| s.segname == "__TEXT").map(|s| s.addr + s.size).max();
+        let end = header.segments.iter().find(|s| s.name == "__TEXT").map(|s| s.vmaddr + s.vmsize);
+        code.extend(used.zip(end).filter(|(used, end)| used < end));
+    }
+    let ranges: Vec<(u64, u64)> = code.iter().map(|&(lo, hi)| (p.addr + lo - base, p.addr + hi - base)).collect();
     let code_bytes = ranges.iter().map(|r| r.1 - r.0).sum();
     let mut ident = header.uuid.map(|u| hex(&u)).unwrap_or_else(|| format!("{}:{}", p.fsize, p.mtime));
     if let Some(data) = data {
@@ -128,6 +146,10 @@ pub fn placed_source(p: &Placement, path: &Path) -> Result<Option<PlacedFile>> {
         let mut h = crate::key::Fnv64::new();
         h.bytes(&data);
         ident = format!("{ident}.{:016x}", h.finish());
+    }
+    // the translator runs dyld_sim with changes of its own (dyldsim.cpp)
+    if let ("usr/lib/dyld_sim", Some(rev)) = (p.key.as_str(), crate::key::translator_facts().dyld_patches) {
+        ident = format!("{ident}.p{rev}");
     }
     Ok(Some(PlacedFile {
         source: Source {
@@ -203,6 +225,9 @@ mod tests {
         let app = placed_source(&pl, &file).unwrap().unwrap();
         assert_eq!(app.dylibs, runtime.dylibs);
         assert_eq!(app.source.ranges, runtime.source.ranges);
+        pl.key = "usr/lib/dyld_sim".into();
+        let dyld = placed_source(&pl, &file).unwrap().unwrap();
+        assert_eq!(dyld.source.ranges, [(0x2_0000_0800, 0x2_0000_0900), (0x2_0000_0900, 0x2_0000_1000)]);
         let mut h = crate::key::Fnv64::new();
         h.bytes(&bytes);
         assert_eq!(app.source.ident, format!("{}.{:016x}", runtime.source.ident, h.finish()));

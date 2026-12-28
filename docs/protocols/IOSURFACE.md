@@ -223,9 +223,17 @@ Handler, on every message:
 - **14**: create a receive right (`mach_port_allocate`), insert a send right, store it in `byPort`, reply `xpc_dictionary_set_mach_send("MachPort", port)`.
 - **15/16/22/23**: adjust useCount. **17/24/25**: reply `IsInUse` = useCount>0. **13**: reply `OldState`=0 (kIOSurfacePurgeableNonVolatile). **8**: `NeedsBindAccelerator`=false. **20/21**: 20 stores the bulk attributes, 21 answers the stored ones. **26**: `YCbCrMatrixIndex`=0. **1**: empty arrays. Anything else: return 0 or 0xE00002C7.
 - Never exit: clients `exit()` when they lose the connection.
+- **The table of attachment keys** (`/private/tmp/x86sim-iosurface-keys`, `host/common/iosurfkeys.h`): one u64 per `id % 65536`, 48 bits for the hashes of the keys the surface has values under and 16 for the rest of its id plus 1 (an entry nobody wrote is 0). iosurfaced writes it when 2, 9, 11 or 12 change a surface's values, before the reply, and libsimshim reads it.
 
 Open questions / risks:
 1. Answered: `sim2host` (platform=2) packs the host's macOS format; libsimshim skips it for this name (top of this file).
 2. SurfaceState +0x00 contents **[?]** (likely unused by the client; set it to 0). The meaning of Limits +0x18.
 3. Answered: `xpc_shmem_map` of the server's `MAP_SHARED|MAP_ANON` memory gives every process the same pages (top of this file).
 4. `__parsePlaneInfo` details are not reproduced here. Disassemble it at `_IOSurfaceClientCreate_Emulated` → `__parsePlaneInfo` in the client if planar formats are needed.
+
+### Requests that are not made
+
+An IOSurface call that is a cheap trap on a device is an XPC round trip here, through darlingserver both ways. backboardd made two for every frame it composited that change nothing. libsimshim (`host/simshim/compat/simshim_iosurface.c`) answers them in the process:
+
+- **LookupID (2, and the Release 3 that follows it).** CoreAnimation looks up the surface of an image-queue layer again for each frame: Metal's and video's layers, and a full-screen one that every phone has, at the latest after its first boot. In backboardd only, `IOSurfaceLookup` hands out the reference made for an earlier frame. It holds at most 16 surfaces, each for at most 2 s after its last lookup, so that a closed app's surfaces are freed. An id is never given out twice, and the memory is shared, so the reference shows what is in the surface now. Its seed stays as it was at the lookup; QuartzCore does not read it (a layer over a surface the CPU redraws shows each new picture).
+- **RemoveValue (11).** `CA::WindowServer::IOSurface::remove_roi` removes `FVDSurfaceRectOfInterest` from the display's surface, which does not have it. `IOSurfaceRemoveValue`, in every process, makes no request when the table above says that the surface has no value under the key. A hash two keys share, or an entry another surface has taken, only costs the request. A process in emulation mode (section 0) does not use the table: it numbers its surfaces itself.

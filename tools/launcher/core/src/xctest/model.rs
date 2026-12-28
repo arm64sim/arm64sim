@@ -568,6 +568,9 @@ pub struct Case {
     pub expected_failures: Vec<Issue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<f64>,
+    /// a repeated case's runs before its last, until the run's end
+    #[serde(skip)]
+    pub runs: Vec<Iteration>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, schemars::JsonSchema)]

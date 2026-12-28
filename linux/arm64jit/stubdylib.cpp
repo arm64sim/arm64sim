@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <string_view>
 #include "macho.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -99,9 +102,18 @@ std::vector<uint8_t> write_trie(std::vector<Entry> entries) {
     return out;
 }
 
-// Is a native address inside an instruction section of its (Darling x86_64) Mach-O image?
+// Is a native address inside an instruction section of its (Darling x86_64) Mach-O image? dladdr searches the image's
+// symbol table, so it only finds the image: the sections of the few images the exports are in are kept.
 bool native_is_code(const void *addr) {
     if (is_fast_fill(addr)) return true;  // our replacements for Darling's fills (host.cpp dsym)
+    struct Section { u64 lo, hi; bool code; };
+    static std::vector<Section> sections;  // process setup only: one thread
+    auto find = [addr](size_t from) {
+        for (size_t i = from; i < sections.size(); i++)
+            if ((u64)addr >= sections[i].lo && (u64)addr < sections[i].hi) return i;
+        return sections.size();
+    };
+    if (const size_t i = find(0); i < sections.size()) return sections[i].code;
     struct { const char *fname; void *fbase; const char *sname; void *saddr; } info{};
     if (!g_darwin->dladdr(addr, &info) || !info.fbase) return false;
     auto *mh = (const mach_header_64 *)info.fbase;
@@ -111,16 +123,18 @@ bool native_is_code(const void *addr) {
         auto *sg = (const segment_command_64 *)lc;
         if (sg->cmd == LC_SEGMENT_64 && !strcmp(sg->segname, "__TEXT")) slide = (u64)mh - sg->vmaddr;
     }
+    const size_t from = sections.size();
     lc = (const uint8_t *)(mh + 1);
     for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const load_command *)lc)->cmdsize) {
         auto *sg = (const segment_command_64 *)lc;
         if (sg->cmd != LC_SEGMENT_64) continue;
         auto *sc = (const section_64 *)(sg + 1);
         for (uint32_t k = 0; k < sg->nsects; k++)
-            if ((u64)addr >= sc[k].addr + slide && (u64)addr < sc[k].addr + slide + sc[k].size)
-                return sc[k].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+            sections.push_back({sc[k].addr + slide, sc[k].addr + slide + sc[k].size,
+                                (sc[k].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0});
     }
-    return false;
+    const size_t i = find(from);
+    return i < sections.size() && sections[i].code;
 }
 
 // Guest-specific data (arm64 values where they differ from Darling's x86_64 ones).
@@ -164,9 +178,9 @@ std::string stub_real_copy(const std::string &install, const std::vector<uint8_t
     struct stat st;
     if (stat(file.c_str(), &st) != 0) {
         mkdir(dir.c_str(), 0755);
-        const std::string tmp = file + ".tmp." + std::to_string(getpid());
-        int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd < 0) return "";
+        const std::string tmp = unique_tmp_path(file);
+        int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) return stat(file.c_str(), &st) == 0 ? "/Volumes/SystemRoot" + file : "";
         const bool ok = write(fd, f.data(), f.size()) == (ssize_t)f.size();
         close(fd);
         if (!ok || rename(tmp.c_str(), file.c_str()) != 0) { unlink(tmp.c_str()); if (stat(file.c_str(), &st) != 0) return ""; }
@@ -176,17 +190,167 @@ std::string stub_real_copy(const std::string &install, const std::vector<uint8_t
 
 }  // namespace
 
+// ---- native exports for dsym, as dyld's flat lookup finds them --------------------------------------------------
+// dlsym(RTLD_DEFAULT) (Darling's dyld, dyld2.cpp findExportedSymbol) looks a name up in each image's export trie in
+// load order and returns its first non-weak definition, else its first weak one. The stub dylibs look up every export
+// of the guest's libsystem_kernel, _platform and _pthread that way at every process start (~1,500 names): each lookup
+// went through the tries of ~45 images, and each of the ~210 names no image has also formatted dyld's error message in
+// a page it mapped and unmapped; in a phone's boot that was ~11 ms of CPU of each process start (2026-12-25). The table
+// holds the same answers from one walk of those tries: a name no image exports is nullptr at once. Names whose first
+// definition is no plain address (a re-export, a resolver, thread-local or absolute) are still asked of dyld, and so is
+// every name once the image list changed or the table is dropped (native_exports_done, at the end of process setup).
+namespace {
+// One buffer of names, one of rows and an open-addressed index into them: three allocations, no small ones (~12,000
+// strings or nodes, freed at the end of setup, left the heap to fault in again later)
+struct NativeExport { uint32_t off, len; u64 addr; bool weak, plain; };
+struct NativeExports {
+    std::string names;
+    std::vector<NativeExport> rows;
+    std::vector<uint32_t> index;  // row + 1, 0: empty; a power of two, at most half full
+    static u64 hash(std::string_view n) {
+        u64 h = 0xcbf29ce484222325ull;
+        for (char c : n) h = (h ^ (uint8_t)c) * 0x100000001b3ull;
+        return h;
+    }
+    std::string_view name(const NativeExport &r) const { return {names.data() + r.off, r.len}; }
+    uint32_t *slot(std::string_view n) {
+        for (u64 i = hash(n);; i++) {
+            uint32_t &x = index[i & (index.size() - 1)];
+            if (!x || name(rows[x - 1]) == n) return &x;
+        }
+    }
+    bool add(std::string_view n, u64 addr, bool weak, bool plain) {
+        if (rows.size() * 2 >= index.size()) return false;
+        uint32_t *x = slot(n);
+        if (*x) {  // the first non-weak definition wins, else the first weak one
+            NativeExport &r = rows[*x - 1];
+            if (r.weak && !weak) r.addr = addr, r.weak = false, r.plain = plain;
+            return true;
+        }
+        rows.push_back({(uint32_t)names.size(), (uint32_t)n.size(), addr, weak, plain});
+        names.append(n);
+        *x = (uint32_t)rows.size();
+        return true;
+    }
+};
+std::mutex g_nx_mu;
+NativeExports *g_nx;
+bool g_nx_done;
+uint32_t (*g_nx_count)();
+uint32_t g_nx_images;
+bool nx_walk(NativeExports &m, u64 mh, const uint8_t *start, const uint8_t *end, const uint8_t *p, std::string &prefix,
+             int depth) {
+    if (p >= end || depth > 512) return false;
+    const u64 ts = uleb(p);
+    if (ts) {
+        const uint8_t *q = p;
+        const u64 fl = uleb(q);
+        // a plain address: no re-export (8), no stub and resolver (0x10), regular kind
+        const bool plain = !(fl & (8 | 0x10)) && (fl & 3) == 0;
+        const u64 addr = plain ? mh + uleb(q) : 0;
+        if (prefix.size() > 1 && prefix[0] == '_' && !m.add(std::string_view(prefix).substr(1), addr, fl & 4 /* weak */, plain))
+            return false;
+    }
+    p += ts;
+    if (p >= end) return false;
+    const uint8_t n = *p++;
+    for (uint8_t i = 0; i < n; i++) {
+        const char *edge = (const char *)p;
+        const size_t len = strnlen(edge, end - p);
+        p += len + 1;
+        if (p > end) return false;
+        const u64 off = uleb(p);
+        const size_t keep = prefix.size();
+        prefix.append(edge, len);
+        if (!nx_walk(m, mh, start, end, start + off, prefix, depth + 1)) return false;
+        prefix.resize(keep);
+    }
+    return true;
+}
+// false: an image the table cannot stand for (no export trie: dyld would read its symbol table), or more exports
+// than it has room for
+bool nx_build(NativeExports &m) {
+    g_nx_count = (uint32_t (*)())g_darwin->dlsym((void *)-2, "_dyld_image_count");
+    auto *header = (const mach_header_64 *(*)(uint32_t))g_darwin->dlsym((void *)-2, "_dyld_get_image_header");
+    if (!g_nx_count || !header) return false;
+    g_nx_images = g_nx_count();
+    m.names.reserve(512 << 10);
+    m.rows.reserve(16384);
+    m.index.assign(32768, 0);
+    std::string prefix;
+    for (uint32_t i = 0; i < g_nx_images; i++) {
+        const mach_header_64 *mh = header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) return false;
+        const uint8_t *lc = (const uint8_t *)(mh + 1);
+        u64 text = ~0ull, le_vm = ~0ull, le_off = 0;
+        uint32_t toff = 0, tsize = 0;
+        bool info = false;
+        for (uint32_t k = 0; k < mh->ncmds; k++, lc += ((const load_command *)lc)->cmdsize) {
+            const auto *sg = (const segment_command_64 *)lc;
+            if (sg->cmd == LC_SEGMENT_64 && !strcmp(sg->segname, "__TEXT")) text = sg->vmaddr;
+            if (sg->cmd == LC_SEGMENT_64 && !strcmp(sg->segname, "__LINKEDIT")) le_vm = sg->vmaddr, le_off = sg->fileoff;
+            if (sg->cmd == 0x22 || sg->cmd == 0x80000022) {  // LC_DYLD_INFO(_ONLY): export_off, export_size
+                memcpy(&toff, lc + 40, 4), memcpy(&tsize, lc + 44, 4), info = true;
+            }
+            if (sg->cmd == LC_DYLD_EXPORTS_TRIE) toff = ((const linkedit_data_command *)lc)->dataoff, tsize = ((const linkedit_data_command *)lc)->datasize, info = true;
+        }
+        if (!info || text == ~0ull || le_vm == ~0ull) return false;
+        if (!tsize) continue;
+        const uint8_t *t = (const uint8_t *)mh - text + le_vm - le_off + toff;
+        prefix.clear();
+        if (!nx_walk(m, (u64)mh, t, t + tsize, t, prefix, 0)) return false;
+    }
+    return true;
+}
+}  // namespace
+
+std::optional<void *> native_export(const char *name) {
+    std::lock_guard<std::mutex> l(g_nx_mu);
+    if (g_nx_done) return std::nullopt;
+    if (!g_nx) {
+        g_nx = new NativeExports;
+        if (!nx_build(*g_nx)) {
+            delete g_nx, g_nx = nullptr, g_nx_done = true;
+            return std::nullopt;
+        }
+    }
+    if (g_nx_count() != g_nx_images) return std::nullopt;
+    const uint32_t x = *g_nx->slot(name);
+    if (!x) return nullptr;
+    const NativeExport &r = g_nx->rows[x - 1];
+    if (!r.plain) return std::nullopt;
+    return (void *)r.addr;
+}
+
+void native_exports_done() {
+    std::lock_guard<std::mutex> l(g_nx_mu);
+    delete g_nx, g_nx = nullptr, g_nx_done = true;
+}
+
+// The dyld cache's files, mapped by the first cache_exports of process setup and dropped after its last (about ten
+// lookups, which each opened and mapped all of them).
+struct CacheFile { const uint8_t *p; size_t size; };
+static std::vector<CacheFile> g_cache_files;
+void cache_exports_done() {
+    for (auto &f : g_cache_files) munmap((void *)f.p, f.size);
+    g_cache_files.clear();
+}
+
 std::vector<std::string> cache_exports(const std::string &cache_path, const std::string &image, std::vector<u64> *addrs,
                                        u64 *text_lo, u64 *text_hi, bool optional) {
-    struct File { const uint8_t *p; size_t size; };
-    std::vector<File> files;
+    auto &files = g_cache_files;
     static const char *suffixes[] = {"", ".01", ".02", ".03", ".04", ".05", ".06", ".07", ".08", ".09", ".10"};
     static auto *dopen = (int (*)(const char *, int, ...))dsym("open");
     for (const char *s : suffixes) {
+        if (s == suffixes[0] && !files.empty()) break;  // mapped by an earlier call
         int fd = dopen((cache_path + s).c_str(), O_RDONLY);
         if (fd < 0) break;
         struct stat st; fstat(fd, &st);
-        void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        // a hint far below the libraries: the kernel's own choice (GBs right under them) is where the code cache and its
+        // overflow region go (jit.cpp kNoAslrCodeBase), and what is mapped meanwhile would stay in their way
+        static u64 hint = 0x100000000000ull;
+        void *p = mmap((void *)hint, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        hint += ((u64)st.st_size + 0x1fffff) & ~0x1fffffull;
         close(fd);
         if (p == MAP_FAILED) die("cannot map %s%s", cache_path.c_str(), s);
         files.push_back({(const uint8_t *)p, (size_t)st.st_size});
@@ -253,7 +417,6 @@ std::vector<std::string> cache_exports(const std::string &cache_path, const std:
         if (addrs) for (u64 &v : *addrs) if (v != ~0ull) v += addr;
         break;
     }
-    for (auto &f : files) munmap((void *)f.p, f.size);
     if (out.empty() && !optional) die("%s: not in the cache or no exports", image.c_str());
     return out;
 }
@@ -301,7 +464,8 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
         u64 at = kCodeStart + code.size() * 4;
         if (is_guest_code_export(name)) {
             const void *nat = dsym(name.c_str() + 1);  // slow path of guest-code fast paths
-            uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, h_generic, nat) : 0);
+            const Handler slow = name.find("longjmp") != name.npos ? h_longjmp : name.find("setjmp") != name.npos ? h_setjmp : h_generic;
+            uint32_t buf[64]; size_t n = emit_guest_code(name, buf, nat ? add_thunk(name, slow, nat) : 0);
             code.insert(code.end(), buf, buf + n);
             entries.push_back({name, 0, at}); nfunc++; continue;
         }
@@ -320,6 +484,7 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
         if (!native && (h == h_generic || h == h_generic_bool || h == h_variadic)) h = h_missing;
         if (h == h_missing) nmissing++;
         u32 idx = add_thunk(name, h, native, nfixed);
+        clock_wrap(idx);
         code.push_back(0); code.push_back(0);
         emit_stub(&code[code.size() - 2], idx);
         entries.push_back({name, 0, at}); nfunc++;
@@ -345,8 +510,10 @@ StubLib build_stub_dylib(const std::string &install, const std::vector<std::stri
         while (dseg.size() % 16) dseg.push_back(0);
         entries.push_back({d.name, 0, text_size + dseg.size()});
         // Tables of per-library state start empty in the guest (its own libc/libdispatch fill them through the
-        // native _os_alloc_once); copying Darling's would hand the guest the host libraries' state.
-        if (d.name == "__os_alloc_once_table" || d.name == "_port_obj_table") dseg.insert(dseg.end(), size, 0);
+        // native _os_alloc_once); copying Darling's would hand the guest the host libraries' state. bootstrap_port too:
+        // the guest's libxpc sets it, except in launchd_sim, where it stays 0. With Darling's in it, launchd_sim's libc
+        // counted on notifyd to hear of a new time zone, and read the zone file again for every line of its log.
+        if (d.name == "__os_alloc_once_table" || d.name == "_port_obj_table" || d.name == "_bootstrap_port") dseg.insert(dseg.end(), size, 0);
         else dseg.insert(dseg.end(), (const uint8_t *)d.src, (const uint8_t *)d.src + size);
     }
     u64 data_size = (dseg.size() + kPage - 1) & ~(kPage - 1);

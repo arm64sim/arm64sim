@@ -148,6 +148,14 @@
           "default": "",
           "type": "string"
         },
+        "caps": {
+          "default": [],
+          "description": "the groups of commands it can do (core caps.rs: apps, spawn, settings, ax, network, ...): a panel shows for its\ngroup",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "corner": {
           "default": null,
           "format": "double",
@@ -310,6 +318,11 @@
           },
           "type": "array"
         },
+        "retail": {
+          "default": false,
+          "description": "Apple's iPhone firmware itself (x86Sim's retail devices), not the Simulator",
+          "type": "boolean"
+        },
         "screen": {
           "default": [],
           "items": {
@@ -357,6 +370,8 @@
         "orientation",
         "hinge",
         "ipad",
+        "retail",
+        "caps",
         "pairable",
         "pt",
         "pair",

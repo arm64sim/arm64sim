@@ -3,6 +3,7 @@
 //! and the setup state. In a checkout (no X86SIM_APP) the same checks run against the repo's darling-prefix.
 use crate::aot::{repo_root, scratch};
 use anyhow::{Context, Result};
+use std::ffi::CStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,6 +15,13 @@ pub const DEFAULT_VERSION: &str = "27.2";
 pub const DOWNLOAD_NEED_GB: f64 = 45.0;
 /// /opt/x86sim/darling: the install prefix the release's Darling is built with (build/release/build.sh)
 pub const OPT_DARLING: &str = "/opt/x86sim/darling";
+/// Host libraries Darling's iokitd needs to start (its CMakeLists.txt: X11, XRandR, Xext). Darling's wrappers dlopen
+/// them, so `ldd` names none; without one iokitd aborts and the phone stalls before Home.
+const IOKITD_LIBS: [&CStr; 3] = [c"libX11.so.6", c"libXrandr.so.2", c"libXext.so.6"];
+
+fn loads(lib: &CStr) -> bool {
+    unsafe { !libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -269,6 +277,18 @@ fn relink_prefix(data: &Path, opt: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The user's inotify instances (`max`): every guest process that watches a file holds one (Darling's libkqueue), 70 in
+/// all during a boot and about 40 after it (iPhone, iOS 27.2). Past the limit file watches fail, and fseventsd exits.
+fn inotify_check(max: u64) -> Check {
+    const BOOT: u64 = 70;
+    let detail = format!("{max} inotify instances (a device takes about {BOOT})");
+    if max / BOOT >= 4 {
+        return check("File watches", Level::Ok, detail, "");
+    }
+    let fix = "Past the limit apps and daemons in a device cannot watch files. For several devices: sudo sysctl -w fs.inotify.max_user_instances=1024 (and the same line in /etc/sysctl.d/ to keep it).";
+    check("File watches", Level::Warn, detail, fix)
+}
+
 /// Host checks: CPU, kernel, memory, disk, GPU, tools. Cheap (a few file reads and one dlopen); run on a thread.
 pub fn checks() -> Vec<Check> {
     let mut v = vec![];
@@ -341,8 +361,9 @@ pub fn checks() -> Vec<Check> {
         format!("{:.0} GB free in {}", d.free_gb, repo_root().display()),
         if d.free_gb >= need { String::new() } else { format!("About {need:.0} GB needed{}.", if have_rt { "" } else { " to download and unpack iOS (30 GB once unpacked)" }) },
     ));
+    v.extend(crate::fsx::read("/proc/sys/fs/inotify/max_user_instances").trim().parse().ok().map(inotify_check));
     // GPU: a Vulkan loader and a driver (ICD); software rendering otherwise
-    let loader = unsafe { !libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() };
+    let loader = loads(c"libvulkan.so.1");
     let mut icds: Vec<String> = vulkan_icd_files()
         .iter()
         .map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned())
@@ -407,6 +428,7 @@ pub fn checks() -> Vec<Check> {
             }
         }
     }
+    unresolved.extend(IOKITD_LIBS.iter().filter(|l| !loads(l)).map(|l| format!("{} (for iokitd)", l.to_string_lossy())));
     if !unresolved.is_empty() {
         v.push(check("Shared libraries", Level::Fail, format!("missing: {}", unresolved.join(", ")), "Install the package that provides them with your package manager."));
     }

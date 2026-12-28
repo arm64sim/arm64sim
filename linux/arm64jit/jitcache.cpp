@@ -34,6 +34,7 @@
 #include <link.h>
 #include <set>
 #include <sys/personality.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -46,17 +47,29 @@
 #include <mutex>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 
 // What this library puts in a cache key (g_build and the chunk keys), for the tools that name images and chunks
 // without running it: tools/launcher key.rs reads this symbol's value from the installed library and compares it with
 // its own KEY_SCHEME (`x86sim-aot status`, `x86sim check`, the hub). 1: codegen, code-shaping flags, placement table;
-// 2: also the host CPU's features (host_feature_hash). Bump it with every change to what a key holds: a launcher that
-// keys images one way and a translator that looks them up another never match, and nothing else says so (a translator
-// installed before the host features went in left every phone without an image while the status said "current").
-extern "C" __attribute__((visibility("default"), used)) const unsigned long long x86sim_a64_key_scheme = 2;
+// 2: also the host CPU's features (host_feature_hash); 3: and whether multiply-adds are unfused (its bit 63). Bump it
+// with every change to what a key holds: a launcher that keys images one way and a translator that looks them up
+// another never match, and nothing else says so (a translator installed before the host features went in left every
+// phone without an image while the status said "current").
+extern "C" __attribute__((visibility("default"), used)) const unsigned long long x86sim_a64_key_scheme = 3;
 
 namespace a64 {
+
+// <base>.tmp.<pid>.<random>: every phone has its own pid namespace, so the same program has the same pid in each (#843).
+// Open it with O_EXCL.
+std::string unique_tmp_path(const std::string &base) {
+    u64 rnd = 0;
+    if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) rnd = 0;
+    char suf[48];
+    snprintf(suf, sizeof suf, ".tmp.%d.%016llx", (int)getpid(), (unsigned long long)rnd);
+    return base + suf;
+}
 
 namespace {
 
@@ -73,6 +86,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
 // alone keeps every image chunk (tools/launcher x86sim-aot mirrors this value: core/src/key.rs).
 // Loading still checks what can be checked: the prelude size and handler layout, reloc kinds, the image UUID.
 // History (newest first):
+//   0x4e #846: the stub dylibs' setjmp family saves and restores the signal mask
 //   0x4d #676: PAuth as an arm64 process on Apple silicon (keys off: RETAA / BRAA / LDRAA translate as their plain
 //        forms, XPAC* strip to 47 bits, PACGA keyed); invalidating a range drops the cached blocks that run into it
 //        (x86sim/dynarmic#7)
@@ -84,6 +98,31 @@ constexpr u64 kCacheHi = 0x300000000ull;
 //        ISHLD / ISHST emit nothing and DMB ISH is lock or, 64-bit ADD / SUB / CMP take imm32 operands, CSEL / CSET on
 //        the live host flags, CBZ / TBZ branch on the flag alone, 32-bit zero-extensions skipped when already zero
 //        (0x49 is #264's raw svc)
+//   0x60 flags that an outlined piece with a frame returns are stored when the code after it reads them (dynarmic#36)
+//   0x5f libobjc's _collecting_in_critical and BackBoardServices' UI sensor connect return at once in the image too, and
+//        dyld_sim's replacement routines are in it (both were translated by every process)
+//   0x5e LDP and STP of two general registers are one access, but for pairs on the thread's own stack
+//        (x86sim/dynarmic#34, by SUKARDADDY)
+//   0x5d SCVTF and UCVTF from a general register to a half translated (x86sim/dynarmic#33, by willmcginnis)
+//   0x5c a tagged objc_msgSend's miss looks in the thread's own dispatch table first; in the embedder's
+//        no_flags_returned ranges a ret after a conditional branch ends the look for flag reads
+//        (x86sim/dynarmic#32)
+//   0x5b Perf 26: nine pinned guest registers, results computed in them, other guest registers read where they are;
+//        a dispatch table of each thread's own (x86sim/dynarmic#30)
+//   0x5a an image block keeps the pages its look-ahead for flags read, and goes when they change (#913,
+//        x86sim/dynarmic#29)
+//   0x59 fjcvtzs translated (x86sim/dynarmic#27), a faulting load leaves its register alone (#26), both by
+//        itsnahuel; xbyak v7.49, zydis and fmt at their upstream heads
+//   0x58 Perf 25: ccmp jumps over its compare; an address with an index, or near a constant a register holds, is one operand;
+//        more compares found whose flags nothing reads; rbit and clz are one tzcnt; a link that is not linked tries the
+//        small dispatch table first
+//   0x57 the string functions of guestlibc.cpp take 16 bytes at a time
+//   0x56 a register lost in UCVTF of an X register to an S one (#868), CLREX ends a reservation
+//   0x55 Perf 24: a small dispatch table in front of the large one; pinned registers read and written in place; a block of an
+//        image runs into the one laid out after it
+//   0x54 Perf 23: guest calls and returns are host calls and returns; compares whose flags nothing reads leave them in the
+//        host's flags; links are one jmp / jcc rel32; code that rarely runs has pages of its own; SP and x19 pinned, not
+//        NZCV (0x4f - 0x53: unreleased experiments, not reused)
 //   0x48 #216: SQRSHL / UQRSHL (scalar, vector) and scalar SQRSHRN / SQRSHRUN / UQRSHRN translated (they were
 //        unimplemented-instruction exits)
 //   0x47 Typing 1: indirect branches (br / blr, objc_msgSend's IMP) probe the fast dispatch table inline (own jump per
@@ -121,7 +160,7 @@ constexpr u64 kCacheHi = 0x300000000ull;
 //   0x18 RSB on
 //   0x17 Swift scan steps found per runtime
 //   0x15 Speed 20: lock-free exclusive monitor
-constexpr u64 kCodegenVersion = 0x0000004dull;
+constexpr u64 kCodegenVersion = 0x00000060ull;
 // kCodegenVersion (bits 0-15), code-shaping env flags (16-18), placement table hash (32-63) xor the host CPU's
 // features (below). The load base is not part of it (relocations cover every base; a mapped image is keyed by its
 // layout instead, see LoadPersistentCache).
@@ -131,9 +170,11 @@ std::string g_key, g_aot_path;
 // what every Jit's BlockOfCode reads). Code saved on one CPU and loaded on one without a feature it used dies of
 // SIGILL: a cache built with AVX-512 and reused after the CPU lost it (another host, a VM moved or given a CPU template,
 // a shared home directory) killed launchd_sim at once and the phone never booted. So the key holds them.
+// Bit 63: multiply-adds are unfused (unfused_fma), so a host without FMA never loads code from before that, or from
+// the other setting of X86SIM_A64_EXACT_FMA; a host with FMA keeps its key.
 // FNV-1a (32-bit) over the feature mask's 8 bytes, little-endian (core/src/key.rs host_feature_hash mirrors it).
 u32 host_feature_hash() {
-    const u64 m = Dynarmic::A64::Jit::HostFeatures();
+    const u64 m = Dynarmic::A64::Jit::HostFeatures() | (u64)unfused_fma() << 63;
     u32 h = 2166136261u;
     for (int i = 0; i < 8; i++) h = (h ^ (uint8_t)(m >> (8 * i))) * 16777619u;
     return h;
@@ -343,8 +384,16 @@ void jitcache_try_load(Dynarmic::A64::Jit::SharedCode &shared) {
         if (f && fscanf(f, "%llx", &want) != 1) want = 0;
         if (f) fclose(f);
         if (!want) {
-            const std::string tmp = hp + ".tmp." + std::to_string(getpid());
-            if (FILE *w = fopen(tmp.c_str(), "w")) { fprintf(w, "%016llx\n", (unsigned long long)stub_code_hash()); fclose(w); }
+            const std::string tmp = unique_tmp_path(hp);
+            int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (wfd >= 0) {
+                if (FILE *w = fdopen(wfd, "w")) {
+                    fprintf(w, "%016llx\n", (unsigned long long)stub_code_hash());
+                    fclose(w);
+                } else {
+                    close(wfd);
+                }
+            }
             if (link(tmp.c_str(), hp.c_str()) != 0 && (f = fopen(hp.c_str(), "r"))) { if (fscanf(f, "%llx", &want) != 1) want = 0; fclose(f); }
             unlink(tmp.c_str());
         }
@@ -377,9 +426,10 @@ void jitcache_try_save(Dynarmic::A64::Jit::SharedCode &shared, const std::string
     const std::string &dst = to.empty() ? g_path : to;
     if (jitcache_off()) return;
     mkdir(g_dir.c_str(), 0755);
-    std::string tmp = dst + ".tmp." + std::to_string(getpid());  // Speed 8: two sim instances save the same <exe>.bin
+    const std::string tmp = unique_tmp_path(dst);
     size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(shared, tmp, g_uuid, g_build, kCacheLo, kCacheHi);
     if (!bytes) {
+        unlink(tmp.c_str());
         if (getenv("X86SIM_A64_STATS")) logf("jitcache: nothing to save");
         return;
     }
@@ -448,9 +498,11 @@ static void save_live(Dynarmic::A64::Jit::SharedCode &sc, const char *why) {
     auto translated = Dynarmic::A64::Jit::GetDynamicDescriptors(sc, kCacheLo, kCacheHi);
     auto used = Dynarmic::A64::Jit::GetUsedImageDescriptors(sc, kCacheLo, kCacheHi);
     live::merge(*g_live_set, std::move(translated), std::move(used));
-    const std::string tmp = path + ".tmp." + std::to_string(getpid());
-    FILE *f = fopen(tmp.c_str(), "wb");
-    if (!f) return;
+    const std::string tmp = unique_tmp_path(path);
+    int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (wfd < 0) return;
+    FILE *f = fdopen(wfd, "wb");
+    if (!f) { close(wfd); unlink(tmp.c_str()); return; }
     uint8_t h[160]{};
     memcpy(h, "A64JC06", 8);
     memcpy(h + 8, g_uuid, 16);
@@ -460,7 +512,9 @@ static void save_live(Dynarmic::A64::Jit::SharedCode &sc, const char *why) {
     h[48] = 2;
     size_t live_n = 0, cur = 0;
     const bool ok = fwrite(h, 1, sizeof h, f) == sizeof h && live::write(f, *g_live_set, live_n, cur);
-    if (fclose(f) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0) {
+    const bool flushed = fflush(f) == 0;
+    const bool closed = fclose(f) == 0;
+    if (ok && flushed && closed && rename(tmp.c_str(), path.c_str()) == 0) {
         g_live_saved = n;
         logf("jitcache: %s live save: %zu descriptors (%zu used this session, %zu ever translated live) to %s", why, g_live_set->size(), cur, live_n, path.c_str());
     } else {
@@ -502,6 +556,13 @@ void jit_fork_lock() {
 void jit_fork_unlock() {
     if (g_fork_shared) Dynarmic::A64::Jit::UnlockShared(*g_fork_shared);
     g_fork_shared.reset();
+}
+
+void jit_fork_child() {
+    if (auto sp = g_fork_shared) {
+        jit_fork_unlock();
+        Dynarmic::A64::Jit::ForgetBackgroundTranslation(*sp);
+    }
 }
 
 void jitcache_set_shared(const std::shared_ptr<Dynarmic::A64::Jit::SharedCode> &sp) {
@@ -695,7 +756,16 @@ static void aot_job(GuestThread &t, Dynarmic::A64::Jit::SharedCode &sc, const ch
         // from each entry (a function's blocks stay together)
         // without static entries (scope "hot": the trained blocks only) nothing is followed
         std::vector<u64> next;
-        for (u64 d : hot) { if (overflow) break; one(d, stat.empty() ? nullptr : &next); }
+        // ... and after a hot block the hot one it goes on to (the last successor): that one starts where the jump to it was
+        const std::unordered_set<u64> is_hot(hot.begin(), hot.end());
+        for (u64 d : hot) {
+            for (bool more = true; more && !overflow && !seen.count(d);) {
+                succ.clear();
+                one(d, stat.empty() ? nullptr : &next);
+                more = !succ.empty() && is_hot.count(succ.back());
+                if (more) d = succ.back();
+            }
+        }
         const u64 hot_used = Dynarmic::A64::Jit::ChunkCodeEnd(sc) - ch.off, hot_blocks = blocks;
         work.assign(next.rbegin(), next.rend());
         for (size_t i = 0; !overflow; i++) {
@@ -708,13 +778,14 @@ static void aot_job(GuestThread &t, Dynarmic::A64::Jit::SharedCode &sc, const ch
             work.push_back(stat[i]);
         }
         const u64 used = Dynarmic::A64::Jit::ChunkCodeEnd(sc) - ch.off;
-        const std::string tmp = ch.out + ".tmp." + std::to_string(getpid());
+        const std::string tmp = unique_tmp_path(ch.out);
         // Never save code that ran past the slot: it would overlap the next chunk in the image (assembly refuses it).
         const bool past_slot = used > ch.size;
         if (past_slot) logf("aot: %s: code ran %llu bytes past its %llu-byte slot; not saved", ch.name.c_str(),
                             (unsigned long long)(used - ch.size), (unsigned long long)ch.size);
         size_t bytes = blocks && !past_slot ? Dynarmic::A64::Jit::SaveChunk(sc, tmp, g_uuid, g_build, kCacheLo, kCacheHi, ch.off) : 0;
-        if (bytes && rename(tmp.c_str(), ch.out.c_str()) != 0) { unlink(tmp.c_str()); bytes = 0; }
+        if (!bytes) { unlink(tmp.c_str()); }
+        else if (rename(tmp.c_str(), ch.out.c_str()) != 0) { unlink(tmp.c_str()); bytes = 0; }
         Dynarmic::A64::Jit::DiscardCode(sc, ch.off, ch.off + used);
         clock_gettime(CLOCK_MONOTONIC, &c1);
         emit("{\"event\":\"chunk\",\"name\":\"%s\",\"i\":%zu,\"state\":\"%s\",\"blocks\":%llu,\"used\":%llu,\"bytes\":%zu,\"overflow\":%s,\"secs\":%.2f,\"pool\":%zu,\"hot_used\":%llu,\"hot_blocks\":%llu}",

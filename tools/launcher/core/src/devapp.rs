@@ -11,7 +11,8 @@
 //!     slices go; the translator runs plain arm64 only).
 //!   - FairPlay: a binary whose LC_ENCRYPTION_INFO has cryptid != 0 (App Store downloads) is encrypted for one device
 //!     and cannot run anywhere else: refused with a message naming it.
-//!   - Info.plists of every bundle: CFBundleSupportedPlatforms / DTPlatformName / DTSDKName name the simulator.
+//!   - Info.plists of every bundle: CFBundleSupportedPlatforms / DTPlatformName / DTSDKName name the simulator, and
+//!     X86SimDeviceBuild says what it was (libsimshim gives such an app an iPhone's GPU family).
 //!   - signature: each binary's entitlements are read from its signature (the entitlements slot) before the change and
 //!     put back in an ad-hoc signature (rcodesign, the tool build/linux-bin/codesign wraps). Darling's csops serves the
 //!     signature's entitlements when a binary has no __TEXT,__entitlements section (a device build never has one).
@@ -778,6 +779,7 @@ fn retag_plists(app: &Path) -> Result<usize> {
         let Some(&(_, _, dev, sim, sdk)) = listed.or_else(|| PLATFORMS.iter().find(|p| dt.as_deref() == Some(&p.2.to_lowercase()))) else { return Ok(false) };
         pl.insert("CFBundleSupportedPlatforms".into(), plist::Value::Array(vec![sim.into()]));
         pl.insert("DTPlatformName".into(), sdk.into());
+        pl.insert("X86SimDeviceBuild".into(), true.into());
         if let Some(n) = sdk_name.filter(|n| n.to_lowercase().starts_with(&dev.to_lowercase())) {
             pl.insert("DTSDKName".into(), format!("{sdk}{}", &n[dev.len()..]).into());
         }
@@ -909,6 +911,23 @@ mod tests {
         assert!(flutter_release_note(&d).is_none());
         std::fs::remove_dir_all(&d).unwrap();
         assert!(flutter_release_note(&d).is_none());
+    }
+
+    #[test]
+    fn info_plists_name_the_simulator_and_the_device_build() {
+        let d = std::env::temp_dir().join(format!("x86sim-devapp-plist-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("Info.plist");
+        let keys = |platform: &str| plist::Dictionary::from_iter([("CFBundleSupportedPlatforms", plist::Value::Array(vec![platform.into()]))]);
+        plist::to_file_binary(&p, &keys("iPhoneOS")).unwrap();
+        assert_eq!(retag_plists(&d).unwrap(), 1);
+        let got: plist::Dictionary = plist::from_file(&p).unwrap();
+        assert_eq!(got["CFBundleSupportedPlatforms"], plist::Value::Array(vec!["iPhoneSimulator".into()]));
+        assert_eq!(got["X86SimDeviceBuild"], plist::Value::Boolean(true));
+        plist::to_file_binary(&p, &keys("iPhoneSimulator")).unwrap();
+        retag_plists(&d).unwrap();
+        assert!(!plist::from_file::<_, plist::Dictionary>(&p).unwrap().contains_key("X86SimDeviceBuild"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

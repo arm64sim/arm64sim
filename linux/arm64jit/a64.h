@@ -4,6 +4,8 @@
 // It initializes normally with Darling's libSystem, then dlopens this ELF library through Darling's elfcalls and calls
 // a64_host_main(). Guest and host share one identity-mapped address space: guest pointer == host pointer.
 #pragma once
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -13,6 +15,7 @@
 #include <memory>
 #include <atomic>
 #include <optional>
+#include <immintrin.h>
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -31,6 +34,8 @@ struct DarwinApi {
 };
 extern const DarwinApi *g_darwin;
 void *dsym(const char *name);       // native Darwin symbol (no leading underscore), searched in the three host libraries
+std::optional<void *> native_export(const char *name);  // dsym's table (stubdylib.cpp); nullopt: ask dyld
+void native_exports_done();  // drops that table (end of process setup)
 bool is_fast_fill(const void *fn);  // dsym's replacements for Darling's bzero/memset/memset_pattern (host.cpp)
 
 // Native results of a guest->native call: rax, rdx, xmm0, xmm1.
@@ -71,6 +76,12 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     int32_t in_thunk = -1;  // thunk running on this thread (crash reports)
     std::atomic<uint32_t> sig_pending{0};  // async signals recorded by the native handler (signals.cpp)
     uint8_t sig_info[32][104];            // their Darwin siginfo
+    // While one is recorded: a timer whose signal ends the native call the thread is in or on its way to (signals.cpp)
+    int kick_timer = 0, kick_pid = 0, kick_tries = 0, kicks_in_native = 0;  // the kernel's timer id, the process that made it (a fork child has none)
+    bool kick_armed = false, no_kick = false;
+    int sig_in_place = 0;                 // raised again to run its handler in place
+    u64 kick_sp = 0;                      // the interrupted stack, for a handler run in place
+    struct { u64 pc, x0, x1; int32_t thunk; } kicked{};  // the native call a kick arrived in: its svc and first arguments
     // Synchronous guest signals (faults in guest code, brk/udf, abort): the faulting instruction and the exception
     // state for the handler's ucontext instead of the Jit's PC at delivery (signals.cpp)
     struct SyncSig { bool valid; u64 pc, far; uint32_t esr; };
@@ -79,6 +90,9 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     // synchronous fault of one of them is fatal, as on XNU)
     u64 alt_sp = 0, alt_size = 0;
     uint32_t in_handler = 0;
+    // the innermost guest handler running in deliver_one (its stack: lo..sp) and a longjmp on its way out of it (signals.cpp)
+    struct SigFrame { u64 sp, lo; int depth; SigFrame *outer; } *sig_frame = nullptr;
+    struct { u64 pc = 0, buf = 0, val = 0; bool mask = false; } jump;
     uint32_t blocked_faults = 0;  // Darwin SIGBUS / SIGSEGV bits the guest blocked (kept out of the Linux mask: h_sigmask)
     // Darling's thread suspension (SIGRTMIN, thread_suspend / task_suspend) deferred to a safe point (signals.cpp)
     bool native = false;                  // inside a thunk handler (not in a nested call())
@@ -125,17 +139,29 @@ struct GuestThread final : Dynarmic::A64::UserCallbacks {
     static constexpr u64 kTbi = 0x00ffffffffffffffull;
     template <typename T> static T rd(u64 a) { T v; __builtin_memcpy(&v, (void *)(a & kTbi), sizeof v); return v; }
     template <typename T> static void wr(u64 a, T v) { __builtin_memcpy((void *)(a & kTbi), &v, sizeof v); }
+    // 16 bytes in one access, as the translated code does them (dynarmic's STP_LDP_gen): as two registers' worth the compiler
+    // makes two of 8. The empty asm keeps the value in its one register.
+    static Dynarmic::A64::Vector rd16(u64 a) {
+        __m128i q = _mm_loadu_si128((const __m128i *)(a & kTbi));
+        asm volatile("" : "+x"(q));
+        return std::bit_cast<Dynarmic::A64::Vector>(q);
+    }
+    static void wr16(u64 a, Dynarmic::A64::Vector v) {
+        __m128i q = std::bit_cast<__m128i>(v);
+        asm volatile("" : "+x"(q));
+        _mm_storeu_si128((__m128i *)(a & kTbi), q);
+    }
     std::optional<uint32_t> MemoryReadCode(u64 a) override;
     uint8_t MemoryRead8(u64 a) override { return rd<uint8_t>(a); }
     uint16_t MemoryRead16(u64 a) override { return rd<uint16_t>(a); }
     uint32_t MemoryRead32(u64 a) override { return rd<uint32_t>(a); }
     u64 MemoryRead64(u64 a) override { return rd<u64>(a); }
-    Dynarmic::A64::Vector MemoryRead128(u64 a) override { return rd<Dynarmic::A64::Vector>(a); }
+    Dynarmic::A64::Vector MemoryRead128(u64 a) override { return rd16(a); }
     void MemoryWrite8(u64 a, uint8_t v) override { wr(a, v); }
     void MemoryWrite16(u64 a, uint16_t v) override { wr(a, v); }
     void MemoryWrite32(u64 a, uint32_t v) override { wr(a, v); }
     void MemoryWrite64(u64 a, u64 v) override { wr(a, v); }
-    void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { wr(a, v); }
+    void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { wr16(a, v); }
     bool MemoryWriteExclusive8(u64 a, uint8_t v, uint8_t e) override { return __atomic_compare_exchange_n((uint8_t *)(a & kTbi), &e, v, false, 5, 5); }
     bool MemoryWriteExclusive16(u64 a, uint16_t v, uint16_t e) override { return __atomic_compare_exchange_n((uint16_t *)(a & kTbi), &e, v, false, 5, 5); }
     bool MemoryWriteExclusive32(u64 a, uint32_t v, uint32_t e) override { return __atomic_compare_exchange_n((uint32_t *)(a & kTbi), &e, v, false, 5, 5); }
@@ -203,6 +229,18 @@ constexpr u32 kDyldScanSvcA = 0xfffb, kDyldScanSvcB = 0xfffa;
 std::optional<u32> dyld_scan_read_code(u64 a);
 // "svc #0xfff8": dyld_sim's findImageMappedAt loader scan (dyldsim.cpp), substituted by MemoryReadCode.
 constexpr u32 kDyldFindSvc = 0xfff8;
+// "svc #0xffe9": libobjc's _headerForAddress entry (objc.cpp), substituted by MemoryReadCode.
+constexpr u32 kObjcHfaSvc = 0xffe9;
+std::optional<u32> objc_hfa_read_code(u64 a);
+void objc_hfa_step(GuestThread &t);
+std::optional<u32> objc_tls_read_code(u64 a);  // libobjc's calls for its thread-local variables as loads and stores (objc.cpp)
+// "svc #0xffe7": a CoreAudio HAL entry libsimaudio stands in for (audio.cpp), substituted by MemoryReadCode;
+// "svc #0xffe8": libsimaudio's constructor registering its replacements (host/simaudio/simaudio.c)
+constexpr u32 kAudioEntrySvc = 0xffe7, kAudioRegSvc = 0xffe8;
+void audio_prepare(const std::string &cache_path);
+std::optional<u32> audio_read_code(u64 a);
+void audio_entry_step(GuestThread &t, u64 entry);
+void audio_register_step(GuestThread &t);
 // "svc #0xfff0": Speed 31, entry of libate's at_encoder_decompress_texels (astc.cpp), substituted by MemoryReadCode.
 constexpr u32 kAstcSvc = 0xfff0;
 // "svc #0xffef" / "#0xffee": Speed 32, entries of libcompression's compression_decode_buffer / lzfse_decode_buffer
@@ -224,6 +262,10 @@ u32 add_thunk(const std::string &name, Handler fn, const void *native = nullptr,
 u64 stub_code(u32 index);              // guest address of thunk i's "svc #i; ret" in the shared stub page
 void emit_stub(uint32_t *at, u32 index);  // writes "svc #index; ret" at a guest address
 void boundary_init();
+bool in_cache_text(u64 a, u64 n);  // host.cpp: [a, a + n) is in one of the dyld cache's code mappings
+// An image's load commands (dyldsim.cpp): in place in the dyld cache's code, else a copy. false: not readable
+struct LoadCommands { uint32_t ncmds = 0, size = 0; const char *p = nullptr; std::string copy; };
+bool load_commands(u64 mh, LoadCommands &c);
 void dyld_sim_patches(u64 slide);  // dyldsim.cpp: native shortcuts in dyld_sim (after mapping, before it runs)
 void dyld_scan_step(GuestThread &t, bool loop_b);
 void dyld_find_step(GuestThread &t);
@@ -246,10 +288,15 @@ size_t emit_guest_libc(const std::string &n, uint32_t *o, u32 slow);  // guestli
 uint32_t thunk_count();                // acquire-load of published thunk count (see add_thunk)
 
 bool memcheck();            // X86SIM_A64_MEMCHECK=1: inline address check per guest access (RAM 3; jit.cpp)
+bool unfused_fma();         // a host without AVX + FMA: a multiply-add is a multiply and an add (jit.cpp)
 bool strict_monitor();      // X86SIM_A64_STRICT_MONITOR=1: dynarmic's global exclusive monitor (handlers.cpp)
 bool timebase_apple();       // X86SIM_A64_TIMEBASE=apple: guest mach time at 24 MHz (handlers.cpp)
 void tb_convert_qos_changes(void *list, int n);  // kevent_qos_s timer changes: guest ticks -> ns (handlers.cpp)
 u64 tb_ns_to_ticks(u64 ns);
+// clock.cpp: the phone's clock at another speed ($X86SIM_A64_CLOCK; without it these change nothing)
+u64 clock_counter(u64 ns);                  // CLOCK_MONOTONIC -> the phone's, for the counter register
+void clock_wrap(u32 thunk);                 // the thunk of a clock or a timed wait gets the handler that converts its times
+void clock_qos_changes(void *list, int n);  // kevent_qos_s timer changes, before tb_convert_qos_changes makes them ns
 void gsample_start(GuestThread *t);
 void gsample_forget(GuestThread *t);  // X86SIM_A64_GSAMPLE (jit.cpp)
 // Generic handlers: integer/pointer/fp arguments straight through (x0-x7 -> rdi..r9 + stack, d0-d7 -> xmm0-7).
@@ -275,10 +322,14 @@ const void *guest_callable(u64 pc);
 u64 guest_of_callable(const void *native);  // inverse (0 if not a trampoline)
 extern "C" void a64_tramp_entry();           // callconv.S
 
+void install_handed_hook();  // handlers.cpp: what darlingserver maps into the process
 void h_sigaction(GuestThread &t, u32 i);  // signals.cpp
 void h_platform_sigaction(GuestThread &t, u32 i);
 void h_sigaltstack(GuestThread &t, u32 i);
 void h_sigmask(GuestThread &t, u32 i);
+void h_posix_spawn(GuestThread &t, u32 i);
+void h_setjmp(GuestThread &t, u32 i);   // the setjmp family's svc: the signal mask, and a jump out of a handler
+void h_longjmp(GuestThread &t, u32 i);
 void h_disable_threadsignal(GuestThread &t, u32 i);
 void open_fault_signals();  // SIGSEGV / SIGBUS unblocked on this Linux thread (see h_sigmask)
 void deliver_signals(GuestThread &t);
@@ -291,6 +342,10 @@ bool guest_sig_handled(GuestThread &t, int dsig);  // a handler that may run now
 // Records a synchronous signal for the handler (pc: the faulting instruction) and halts the Jit: delivered when Run()
 // returns. False if the guest has no handler that may run now.
 bool guest_sync_signal(GuestThread &t, int dsig, int dcode, u64 addr, u64 pc, u64 far, uint32_t esr);
+// The general registers of a Linux signal's context by their x86-64 numbers: what Jit::LoadPinnedFromHost / StorePinnedToHost take
+// (which of them hold guest registers is dynarmic's to know).
+std::array<u64, 16> context_registers(const void *host_ctx);
+void set_context_registers(void *host_ctx, const std::array<u64, 16> &regs);
 // A fault in guest code (JIT block: pinned registers loaded from host_ctx) or in a thunk's native code: runs the
 // guest's handler now, from the Linux SIGSEGV/SIGBUS handler, on the interrupted stack.
 // 0: no handler that may run; 1: it returned with the context unchanged (retry the access); 2: it changed the context
@@ -343,6 +398,7 @@ StubLib build_stub_dylib(const std::string &install_name, const std::vector<std:
 // An image not in the cache is fatal unless `optional` (then: no exports, text_lo / text_hi left as they were).
 std::vector<std::string> cache_exports(const std::string &cache_path, const std::string &image, std::vector<u64> *addrs = nullptr,
                                        u64 *text_lo = nullptr, u64 *text_hi = nullptr, bool optional = false);
+void cache_exports_done();  // after the last cache_exports of process setup
 std::optional<u32> cache_read_u32(const std::string &cache_path, u64 addr);
 // Native malloc (malloc.cpp): replaces libsystem_malloc's exports in the mapped cache with thunks to Darling's malloc.
 void native_malloc_prepare(const std::string &cache_path);  // before dyld_sim maps the cache: reads the exports
@@ -350,10 +406,11 @@ void native_malloc_install();  // from ___libkernel_init: patches the mapped cac
 // Native / inline objc_msgSend (objc.cpp).
 void native_objc_prepare(const std::string &cache_path);
 void native_objc_install();
-void objc_cache_gc_guard(GuestThread &t);
-void sim_service_patches(GuestThread &t);
+std::optional<u32> return_patch_read_code(u64 a);
+void sim_service_patches();
 extern std::atomic<bool> g_stub_guard_armed;
 void jitcache_save_on_exit();
+void stop_background_translation();  // jit.cpp: before exit() destroys what it uses
 // RAM 6: held shared by every guest call that can make memory writable or map over it (mprotect, vm_protect, mmap,
 // vm_map, vm_remap, vm_allocate); exclusive while the file trim drops clean pages of the dyld cache's writable-max
 // (read-only now) mappings, so no write can land between its pagemap check and the MADV_DONTNEED.
@@ -371,6 +428,7 @@ FixedData &fixed_data();
 void native_objc_configure_jit(Dynarmic::A64::UserConfig &c);  // wire inline_* into a new Jit's config
 void native_objc_stats();  // hits/misses into the process log
 // Persistent JIT cache (dyld shared-cache translations). Keyed by cache UUID + build id.
+std::string unique_tmp_path(const std::string &base);  // collision-free across Linux PID namespaces
 void jitcache_prepare(const std::string &cache_path, const std::string &exe);  // read UUID; call before first Jit
 // Speed 14: fixed placement of non-cache Mach-Os (dylibs, bundles, app executables) in the free top of the cache
 // window, from <jitcache dir>/placement.txt, so their translations can be persisted by address like the cache's.
@@ -383,12 +441,13 @@ u64 jitcache_image_code_bytes();  // Speed 18: code size of the image this proce
 void jitcache_try_save(Dynarmic::A64::Jit::SharedCode &shared, const std::string &to = "");
 void jitcache_aot_build(GuestThread &t);  // X86SIM_A64_AOT_BUILD=1: union of training .bins -> .aot
 void jitcache_save_if_shared();  // no-op when SHARED=0 or no live shared code
-u64 reserve_aligned(u64 size, u64 mask);  // guest-VM range [12 GB, 63 GB), PROT_NONE
+u64 reserve_aligned(u64 size, u64 mask, int prot);  // guest-VM range [12 GB, 63 GB)
 // gheap.cpp
 void gheap_set_native(void (*nfree)(void *), size_t (*nsize)(const void *));
 void gheap_fork_lock();    // x86Sim: around fork() (gheap.cpp)
 void jit_fork_lock();      // x86Sim: around fork() (jitcache.cpp)
 void jit_fork_unlock();
+void jit_fork_child();
 void gheap_fork_unlock();
 void *gh_malloc(size_t); void *gh_calloc(size_t, size_t); void *gh_realloc(void *, size_t); void gh_free(void *);
 void *gh_memalign(size_t align, size_t size); size_t gh_size(const void *); size_t gh_good_size(size_t);
@@ -404,6 +463,16 @@ void register_stub_symbols(const std::string &file, std::vector<std::pair<u64, s
 std::string where(u64 guest_addr);  // file+offset (non-cache) or "cache"
 [[noreturn]] void die(const char *fmt, ...);
 void logf(const char *fmt, ...);
+// A place in Apple's code that x86sim replaces or steps into: was it found in this runtime? A miss is logged. X86SIM_A64_PATCHES=1 logs
+// all of them, those that are only looked for when a process gets there too (tests/arm64/patches.sh prints a table of the runtimes)
+bool patch_found(const char *what, bool found);
+bool patch_report();
+bool swiftconf_found();  // the ones looked for late (the cache is mapped)
+bool swifttype_found();
+bool astc_found();
+bool lzfse_found();
+bool objc_hfa_found();
+bool audio_found();
 extern bool g_trace;
 std::string guest_format(const char *fmt, const u64 *slot);  // printf with Apple arm64 vararg slots
 

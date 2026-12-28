@@ -13,7 +13,8 @@
 //!   (two agents never get one phone), and the lock is held only for the read-modify-write, never across a boot.
 //! - Leases: holder (text), holder pid + its start time (a reused pid is not the holder), expiry. Any pool command
 //!   first reaps leases whose holder process is gone or whose time is up: the phone is reset with the lease's mode and
-//!   then free again. The MCP server takes with its own pid: an agent session that ends frees its phones.
+//!   then free again; a hub does it every 30 s for the phones that run (`reap_ended`). The MCP server takes with its own
+//!   pid: an agent session that ends frees its phones.
 //! - Holders and the queue (crate::queue, docs/LIMITS.md): a lease is a hold of the device, renewed by its holder's
 //!   use; a member its holder parked, or whose MCP lease ran out, stays as it is until a take waits: then it is reset
 //!   and handed over. A free member is the pool's own hold, parked: a boot that waits for a device slot may have its
@@ -33,10 +34,10 @@
 //!   measured cost of one phone (its processes' PSS plus its share of the GPU helper, re-measured from the pool's
 //!   running phones; 1500 MB until measured). systemd-oomd ends the whole user session when memory runs out, so a
 //!   larger N is cut down rather than risked (--force overrides).
-//! - KSM: pool phones are started from a process with PR_SET_MEMORY_MERGE (Linux 6.4+, no root), inherited by the
-//!   whole phone (Darling, launchd_sim, every app): when /sys/kernel/mm/ksm/run is 1 their identical pages (the same
-//!   runtime, the same translated code) are merged. Turning KSM on needs root: `x86sim pool ksm on` runs the two sudo
-//!   commands in the open (on a terminal only); nothing is ever run with sudo behind the user's back.
+//! - KSM: a phone booted while /sys/kernel/mm/ksm/run is 1 opts in (crate::boot), and the kernel merges its pages with
+//!   the identical ones of the others (the same runtime, the same translated code). Turning KSM on needs root:
+//!   `x86sim pool ksm on` runs the two sudo commands in the open (on a terminal only); nothing is ever run with sudo
+//!   behind the user's back.
 //! - Paired watches (`up N --watch [MODEL]`, a take with `paired_watch`): member "<P>-<n>" gets the watch
 //!   "<P>-<n>-watch", cloned from "<P>-watch-template" (the iPhone's watchOS version, the newest model unless one is
 //!   given) and paired with it (crate::pairs, set to start and stop together). A paired take is a member whose phone and
@@ -202,9 +203,24 @@ fn holder_alive(l: &Lease) -> bool {
     }
 }
 
+/// What a member takes until one was measured: a retail device's estimate (crate::retail::RAM_MB), else a simulator
+/// phone's, with its watch
+fn default_cost(st: &State) -> f64 {
+    if crate::retail::firmware(&st.model).is_some() {
+        crate::retail::RAM_MB as f64
+    } else if !st.watch_model.is_empty() {
+        DEFAULT_COST_MB + DEFAULT_WATCH_MB
+    } else {
+        DEFAULT_COST_MB
+    }
+}
+
 /// The pool's state under its lock: `f` reads and changes it; it is saved when `f` returns Ok and changed it.
 pub fn with_state<T>(pool: &str, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
-    let lock = lock_pool(pool)?;
+    with_lock(lock_pool(pool, libc::LOCK_EX)?, pool, f)
+}
+
+fn with_lock<T>(lock: std::fs::File, pool: &str, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
     let path = dir().join(format!("{pool}.json"));
     let saved = std::fs::read(&path).ok();
     let mut st: State = saved.as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_else(|| State { pool: pool.into(), ..Default::default() });
@@ -232,10 +248,10 @@ fn hold_key(id: &str) -> String {
     crate::devlife::realpath(&var_dir(id)).display().to_string()
 }
 
-/// The pool's lock, held (exclusive) until the file is dropped. The lock file can be removed (down --delete, holding
-/// it): a waiter that then gets the lock on the removed file sees it is no longer the one at the path and opens again,
-/// so two processes never both "hold" it.
-fn lock_pool(pool: &str) -> Result<std::fs::File> {
+/// The pool's lock, held (exclusive) until the file is dropped; `how`: LOCK_EX, with LOCK_NB an error when another
+/// process has it. The lock file can be removed (down --delete, holding it): a waiter that then gets the lock on the
+/// removed file sees it is no longer the one at the path and opens again, so two processes never both "hold" it.
+fn lock_pool(pool: &str, how: i32) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     check_name(pool)?;
@@ -244,7 +260,7 @@ fn lock_pool(pool: &str) -> Result<std::fs::File> {
     for _ in 0..100 {
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
         // SAFETY: flock on an fd we own; released when `lock` is dropped
-        anyhow::ensure!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0, "locking the pool");
+        anyhow::ensure!(unsafe { libc::flock(lock.as_raw_fd(), how) } == 0, "locking the pool");
         let (held, now) = (lock.metadata()?, std::fs::metadata(&path));
         if now.is_ok_and(|n| n.ino() == held.ino() && n.dev() == held.dev()) {
             return Ok(lock);
@@ -531,10 +547,11 @@ fn spawn_reset(st: &mut State, id: &str, mode: &str, why: &str) -> Result<()> {
     let apps = m.lease.as_ref().map(|l| l.apps_at_take.join(",")).unwrap_or_default();
     let watch_apps = m.lease.as_ref().map(|l| l.watch_apps_at_take.join(",")).unwrap_or_default();
     let log = std::fs::File::create(dir().join(format!("{}.{id}.reset.log", st.pool)))?;
-    let mut cmd = Command::new(crate::aot::bin());
+    let mut cmd = crate::sim::own_scope(None);
     cmd.args(["pool", "_reset", &st.pool, id, mode, &apps, &watch_apps]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     use std::os::unix::process::CommandExt;
-    // SAFETY: setsid in the child before exec: the worker outlives the caller (an MCP server, a CLI)
+    // SAFETY: setsid in the child before exec: the worker outlives the caller (an MCP server, a CLI; the hub, whose
+    // service ends with all it started: a scope of its own)
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -570,9 +587,14 @@ fn end_lease(st: &mut State, id: &str, why: &str, mode: Option<&str>) {
 
 /// Frees leases whose holder is gone or whose time is up, and settles members whose reset worker ended. Under the lock.
 fn reap(st: &mut State) {
+    reap_where(st, |_| true)
+}
+
+/// `reap` for the members `which` picks
+fn reap_where(st: &mut State, which: impl Fn(&Member) -> bool) {
     let t = crate::now_s();
     let holds = queue::with(|q| q.holds.clone()).unwrap_or_default();
-    let ids: Vec<String> = st.members.keys().cloned().collect();
+    let ids: Vec<String> = st.members.iter().filter(|(_, m)| which(m)).map(|(id, _)| id.clone()).collect();
     for id in ids {
         let m = st.members[&id].clone();
         match m.state.as_str() {
@@ -592,9 +614,38 @@ fn reap(st: &mut State) {
                     end_lease(st, &id, &format!("lease of {} expired", l.holder), None);
                 }
             }
-            "resetting" if !worker_running(&m) => settle_reset(st.members.get_mut(&id).unwrap()),
+            // its worker was killed: as far as that got, and frozen as at a worker's own end (reset_worker)
+            "resetting" if !worker_running(&m) => {
+                settle_reset(st.members.get_mut(&id).unwrap());
+                freeze_idle(st, &id);
+            }
             _ => {}
         }
+    }
+}
+
+/// Its holder is gone, its time is up, or the worker resetting it died. (Not one whose hold went because its holder
+/// stopped it: that one may be starting it again.)
+fn ended(m: &Member) -> bool {
+    match m.state.as_str() {
+        "leased" => m.lease.as_ref().is_some_and(|l| !holder_alive(l) || !l.parks && crate::now_s() >= l.expires),
+        "resetting" => !worker_running(m),
+        _ => false,
+    }
+}
+
+/// The hub's upkeep: reaps the members that `ended`, looked for without the pools' locks. Only a pool command did it
+/// before, so a phone whose holder died ran on, taken and unfrozen, for as long as nobody used its pool.
+pub fn reap_ended() {
+    // a taken phone that is off stays as it is until the pool's next command: it uses nothing, and a reset may boot it
+    let due = |m: &Member| ended(m) && (m.state != "leased" || running(&m.id));
+    for st in states().filter(|st| st.members.values().any(due)) {
+        // a pool whose lock is taken is left for the next look: a stuck process may have it (#294)
+        let Ok(lock) = lock_pool(&st.pool, libc::LOCK_EX | libc::LOCK_NB) else { continue };
+        let _ = with_lock(lock, &st.pool, |st| {
+            reap_where(st, due);
+            Ok(())
+        });
     }
 }
 
@@ -606,13 +657,14 @@ fn remeasure(st: &mut State, lv: &BTreeMap<String, instance::Summary>) {
     }
 }
 
-/// Measured memory of one booted pool phone: its PSS plus its share of the GPU helper (0 if none is up)
+/// Measured memory of one booted pool phone: its PSS plus its share of the GPU helper (0 if none is up). Not a frozen
+/// one's: its memory goes to zram (crate::pause) and comes back when it is taken
 fn measure(st: &State, lv: &BTreeMap<String, instance::Summary>) -> f64 {
     let v: Vec<f64> = st
         .members
         .keys()
         .filter_map(|id| lv.get(id))
-        .filter(|s| s.state == "running" && s.home)
+        .filter(|s| s.state == "running" && s.home && !s.paused)
         .map(|s| {
             let one = |s: &instance::Summary| s.memory_mb + s.gpu_memory_mb.unwrap_or(0.0) / s.gpu_shared_by.unwrap_or(1).max(1) as f64;
             let w = st.members.get(&s.id).and_then(|m| m.watch.as_ref()).and_then(|w| lv.get(w)).filter(|w| w.state == "running").map(one).unwrap_or(0.0);
@@ -628,7 +680,7 @@ fn measure(st: &State, lv: &BTreeMap<String, instance::Summary>) -> f64 {
 
 // ---- KSM ----
 
-/// `x86sim pool ksm --json`: the kernel's same-page merging, which pool devices opt in to
+/// `x86sim pool ksm --json`: the kernel's same-page merging, which simulator devices opt in to at boot
 #[derive(Debug, Clone, Serialize, Default, schemars::JsonSchema)]
 pub struct Ksm {
     pub schema: crate::json::Schema<1>,
@@ -678,13 +730,6 @@ pub fn ksm() -> Ksm {
         idle_pages: ksm_idle_pages(),
         idle: vec![format!("echo {} | sudo tee /sys/kernel/mm/ksm/pages_to_scan", ksm_idle_pages())],
     }
-}
-
-/// Marks this process (and so every phone it starts: the flag is inherited across fork and exec) for KSM merging.
-/// Unprivileged; does nothing until KSM runs.
-pub fn opt_in_ksm() -> bool {
-    // SAFETY: prctl(PR_SET_MEMORY_MERGE = 67, 1); fails harmlessly on kernels before 6.4
-    unsafe { libc::prctl(67, 1, 0, 0, 0) == 0 }
 }
 
 // ---- clone ----
@@ -789,6 +834,11 @@ pub fn clone_into(tpl: &Instance, name: &str, replace: bool) -> Result<PathBuf> 
     }
     let stage = side_dir(name, "clone");
     let made = (|| -> Result<()> {
+        if tpl.retail.is_some() {
+            crate::retail::copies::copy(&tpl.dir, &stage)?;
+            std::fs::write(stage.join("name"), format!("{name}\n"))?;
+            return Ok(());
+        }
         let out = Command::new("cp").args(["-a", "--reflink=auto"]).arg(&tpl.dir).arg(&stage).output()?;
         anyhow::ensure!(out.status.success(), "copying {}: {}", tpl.dir.display(), String::from_utf8_lossy(&out.stderr).trim());
         anyhow::ensure!(stage.join("sim.env").is_file(), "the copy of {} has no sim.env", tpl.dir.display());
@@ -908,6 +958,10 @@ fn make_own(dir: &Path, dst: &Path, tpl: &Instance, name: &str) -> Result<()> {
 /// Member `name`'s own identity in its folder `dst` (crate::mksimdevice: UDID, jobs, sim.env, as device create
 /// writes them), with its Darling prefix set up anew at its next boot
 fn identity(tpl: &Instance, name: &str, dst: &Path) -> Result<()> {
+    if tpl.retail.is_some() {
+        // (a retail device's UDID; its hardware identity its first boot makes: crate::retail::copies)
+        return crate::retail::copies::renew(dst).with_context(|| format!("giving {name} its own identity"));
+    }
     match instance::reset_prefix(&format!("device-a64-{name}")) {
         Ok(Some(left)) => tracing::warn!(component = "pool", device = %name, "its old Darling prefix could not all be removed: {}", left.display()),
         Ok(None) => {}
@@ -966,12 +1020,16 @@ pub fn wait_home(id: &str, secs: u64, log: &mut dyn FnMut(&str)) -> Result<()> {
     let t0 = Instant::now();
     let since = crate::now_s() as f64 - 2.0;
     let (mut restarted, mut said) = (false, t0);
-    let mut mon = instance::Monitor::default();
+    let (mut mon, mut dark) = (instance::Monitor::default(), crate::framecheck::DarkHome::default());
     loop {
         let inst = instance::by_id(id).context("device vanished")?;
         if let Some(s) = mon.poll_boot(&inst).as_ref() {
             if s.phase == instance::Phase::Running && s.home && answers(&inst, s, Duration::from_secs(secs.saturating_sub(t0.elapsed().as_secs()).max(30))) {
                 return Ok(());
+            }
+            // (the boot watchdog looks for one too, unless it is off: found and marked here, the next poll says home)
+            if s.phase == instance::Phase::Starting {
+                dark.poll(&inst);
             }
             if s.phase == instance::Phase::Off {
                 if let Some(why) = crate::boot::failure(&s.state_dir, since) {
@@ -1035,7 +1093,6 @@ pub fn prepare_template(tpl: &Instance, wait_s: u64, log: &mut dyn FnMut(&str)) 
         return Ok(());
     }
     log(&format!("preparing {}: first boot (once; its clones skip it)", tpl.name));
-    opt_in_ksm();
     crate::sim::start_as(&tpl.dir, wait_s, &Who::me("pool"))?;
     let r = wait_home(&tpl.id, 1200, log);
     crate::sim::stop(&tpl.dir)?;
@@ -1128,7 +1185,9 @@ pub fn up(pool: &str, n: usize, o: &UpOpts, log: &mut dyn FnMut(&str)) -> Result
             // without --os, the runtime `device create` picks (crate::devices): the model's own build, else the default
             // iOS runtime when it is installed, else the newest that takes the model; a fixed 27.2 made no pool on a
             // host that only has a newer runtime (issue #598)
-            let d = if o.os.is_empty() {
+            let d = if let Some(fw) = crate::retail::firmware(&model) {
+                crate::retail::create(fw, Some(tname.as_str()))?
+            } else if o.os.is_empty() {
                 crate::devices::create(&model, None, Some(tname.as_str()), &mut std::io::sink())?
             } else {
                 let rt = pick_runtime(&model, &o.os)?;
@@ -1181,7 +1240,6 @@ pub fn up(pool: &str, n: usize, o: &UpOpts, log: &mut dyn FnMut(&str)) -> Result
         }
     }
     // boot those that are off, one at a time, within memory
-    opt_in_ksm();
     {
         let k = ksm();
         if !o.no_boot && k.running && k.pages_to_scan < KSM_BOOT_PAGES && (1..=n).any(|i| !running(&format!("device-a64-{pool}-{i}"))) {
@@ -1221,7 +1279,13 @@ pub fn up(pool: &str, n: usize, o: &UpOpts, log: &mut dyn FnMut(&str)) -> Result
         if !lv.contains_key(&id) {
             continue;
         }
-        if lv.get(&id).is_some_and(|s| s.state != "off") {
+        if let Some(s) = lv.get(&id).filter(|s| s.state != "off") {
+            // frozen: at its home screen and answering when it was (freeze_idle), so it stays frozen, and the boots
+            // below have the host to themselves
+            if s.paused {
+                up.push(id);
+                continue;
+            }
             let watch = with_state(pool, |st| Ok(st.members.get(&id).and_then(|m| m.watch.clone())))?;
             if boot(&id, watch.as_deref(), log)? {
                 up.push(id);
@@ -1230,13 +1294,7 @@ pub fn up(pool: &str, n: usize, o: &UpOpts, log: &mut dyn FnMut(&str)) -> Result
         }
         let cost = with_state(pool, |st| {
             remeasure(st, &lv);
-            Ok(if st.cost_mb > 0.0 {
-                st.cost_mb
-            } else if !st.watch_model.is_empty() {
-                DEFAULT_COST_MB + DEFAULT_WATCH_MB
-            } else {
-                DEFAULT_COST_MB
-            })
+            Ok(if st.cost_mb > 0.0 { st.cost_mb } else { default_cost(st) })
         })?;
         // the host limits (crate::limits: devices running, free memory, load) always; --force does not pass them
         if let Err(e) = crate::limits::check(Some(&member_dir(&format!("{pool}-{i}")))) {
@@ -1252,7 +1310,7 @@ pub fn up(pool: &str, n: usize, o: &UpOpts, log: &mut dyn FnMut(&str)) -> Result
             log(&format!(
                 "stopping at {} of {n} devices: {avail:.0} MB available, one more needs ~{cost:.0} MB and {reserve:.0} MB stay free (--reserve-mb / --force){}",
                 up.len(),
-                if ksm().running { "" } else { "; KSM is off: `x86sim pool ksm on` lets devices share identical memory" }
+                if ksm().running { "" } else { "; KSM is off: `x86sim pool ksm on` lets devices booted after it share identical memory" }
             ));
             break;
         }
@@ -1801,7 +1859,6 @@ fn tidy(d: &Instance, tpl: Option<&Instance>, say: &dyn Fn(&str)) {
 }
 
 fn reset_member(pool: &str, id: &str, mode: &str, apps_at_take: &[String], watch_apps_at_take: &[String]) -> Result<()> {
-    opt_in_ksm();
     let inst = instance::find(id).context("device vanished")?;
     let member = with_state(pool, |st| Ok(st.members.get(id).cloned()))?;
     // one frozen while free (a hung one recycled, a lease that never thawed it): running before it is reset
@@ -2109,7 +2166,7 @@ fn status_now(pool: &str) -> Result<PoolStatus> {
             }
         })
         .collect();
-    let cost = if st.cost_mb > 0.0 { st.cost_mb } else { DEFAULT_COST_MB };
+    let cost = if st.cost_mb > 0.0 { st.cost_mb } else { default_cost(&st) };
     let avail = crate::limits::mem_available_mb();
     let lim = crate::limits::status_with(Some(&report.1)).ok();
     let (floor, slots) = lim.as_ref().and_then(|l| serde_json::to_value(l).ok()).as_ref().map(crate::limits::headroom).unwrap_or((0.0, None));
@@ -2277,7 +2334,7 @@ pub fn down(pool: &str, delete: bool, force: bool, log: &mut dyn FnMut(&str)) ->
             }
         }
         // removed while holding the lock (lock_pool: a waiter on the old file opens the path again)
-        let lock = lock_pool(pool)?;
+        let lock = lock_pool(pool, libc::LOCK_EX)?;
         let _ = std::fs::remove_file(dir().join(format!("{pool}.json")));
         let _ = std::fs::remove_file(dir().join(format!("{pool}.lock")));
         drop(lock);
@@ -2314,6 +2371,33 @@ mod tests {
         let gone = Lease { holder_pid: Some(0x3fff_fff0), holder_start: Some(1), ..Default::default() };
         assert!(!holder_alive(&gone));
         assert!(holder_alive(&Lease::default()));
+    }
+
+    /// what the hub reaps by itself: never a phone whose holder lives and has time left, nor one that parks
+    #[test]
+    fn ended_leases_and_resets() {
+        let me = std::process::id();
+        let start = ProcId::of(me).map(|p| p.start);
+        let (past, later) = (1, crate::now_s() + 600);
+        let leased = |pid: Option<u32>, expires, parks| Member { state: "leased".into(), lease: Some(Lease { holder_pid: pid, holder_start: pid.and(start), expires, parks, ..Default::default() }), ..Default::default() };
+        assert!(!ended(&leased(Some(me), later, false)) && !ended(&leased(None, later, false)));
+        assert!(ended(&leased(Some(0x3fff_fff0), later, false)) && ended(&leased(Some(0x3fff_fff0), later, true)));
+        assert!(ended(&leased(Some(me), past, false)) && !ended(&leased(Some(me), past, true)));
+        let resetting = |worker_start| Member { state: "resetting".into(), worker: Some(me), worker_start, ..Default::default() };
+        assert!(!ended(&resetting(start)) && ended(&resetting(Some(1))));
+        assert!(!ended(&Member { state: "free".into(), ..Default::default() }));
+        // only those: another holder's phone that has no hold (it stopped it) stays its own, as `reap` would not leave it
+        let member = |id: &str, pid| {
+            let mut m = Member { id: id.into(), ..leased(Some(pid), later, false) };
+            m.lease.as_mut().unwrap().held = true;
+            m.lease.as_mut().unwrap().reset = "none".into();
+            (m.id.clone(), m)
+        };
+        let mut st = State { members: [member("gone", 0x3fff_fff0), member("stopped", me)].into(), ..Default::default() };
+        reap_where(&mut st, ended);
+        assert_eq!((&*st.members["gone"].state, &*st.members["stopped"].state), ("free", "leased"));
+        reap(&mut st);
+        assert_eq!(st.members["stopped"].state, "free");
     }
 
     #[test]
@@ -2354,12 +2438,13 @@ mod tests {
     fn a_removed_lock_file_is_not_held_twice() {
         // a pool name of this test's own; its lock and state live in var/pool
         let pool = format!("t{}", std::process::id() % 100000);
-        let a = lock_pool(&pool).unwrap();
+        let a = lock_pool(&pool, libc::LOCK_EX).unwrap();
+        assert!(lock_pool(&pool, libc::LOCK_EX | libc::LOCK_NB).is_err());
         let p = dir().join(format!("{pool}.lock"));
         let (tx, rx) = std::sync::mpsc::channel();
         let pool2 = pool.clone();
         let waiter = std::thread::spawn(move || {
-            let l = lock_pool(&pool2).unwrap();
+            let l = lock_pool(&pool2, libc::LOCK_EX).unwrap();
             use std::os::unix::fs::MetadataExt;
             tx.send(l.metadata().unwrap().ino()).unwrap();
             l

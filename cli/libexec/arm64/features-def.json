@@ -80,7 +80,7 @@
     {"id": "safari", "title": "Safari services", "default": true,
      "desc": "Safari's bookmarks and reading list service for apps (SafariServices). Off: those calls get no answer.",
      "tech": "webbookmarksd (bookmarks, Reading List, Safari extension state), started once SpringBoard is up, as in Apple's simulator: ~14 MB PSS, 53 MB RSS idle (iOS 27.2). Off: SFSafariExtensionManager.stateOfExtension and SSReadingList never answer.",
-     "jobs": ["com.apple.WebBookmarks.webbookmarksd"], "chunks": ["/webbookmarksd"], "cost_mb": 13, "when": "boot"},
+     "jobs": ["com.apple.WebBookmarks.webbookmarksd", "com.apple.SafariBookmarksSyncAgent"], "chunks": ["/webbookmarksd"], "cost_mb": 13, "when": "boot"},
     {"id": "assets", "title": "Downloadable assets", "default": true,
      "desc": "Speech voices and other system assets for apps (AVSpeechSynthesizer, accessibility voices). Off: no voices; speech says nothing.",
      "tech": "mobileassetd (MobileAsset: speech voices, Siri's language assets, other downloadable assets; shared with Siri) and accessibility.axassetsd (the accessibility and speech voices). Both run from the boot: ~47 MB PSS, 110 MB RSS idle (iOS 27.2; with Siri on, mobileassetd stays). Off: AVSpeechSynthesisVoice.speechVoices() is empty and AVSpeechSynthesizer says nothing.",
@@ -112,6 +112,10 @@
     {"id": "nfc", "title": "NFC", "default": false,
      "desc": "NFC tag reading for apps, with virtual tags (x86sim nfc on, then x86sim nfc tap). Off: no NFC, as in Apple's simulator (readingAvailable false).",
      "tech": "libsimshim (simshim_nfc.c) fills in the simulator's stub CoreNFC in third-party apps: reader sessions begin, and a tag from <device>/data/x86sim-nfc/tap.json is delivered, connected to, read and written (docs/protocols/NFC.md). No process of its own; iOS only. Off: readingAvailable is false and no session begins, as in Apple's simulator.",
+     "when": "use"},
+    {"id": "clock", "title": "Slow clock", "default": false,
+     "desc": "A clock that can be slowed (x86sim clock 0.5): every clock, timer and animation of the device together, for motion of an app whose frames take too long to show in real time. Off: real time, as in Apple's simulator.",
+     "tech": "The arm64 translator (linux/arm64jit/clock.cpp) reads the speed from <device>/clock wherever the device's programs read a clock or wait for one. No process of its own. Off: no such file, and every call goes as before.",
      "when": "use"}
   ],
   "presets": {

@@ -31,9 +31,11 @@ What is ours, and why:
   connection (GraphicsServices' attached state), the device orientation (BackBoardServices' automation call, with Xcode's
   dthidd's entitlement `com.apple.backboardd.setDeviceOrientation`); the wheel gesture every viewer shares (`wheel.h`).
 - `host/indigohid/hinge.m` (`X86SimHinge.framework`, iPhone Duo only: mksimdevice loads it for a device with two
-  integrated displays, `X86SIM_APPLE_SIMHID` = Apple's): it runs Apple's SimulatorHID unchanged and adds the two services
-  Apple's has none of, the hinge sensor (0xff0c/0x21) and locationd's CLAVPMonitor relay (0xff61/0x5b). No Mac runs a Duo
-  runtime; the glue drives them with the darwin notifications `com.x86sim.hinge.report` / `.pose`.
+  integrated displays, `X86SIM_APPLE_SIMHID` = Apple's): it runs Apple's SimulatorHID unchanged and adds the service
+  Apple's has none of, locationd's CLAVPMonitor relay (0xff61/0x5b). locationd makes CoreMotion's hinge-angle events from
+  it; a hinge sensor service of ours (0xff0c/0x21) beside it left iOS 27.3's inner display black after an unfold on some
+  boots. No Mac runs a Duo runtime; the glue drives the relay with the darwin notifications `com.x86sim.hinge.report` /
+  `.pose`.
 
 Without Apple's parts (no Xcode.xip set up) a phone runs x86Sim's own SimulatorHID; the host check says so as a
 warning ("Apple's simulator parts", optional). `x86sim dev setup sdk --xip <Xcode.xip>` or `x86sim account
@@ -66,8 +68,8 @@ its boundaries (read from Apple's binaries of CoreSimulator 1174.21 for interope
   WatchGestures' `-[WAGSimulatorServerInterface handleGestureType:]`; the Vision Pro's Dial service is there when
   MobileGestalt says `DeviceIsMuseCapable`; while `com.apple.coredevice.dtuhidd.active` is set (Xcode's in-device
   dtuhidd), the keyboard, buttons and built-in touchscreen are taken away until the host sends them an event.
-- An iPhone Duo (two integrated displays in `$SIMULATOR_CAPABILITIES`) also gets the hinge and the CLAVPMonitor relay
-  services of `host/indigohid/hinge.h`, the same as X86SimHinge adds beside Apple's.
+- An iPhone Duo (two integrated displays in `$SIMULATOR_CAPABILITIES`) also gets the CLAVPMonitor relay
+  service of `host/indigohid/hinge.h` (the hinge), the same as X86SimHinge adds beside Apple's.
 
 Log: `<data>/var/log/x86sim-simhid.log` (also backboardd's stderr).
 
@@ -133,8 +135,10 @@ ID | 0x40000000; others by that ID), buttons 0x33 (Apple TV: the Siri Remotes' 2
 0x35, mouse 0x36, keyboard 0x64, game controller 11..14, Dial 200, proximity 60, PalomaPose / SelectionStream /
 Manipulator 300 / 301 / 302. An Indigo event for a target SimulatorHID does not know aborts backboardd.
 
-SimulatorKit's facts the glue keeps: a touch message within 16 ms of the last one is dropped unless it changes the
-contact (down / up); a touch keeps the edge it began on on every message (`IndigoHIDEdge` 1..4 top left bottom right:
+SimulatorKit's facts the glue keeps: a touch message never comes within 16 ms of the last one unless it changes the
+contact (down / up). SimulatorKit drops such a move; the glue sends it 1/60 s after the last message, or a newer one in
+its place, since a browser's moves come with jitter and at any screen's rate and each one dropped is a frame in which a
+dragged list stands still. A touch keeps the edge it began on on every message (`IndigoHIDEdge` 1..4 top left bottom right:
 the home indicator, Control / Notification Center); the keyboard type is the host keyboard's (3 on the reference Mac,
 which leaves GraphicsServices' attached state alone; 0xcc..0xce would set it). The host creates the touchscreens once
 SimulatorHID registers: the main display's built in (iPhone, iPad, Apple Watch, Vision Pro; none on an Apple TV, as
@@ -170,7 +174,7 @@ any client's message.
                                  normalized to that display's framebuffer as simfb publishes it)
   hinge <degrees> [ms]           devices with two integrated displays: the hinge angle, 0 folded (closed) .. 180 flat
   fold | unfold                  (open), moved there over <ms> (default 600) in 100 Hz reports; fold / unfold = hinge
-                                 0 / 180. CoreMotion reads it from the hinge service (vendor page 0xff0c, usage 0x21)
+                                 0 / 180. CoreMotion reads it from locationd, which the CLAVPMonitor relay feeds,
                                  and SpringBoard's device pose picks the outer or inner display
   hingestream <ms>               how often a part-open hinge's angle is reported again (default 100; 0 = off)
   key down|up <usage> [page]     keyboard usage (page 7), e.g. 4 = 'a', 0x28 = return; another page's key on the
@@ -224,7 +228,9 @@ any client's message.
                                  the simulated game controller (b: up down left right a b x y l1 r1 l2 r2; sticks
                                  -1..1, y up): IndigoHIDMessageForGameControllerEvent, its value order
   pointer move <dx> <dy> | pointer at <nx> <ny> | pointer click | pointer button down|up | pointer scroll <dx> <dy> |
-  pointer remove
+  pointer remove | pointer at <nx> <ny> <buttons> | pointer click|button down|up left|right|middle
+                                 (the buttons held, 1 left + 2 right + 4 middle, and the named ones: a retail Mac only,
+                                 core retail/panel.rs, whose "wheel" scrolls where the pointer is)
                                  Vision Pro: its pointer. iPad: a mouse, added at the first pointer command as Apple's
                                  simulator adds one for pointer capture (IndigoHIDMessageToCreateMouseService: Generic-
                                  Desktop Mouse + Pointer, not built in; pointeruid draws iPadOS's pointer); points,

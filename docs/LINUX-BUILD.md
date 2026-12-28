@@ -15,6 +15,7 @@ from (for Mach-O files: the linker recorded in `LC_BUILD_VERSION`, `lld` = Linux
 | What | Made | Linux today | Fix |
 |---|---|---|---|
 | `host/*/arm64{,-tvos,-watchos,-xros}/*` (simshim, simax, simnet, simaudio, simfb, indigohid, metalhostd, iosurfaced, openurl, netconfig, fpsim2host, nisimhost, fseventsd, mmhost: 64 files at the audit; since then also coremlc, ideagent, pairsimhost, simswt, xcrt: 90 files; and simhid again, x86Sim's own SimulatorHID and its Info.plist per platform: 8 files; simbridge, the CoreSimulatorBridge stand-in: 4 files; bluetoothsim, the Bluetooth LE stand-in: 1 file, iOS) | Linux (lld 23) | yes: `build/mac-build-arm64-shims.sh` (simax rebuilt byte-identical) | none |
+| `host/{openurl,simshim,simax,simnet,idroid}/arm64-iphoneos/*` (a retail device's guest parts, real iOS: 5 files, including `idroid-installd`) | Linux (lld 23, rcodesign) | yes: `X86SIM_PLATFORM=iphoneos build/mac-build-arm64-shims.sh simshim openurl simax simnet idroid-installd`, against `sdks/iPhoneOS.sdk` from a prepared firmware (`x86sim dev setup sdks --firmware`; [RETAIL.md](reference/RETAIL.md#x86sims-guest-parts)) | none |
 | `host/simhost/simhost` (macOS x86_64) | Linux (lld) | yes: `build/mac-build-simhost.sh`, byte-identical | none |
 | `host/simshim/diag/arm64/*.dylib` (3 diagnostic shims) | Linux (lld) | yes: `build/mac-build-diag.sh` | none |
 | `tests/metal/arm64*/mtlprobe` | Linux (lld) | yes: `build/mac-build-arm64-shims.sh mtlprobe` | embeds `tests/metal/shaders/probe_metallib.h`, see Metal below |
@@ -53,3 +54,14 @@ from (for Mach-O files: the linker recorded in `LC_BUILD_VERSION`, `lld` = Linux
 ## Open
 
 Nothing of the product, the release or the setup is made on a Mac any more. The Mac remains for comparison: `ref-mac.sh`, `webcov --ref-mac`, XCTestDemo's xcodebuild bundles (on purpose, see above), and the optional FoundationModels relay (a runtime service).
+
+## Retail devices' programs
+
+`make retail` (`build/retail.sh`) builds on Linux: `ikernel` (C++20, static, with dynarmic built in) and `fwprep` (Go)
+from `external/idroid`, plus `gpu-host`, `reims-vgpu-compile` and `libreims_vgpu.so` from `reims-vgpu` on x86Sim's
+`external/metal2vulkan`. `fwprep` needs Go at least as new as its `go.mod`; when the host's is older, the script
+downloads the pinned Go release from go.dev once (sha256-checked) into the scratch. The remaining guest Mach-Os
+(`reims-graphics.bundle`, `idroid-dns`, `idroid-location`, `idroid-mac-input`, `iDroidAudio.driver`) are taken from
+iDroid's release APK pinned by sha256 (`WORKAROUNDS.md`), while `idroid-installd` and x86Sim's own real-iOS guest
+parts (`openurl`, `libsimshim`, `libsimax`, `libsimnet`) are built on Linux above. Device firmware is fetched at run
+time by `x86sim firmware fetch` and never committed or shipped.

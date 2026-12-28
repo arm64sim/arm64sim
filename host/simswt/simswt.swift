@@ -78,7 +78,8 @@ extension Event.ConsoleOutputRecorder {
 // them through Testing's own tools-integration entry point (swt_abiv0_getEntryPoint with "listTests", the ABI the
 // Swift extension and other tools use): each test record ({"kind": "test", "payload": {"kind": "function" | "suite",
 // "name", "id", ...}}) one JSON line of the file. Called by libsimshim (X86SIM_XCTEST_ENUMERATE) before XCTest runs
-// anything; 1 when the listing ran.
+// anything, after it wrote XCTest's own list; 1 when the listing ran. Its last line is then {"kind": "end"}, also for a
+// process without Swift Testing: a file without that line is a listing that failed or did not finish, not an empty one.
 private typealias EntryPoint = @convention(thin) @Sendable (
     _ configurationJSON: UnsafeRawBufferPointer?,
     _ recordHandler: @escaping @Sendable (_ recordJSON: UnsafeRawBufferPointer) -> Void
@@ -88,12 +89,16 @@ private final class Box: @unchecked Sendable { var ok = false }
 
 @_cdecl("x86sim_swt_list")
 public func x86simSwtList(_ path: UnsafePointer<CChar>) -> Int32 {
-    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "swt_abiv0_getEntryPoint") else { return 0 }
-    typealias Get = @convention(c) () -> UnsafeRawPointer
-    let entry = unsafeBitCast(unsafeBitCast(sym, to: Get.self)(), to: EntryPoint.self)
     let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
     guard fd >= 0 else { return 0 }
     defer { close(fd) }
+    let end = "{\"kind\":\"end\"}\n"
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "swt_abiv0_getEntryPoint") else {
+        // (no Swift Testing in this process: nothing to list)
+        return write(fd, end, end.utf8.count) == end.utf8.count ? 1 : 0
+    }
+    typealias Get = @convention(c) () -> UnsafeRawPointer
+    let entry = unsafeBitCast(unsafeBitCast(sym, to: Get.self)(), to: EntryPoint.self)
     // Testing also prints each listed test's id on standard output; Xcode's listing process prints nothing of the
     // kind: its output (the result bundle's StandardOutputAndStandardError.txt) stays as Xcode's while it lists
     fflush(stdout)
@@ -110,16 +115,25 @@ public func x86simSwtList(_ path: UnsafePointer<CChar>) -> Int32 {
         let cfg = UnsafeMutableRawBufferPointer.allocate(byteCount: config.count, alignment: 1)
         cfg.copyBytes(from: config)
         defer { cfg.deallocate() }
-        _ = try? await entry(UnsafeRawBufferPointer(cfg)) { rec in
+        // (what it returns is not the listing's success: it is false for a bundle without Swift Testing tests too)
+        box.ok = (try? await entry(UnsafeRawBufferPointer(cfg)) { rec in
             guard let base = rec.baseAddress, rec.count > 0 else { return }
             lock.lock()
             _ = write(fd, base, rec.count)
             _ = write(fd, "\n", 1)
             lock.unlock()
-        }
-        box.ok = true
+        }) != nil
         done.signal()
     }
-    _ = done.wait(timeout: .now() + 60)
-    return box.ok ? 1 : 0
+    // Testing builds every test before it lists the first one, and a test whose traits are isolated to the main actor
+    // (all of them in a module built with SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor) is built on the main thread. That
+    // is this one, XCTest's: its run loop runs while it waits, or such a bundle would never be listed
+    let limit = DispatchTime.now() + 60
+    var ran = false
+    while !ran && DispatchTime.now() < limit {
+        let looped = pthread_main_np() != 0 && CFRunLoopRunInMode(.defaultMode, 0.05, true) != .finished
+        ran = done.wait(timeout: looped ? .now() : .now() + 0.05) == .success
+    }
+    guard ran && box.ok else { return 0 }
+    return write(fd, end, end.utf8.count) == end.utf8.count ? 1 : 0
 }

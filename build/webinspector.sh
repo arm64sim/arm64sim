@@ -13,8 +13,8 @@
 # the libraries combined into it: CodeMirror, Esprima, three.js, CSS documentation), dest/VERSION.
 set -e
 X=$(cd "$(dirname "$0")/.." && pwd)
-WK_VER=${WK_VER:-2.54.3-1}
-WK_SHA=${WK_SHA:-3ca89124d8e48ef93512beeffa44ff3eeea774c7cfcc5d856c2d43f6bcd3a042}
+WK_VER=${WK_VER:-2.54.6-1}
+WK_SHA=${WK_SHA:-b21bca9af6efad166def88cf84898bf84ec0e84e4a22c59d383cbb93951fb42c}
 WK_URL=https://archive.archlinux.org/packages/w/webkit2gtk-4.1/webkit2gtk-4.1-$WK_VER-x86_64.pkg.tar.zst
 DEST=${1:-$X/tools/launcher/target/webinspector}
 DL=${WEBINSPECTOR_DL:-$(dirname "$DEST")/downloads}

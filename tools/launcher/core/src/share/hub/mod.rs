@@ -11,7 +11,7 @@
 //! Background work (downloads, pre-translate runs, the sign-in, setup and toolchain jobs) runs in the server, so it
 //! goes on when the page is closed; the page polls `GET /api/hub/...` for its state. The automatic upkeep (pre-translate
 //! updates, the restart of a stalled first boot, the update check) runs while the hub is in use: a page of it asked for
-//! something in the last 10 minutes.
+//! something in the last 10 minutes. A pool phone whose holder is gone goes back to its pool with no page open too.
 pub mod account;
 pub mod aot;
 
@@ -107,9 +107,10 @@ impl Hub {
         now_s().saturating_sub(self.seen.load(Ordering::Relaxed)) < 600
     }
 
-    /// The upkeep, every second (hub/mod.rs doc): pre-translate, the first-boot restart, the update check
+    /// The upkeep, every second (hub/mod.rs doc): leases, pre-translate, the first-boot restart, the update check
     pub fn tick(&self, srv: &Server) {
-        // a device started from the hub is held by it (crate::queue): its lease runs on while its screen is watched
+        // every 30 s, a page open or not: a device started from the hub is held by it (crate::queue), its lease runs on
+        // while its screen is watched; a pool phone whose holder is gone goes back to its pool
         {
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let now = now_s();
@@ -120,6 +121,7 @@ impl Hub {
                         let _ = crate::queue::watched(&i.dir);
                     }
                 }
+                crate::pool::reap_ended();
             }
         }
         let in_use = self.in_use();
@@ -439,8 +441,8 @@ fn route(srv: &Arc<Server>, req: &mut Req, g: &Grant, seg: &[&str]) -> Answer {
                     std::thread::spawn(move || {
                         let r = match crate::update::install(&rel, &target, done) {
                             Ok(p) => {
-                                // devices left running across the update need a restart (#296)
-                                if let Some(n) = crate::update::restart_note() {
+                                // devices left running across the update need a restart (#296), new ones an image
+                                for n in [crate::update::restart_note(), crate::update::image_note(&p)].into_iter().flatten() {
                                     say(&msgs, format!("Update {}: {n}", rel.tag));
                                 }
                                 Upd::Ready(rel, p)
@@ -470,6 +472,16 @@ fn route(srv: &Arc<Server>, req: &mut Req, g: &Grant, seg: &[&str]) -> Answer {
         ("POST", ["runtimes", "check"]) => {
             refresh_catalogue(hub, true);
             ok(json!({"checking": true}))
+        }
+        // a firmware for retail devices: downloaded and prepared in the background (crate::retail::fetch_bg)
+        ("POST", ["runtimes", "fetch"]) if crate::retail::firmware(body(req)["build"].as_str().unwrap_or("")).is_some_and(|f| f.id() == body(req)["build"].as_str().unwrap_or("")) => {
+            let fw = crate::retail::firmware(body(req)["build"].as_str().unwrap_or("")).unwrap();
+            // refused at once (no room, no retail build), not after the page was told it started
+            if let Err(e) = crate::retail::can_fetch(fw) {
+                return err(507, format!("{e:#}"));
+            }
+            crate::retail::fetch_bg(fw);
+            ok(json!({"fetching": fw.id()}))
         }
         ("POST", ["runtimes", what @ ("fetch" | "cancel" | "discard")]) => {
             let b = body(req);
@@ -636,12 +648,34 @@ fn route(srv: &Arc<Server>, req: &mut Req, g: &Grant, seg: &[&str]) -> Answer {
                     };
                     json!({"name": name, "id": id, "platform": mp, "platform_name": sim::platform_name(mp), "runtimes": runtimes, "download": download})
                 })
+                .chain(crate::retail::offered().map(|f| {
+                    // a retail model: Apple's firmware for it (crate::retail), one "runtime" a firmware; experimental, and
+                    // what it costs, said before the download (`note`), and why the last one failed (`error`)
+                    let fetch = crate::retail::fetching(f).map(|phase| {
+                        let pct = (phase == "downloading").then(|| crate::host::dir_size(&f.download_dir()) as f64 * 100.0 / f.download_bytes().max(1) as f64);
+                        json!({"phase": phase, "pct": pct.map(|p| p.min(100.0))})
+                    });
+                    json!({"name": format!("{} (retail)", f.model), "id": f.model_id, "platform": "ios", "platform_name": format!("{} firmware", f.system), "retail": true,
+                           "runtimes": [{"root": f.id(), "build": f.build, "label": format!("{} · {}", f.os(), f.build), "present": f.ready(), "fits": true, "preferred": true}],
+                           "download": if f.ready() { Value::Null } else { json!({"build": f.id(), "label": format!("{} firmware", f.os()), "fetch": fetch, "note": f.notice(), "error": crate::retail::fetch_error(f)}) }})
+                }))
                 .collect();
             ok(json!(models))
         }
         ("POST", ["devices"]) => {
             let b = body(req);
             let (model, name, root) = (b["model"].as_str().unwrap_or(""), b["name"].as_str().unwrap_or(""), b["runtime"].as_str().unwrap_or(""));
+            // a retail device: of the firmware picked
+            if let Some(fw) = model.ends_with("(retail)").then(|| crate::retail::firmware(root)).flatten() {
+                return match crate::retail::create(fw, Some(name.trim()).filter(|n| !n.is_empty())) {
+                    Ok(dir) => {
+                        let i = instance::load(&dir);
+                        srv.forget_phones();
+                        ok(json!({"id": i.id, "name": i.name}))
+                    }
+                    Err(e) => err(500, format!("Couldn't add it: {e:#}")),
+                };
+            }
             if !sim::models().iter().any(|m| m.0 == model) {
                 return err(400, "unknown model");
             }

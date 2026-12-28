@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 /// Knobs that never change translated code (keep in step with host.cpp kRuntimeOnly)
 #[rustfmt::skip]
 pub const RUNTIME_ONLY: &[&str] = &[
-    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT", "JITCACHE",
-    "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG", "UNMAPLOG", "CHECKLOG", "ICLOG",
-    "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME", "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE",
+    "CODECACHE_MB", "CODECACHE_OVERFLOW_MB", "INTERP", "BACKGROUND", "STATS", "GBT", "PROFILE", "PERFMAP", "THP", "AOT_HUGE", "AOT",
+    "JITCACHE", "JITCACHE_AUTOSAVE", "AOT_AUTOSAVE", "TRACE", "DEBUG", "MEMLOG", "RSS", "FAULTLOG", "MADVLOG", "UNMAPLOG", "CHECKLOG",
+    "ICLOG", "MSG_STATS", "SVC_TIME", "THUNK_HIST", "GUEST_CORE", "SLIM_PARK", "VMANAME", "FILETRIM", "FILETRIM_LOG", "GHEAP_SCAVENGE",
     "GHEAP_RELEASE", "ABORT_MSG", "ABORT_STRINGS", "ABORT_TSD", "COUNT",
     "SYSCALL_LOG",
 ];
 /// Set by the boot or the translator itself: never from the file
-const RESERVED: &[&str] = &["EXE", "LOG", "DEVICE_CONF", "PENV_FILE"];
+const RESERVED: &[&str] = &["EXE", "LOG", "DEVICE_CONF", "PENV_FILE", "CLOCK"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Setting {

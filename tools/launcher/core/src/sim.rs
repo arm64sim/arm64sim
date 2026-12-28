@@ -319,6 +319,18 @@ pub fn user_systemd() -> bool {
     *OK.get_or_init(|| Command::new("systemctl").args(["--user", "show-environment"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
 }
 
+/// x86sim in a systemd scope of its own (`unit`: its name), so that it goes on when the service that started it ends
+/// (the hub's); where there is no user manager, as it is. systemd-run execs it: the pid spawned is its pid.
+pub fn own_scope(unit: Option<&str>) -> Command {
+    let bin = crate::aot::bin();
+    if !user_systemd() {
+        return Command::new(bin);
+    }
+    let mut c = Command::new("systemd-run");
+    c.args(["--user", "--quiet", "--scope"]).args(unit.map(|u| format!("--unit={u}"))).arg("--").arg(bin);
+    c
+}
+
 /// Stop and start again, keeping the phone's GPU helper.
 pub fn restart(device: &Path) -> Result<u32> {
     let inst = crate::instance::load(device);

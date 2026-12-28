@@ -32,7 +32,20 @@ fn put(data: &Path, staging_tag: &str, line: &str) -> std::io::Result<()> {
     }
     let r = std::fs::rename(&staging, &q);
     unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    if r.is_ok() {
+        wake(&q);
+    }
     r
+}
+
+/// A retail device's openurl waits for a byte in the FIFO <queue>.wake (a real iOS has no inotify for it to watch the
+/// queue with: host/openurl); a simulator's has none. Not waited for: no reader is no wake.
+fn wake(q: &Path) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut w) = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(format!("{}.wake", q.display())) {
+        let _ = w.write_all(b"1");
+    }
 }
 
 /// Opens a URL as `simctl openurl` does ("app <bundle id>": an app, also one the home screen doesn't show)
@@ -130,7 +143,11 @@ pub fn request(data: &Path, cmd: &str, kw: &Value, timeout: Duration) -> std::io
 /// The environment of an app whose os_log goes to <data>/var/log/oslog.<executable>.<pid>.log: libsimshim's os_log
 /// formatter (host/simshim/diag/oslogdiag.m) turns on for X86SIM_OSLOG, without logd or diagnosticd
 pub fn oslog_env(data: &Path) -> serde_json::Map<String, Value> {
-    let dir = format!("{}{}", crate::rundir::DARLING_VIEW, data.join("var/log").display());
+    oslog_env_in(&format!("{}{}", crate::rundir::DARLING_VIEW, data.join("var/log").display()))
+}
+
+/// [`oslog_env`] with the folder as the device sees it
+pub fn oslog_env_in(dir: &str) -> serde_json::Map<String, Value> {
     [("X86SIM_OSLOG".to_string(), Value::from("all")), ("X86SIM_OSLOG_DIR".to_string(), Value::from(dir))].into_iter().collect()
 }
 

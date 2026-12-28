@@ -1,5 +1,9 @@
 # Metal stand-in for the iOS simulator (Linux, Vulkan)
 
+> **Retail devices & macOS:** retail devices share the same `external/metal2vulkan` crate and `x86sim gpu` device
+> selection, driven through `reims-vgpu` (`gpu-host` + guest `reims-graphics.bundle`) instead of `metalhostd`/`mtlvk`.
+> See [RETAIL.md](reference/RETAIL.md#gpu) for the retail GPU path and Dozen notes.
+
 Status: the five stages of the original plan work (handshake/device, buffers + textures over shared memory, blit and clear
 passes, command buffers with handlers, shared events; compute: metallibs and runtime-compiled source,
 function constants, compute pipelines, compute encoders, samplers, threadgroup memory, real GPU addresses;
@@ -61,8 +65,10 @@ Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfac
   command buffer. `MTLVK_MIRROR_ALL=1` does that for every client (for an app that reaches buffers some other way,
   e.g. addresses it wrote into a buffer itself without `useResource:`); `MTLVK_NO_IMPORT=1` mirrors every buffer
   (the path of a device that imports nothing, such as Dozen, on any GPU: `mtlvk selftest-compute` tests it this
-  way). Textures live in mtlvk; replaceRegion/getBytes of Private textures go through a staging
-  blit.
+  way). After a mirror's first copy, only the words the guest's CPU changed since go to the GPU, and only those the
+  GPU changed come back: a command buffer committed while an earlier one's writes are still in the GPU's copy leaves
+  them there (#733: Core Image writes a 4:2:0 surface's planes in two command buffers). Textures live in mtlvk;
+  replaceRegion/getBytes of Private textures go through a staging blit.
 - **Protocol**: `host/metalhostd/vkmtl_proto.h` (mirrored by `linux/mtlvk/src/proto.rs`): 16-byte header, requests with
   seq get replies, `CB_COMMIT` carries a list of commands (copies, fill, mipmaps, render pass, signal/wait, compute
   encoder BEGIN/state/dispatch/END), `EV_CB_DONE` comes back. Stage 4 added `LIB_NEW`, `FUNC_NEW`, `CPS_NEW`,
@@ -132,9 +138,10 @@ More mtlvk diagnostics (all in mtlvk's environment, i.e. the launcher's; off whe
   buffers; `MTLVK_TIMING=2` adds a line per command buffer (its stages on the GPU clock, its mirror copies).
 - `MTLVK_SKIP_RESOLVE_DRAWS`: skips every draw of passes with a resolve texture; `MTLVK_SKIP_FRAG=a,b` skips, in those
   passes, the draws whose fragment function is named (exactly) in the list.
-- `MTLVK_MIRROR_CHANGED=0`: a mirror is copied back whole after a command buffer, not only the chunks the GPU changed.
-- `MTLVK_MIRROR_THREADS=<n>` (default 4): a mirror of 2 MB or more is copied back on this many threads (a full iPhone
-  screen, 12.7 MB: 3.5 -> 1.9 ms a frame on Dozen); 1 copies on the completion thread alone.
+- `MTLVK_MIRROR_CHANGED=0`: a mirror is copied whole to the GPU before a command buffer and back after it, not only the
+  words the CPU or the GPU changed.
+- `MTLVK_MIRROR_THREADS=<n>` (default 4): a mirror of 2 MB or more is looked through on this many threads for what the
+  CPU changed, before a command buffer. The copy back is made on the completion thread alone.
 - `MTLVK_OCCLUSION_HACK` (test, visionOS): pipelines whose fragment function is none, `fsOcclusion` or
   `fragmentShaderClearAll` write no colour (RealityKit's fsOcclusion writes only a sample mask; Vulkan leaves the
   attachment undefined, NVIDIA showed black).
@@ -159,8 +166,8 @@ environment of the boot that starts it (`MTLVK_LOG=1 x86sim aot --device PHONE s
 running for other phones on that GPU keeps the environment it started with.
 In the guest (libsimshim): every render or compute pipeline `MTLSimDevice` refuses is logged with its functions and the
 compiler's message (the first 30 per process, on the app's stderr: `x86sim launch --console`, `x86sim logs`;
-`X86SIM_METAL_ERRLOG=0` off); `X86SIM_METAL_RETARGET=0|log` and `X86SIM_METAL_FBFETCH=0` switch the device-build
-workarounds (WORKAROUNDS.md); `X86SIM_METAL_LIMITS=gpu` and `X86SIM_METAL_MAX_BUFFER_MB`, `_WORKING_SET_MB`,
+`X86SIM_METAL_ERRLOG=0` off); `X86SIM_METAL_RETARGET=0|log`, `X86SIM_METAL_FBFETCH=0` and `X86SIM_METAL_APPLE3=0|1`
+(the GPU family) switch the device-build workarounds (WORKAROUNDS.md); `X86SIM_METAL_LIMITS=gpu` and `X86SIM_METAL_MAX_BUFFER_MB`, `_WORKING_SET_MB`,
 `_MAX_THREADS`, `_THREADS_XYZ`, `_TG_MEMORY_KB` (all unset by default) give apps other device limits than MTLSimDriver's
 fixed ones (see "Device limits" below). These are read at boot (the environment or x86sim.env) and reach every process
 of the phone through sim.env, MTLCompilerService included.
@@ -224,9 +231,15 @@ and the one a running device renders on.
   environment, unless already set. Honeykrisp (Apple M-series GPUs on Asahi Linux) reports
   `vertexPipelineStoresAndAtomics` only with `hk_enable_vertex_pipeline_stores_atomics=true`; without it the GPU is
   below the floor and phones draw on lavapipe.
+- **Devices that start together** (a phone and its watch, a pool, several `x86sim start` at once) share one mtlvk too.
+  A start that finds none running takes the first device the host limits let through before it that is still starting
+  and has the same GPU setting (the claims, [LIMITS.md](LIMITS.md)); its boot waits for that device's mtlvk
+  (`A64_MTLVK_WAIT=<that device's state dir>`), at most 30 s and no longer than that device's boot runs, then brings up
+  its own. A start with `X86SIM_LIMITS=0` has no claim, so it neither waits nor is waited for.
 - **Lifetime**: an mtlvk's users are the other devices whose darlingservers or booting `x86sim-boot` processes name
-  its resolved socket path in their environment, and the boot of the state dir it belongs to (a device starts its
-  helper before its container, so no darlingserver names the socket yet); each device counts once, by its prefix. It
+  its resolved socket path in their environment, the boot of the state dir it belongs to (a device starts its
+  helper before its container, so no darlingserver names the socket yet) and the boots that wait for that one's, until
+  their own containers run; each device counts once, by its prefix. It
   is stopped only when none is left, by whichever device's stop comes last: a device's stop (`x86sim stop`, `x86sim
   ctl boot --stop`, the hub, MCP, the pool) ends the helpers of its own state dir and the one it shared, which belongs
   to the device that started it (`boot::mtlvk::stop_all`; the boot records a shared helper's socket as
@@ -236,21 +249,36 @@ and the one a running device renders on.
   device starts no mtlvk.
 - **lavapipe for `cpu`**: x86Sim comes with its own lavapipe, so `cpu` is a choice on every computer: one with no GPU,
   one with no Vulkan driver or loader installed, or one whose user wants a device off the GPU. `build/lavapipe.sh`
-  builds it from Mesa's pinned source release (26.2.5, sha256 checked) with only llvmpipe and lavapipe, no window
-  system, and Ubuntu 24.04's LLVM 20 linked in statically: `libvulkan_lvp.so` (about 75 MB, 18 MB compressed) needs
-  only libc, libm, zlib, zstd and libdrm, and a copy of `libdrm.so.2` and of the Vulkan loader (`libvulkan.so.1`) sit
-  beside it. One source change: lavapipe offers `VK_KHR_swapchain` only when a window system is built in, and the
-  runtime's floor asks for the extension, so the script turns it on for Mesa's headless surfaces. The result is in
-  `linux/mtlvk/target/lavapipe` (`make lavapipe` in a checkout, which needs an LLVM with static libraries; an
-  AppImage's payload has it at the same path), where mtlvk looks beside its own binary.
+  builds it from Mesa's pinned source release (26.2.8, sha256 checked) with only llvmpipe and lavapipe, no window
+  system, and LLVM 23 from apt.llvm.org linked in statically: `libvulkan_lvp.so` (about 77 MB, 18 MB compressed)
+  needs only libc, libm, zlib, zstd, libudev and libdrm, and a copy of `libdrm.so.2` and of the Vulkan loader
+  (`libvulkan.so.1`) sit beside it. One source change: lavapipe offers `VK_KHR_swapchain` only when a window system
+  is built in, and the runtime's floor asks for the extension, so the script turns it on for Mesa's headless
+  surfaces. The result is in `linux/mtlvk/target/lavapipe` (`make lavapipe` in a checkout, which needs an LLVM
+  with static libraries; an AppImage's payload has it at the same path), where mtlvk looks beside its own binary.
   Which lavapipe `cpu` uses (`gpus.rs` `lavapipe_icd`): `MTLVK_LAVAPIPE_ICD=<lvp_icd.json>`, else
-  `~/.local/share/x86sim/lavapipe/lvp_icd.json` (a user's own), else the distribution's when one is installed (the
-  loader finds it itself; adding ours would list the CPU twice), else ours, added to the loader's search with
-  `VK_ADD_DRIVER_FILES`. It is added only for `--list-gpus` and for `cpu`: `auto` and a named GPU never load it. On a
+  `~/.local/share/x86sim/lavapipe/lvp_icd.json` (a user's own), else ours, added to the loader's search with
+  `VK_ADD_DRIVER_FILES`, else the distribution's, which the loader finds itself. It is added only for `--list-gpus`
+  and for `cpu`: `auto` and a named GPU do not load it, except that when the distribution has a lavapipe too, ours
+  takes its place for every choice (`prefer_own_lavapipe`): its manifest is `x86sim_lvp_icd.json`, so
+  `VK_LOADER_DRIVERS_DISABLE=lvp_icd*` leaves the distribution's out and the CPU is listed once (loaders before 1.3.234
+  ignore that and list it twice). The distribution's may be built with LLVM 20 (Ubuntu 24.04's is), which compiles
+  some half-float shaders wrong: SwiftUI's path fills drew nothing in one winding direction (x86sim#905,
+  llvm/llvm-project#152913, fixed in LLVM 21.1). Ours is built with a newer LLVM, `build/lavapipe.sh` refuses LLVM 20
+  and older, and `build/lavapipe-check.c` runs that shader on every build before it is kept. On a
   computer without a Vulkan loader, mtlvk first loads the copy beside our lavapipe, so the runtime's own
   `dlopen("libvulkan.so.1")` finds it loaded. Checked in a container with no Vulkan and no DRM libraries
   (`mtlvk --list-gpus` lists llvmpipe as usable) and with an iPhone 17 Pro booted on it to its home screen and
   Settings.
+- **vrooom, a second CPU driver**: `x86sim gpu [PHONE] set vrooom` renders on
+  [Google's vrooom](https://github.com/google/vrooom) (Rust, shaders compiled by Cranelift) instead of lavapipe. It is
+  newer and less tested, so neither `auto` nor `cpu` ever takes it; the setting stores its id like a GPU's.
+  `build/vrooom.sh` (`make vrooom`; an AppImage's payload has it) builds a pinned commit of
+  [our fork](https://github.com/x86sim/vrooom), which holds what iOS's shaders need to run fast, without its window
+  systems: one 16 MB library that needs libc, libm and libgcc_s, and no LLVM to build, in
+  `linux/mtlvk/target/vrooom`. mtlvk gives it at most 8 threads (`VROOOM_THREADS` in the environment wins): on a
+  Core Ultra 7 155U 13 threads cost a core more and drew no more frames. There, scrolling Settings for 8 s drew 120-124
+  frames on it and 94-102 on lavapipe, for about 280 and 257 ms of CPU time a frame.
 
 ## How buffers reach the GPU
 
@@ -529,6 +557,18 @@ unimplemented.
   no Core Image context without a Metal device, see the top of this file), which is why mksimdevice always gives
   iconservicesagent Metal.
 
+### Draws nobody sees
+
+An app's screen is a stack of full-screen views, and CoreAnimation paints each of them: a dragged Settings list starts
+with six full-screen fills on top of each other, and five more that cover the last. Apple's GPUs shade no hidden opaque
+fragment; other GPUs paint them all, a quarter of that frame's GPU time on an Intel laptop (every painted pixel costs it
+the same, whatever the shader, format or layout: 25 a nanosecond at 1.95 GHz). mtlvk leaves them out: before it encodes a
+render pass it looks for the draws that a later one paints over opaquely and as wide as the target (`linux/mtlvk/src/hidden.rs`).
+metal2vulkan tells which pipelines can (`RenderPipelineDescriptor::opaque_shape`), from the functions' code and without
+looking at a name: the position is a matrix times a vertex attribute, the fragment function returns its colour and does
+nothing else. Every draw stays where a pass has depth, several attachments or samples, where one of its functions
+writes memory, where the GPU may have written the vertices, and below a draw that may read the target.
+
 ## Robustness (mtlvk missing or dying)
 
 - At boot: the boot runs in software if mtlvk doesn't start. If metalhostd starts without mtlvk, it stays in
@@ -577,7 +617,11 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   `x86sim limits` (`usage.gpu_helpers`), which refuses a boot while a class has less than 5% free.
 - **Memory**: blocks. A guest memfd mapping is one `import_host_memory` block; mtlvk's own buffers (mirrors, copies,
   staging) are Shared blocks. The VRAM proxy of a large IOSurface render target is filled from the surface's buffer
-  once and copied back straight into it (`copy_from_texture_to_buffer`) after each command buffer that wrote it.
+  once and copied back straight into it (`copy_from_texture_to_buffer`) after each command buffer that wrote it. On Dozen
+  with an integrated GPU the copy back is the runtime's own kernel (`copy_texels_to_buffer`): Intel's Direct3D 12 driver
+  takes 1.8 ms of GPU time for an iPhone's screen by the copy command and 0.4 ms by the kernel (Core Ultra 7 155U, about
+  1.6 GHz). A discrete GPU keeps the copy command: with the kernel, command buffers that copy the screen back completed
+  about 400 ms apart there (GeForce RTX 5070 Ti Laptop, WSL 2).
 - **Old runtime knobs gone**: `MTLVK_RAYTRACING` (the runtime enables no ray tracing), `METAL2VULKAN_QUEUES` (one
   VkQueue), `MTLVK_MEMO_MB` (the runtime keeps 1,024 compiled contents), `MTLVK_TRIM_IDLE` (no spare command or
   descriptor pools to trim; NVIDIA's command memory stayed at 21 MB through a boot and nine apps).

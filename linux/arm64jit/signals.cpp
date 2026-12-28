@@ -28,7 +28,7 @@ namespace a64 {
 namespace {
 struct GuestAction { std::atomic<u64> handler{0}; std::atomic<uint32_t> mask{0}; std::atomic<int> flags{0}; };
 GuestAction g_act[32];
-constexpr int kSA_ONSTACK = 0x1, kSA_SIGINFO = 0x40, kSA_RESETHAND = 0x4, kSA_NODEFER = 0x10;  // Darwin values
+constexpr int kSA_ONSTACK = 0x1, kSA_RESTART = 0x2, kSA_SIGINFO = 0x40, kSA_RESETHAND = 0x4, kSA_NODEFER = 0x10;  // Darwin values
 constexpr int kSIG_BLOCK = 1, kSIG_SETMASK = 3;
 constexpr int kSS_ONSTACK = 1, kSS_DISABLE = 4;
 constexpr u64 kMINSIGSTKSZ = 32768;
@@ -56,8 +56,51 @@ void fill_siginfo(GuestThread &t, int sig, int code, u64 addr) {
     memcpy(si + 24, &addr, 8);
 }
 
+// A recorded signal waits for the thread to come back to translated code, and a native call can keep it for good: one that
+// came just before the call slept is not seen there, and for SA_RESTART Linux makes the call again by itself. So a timer's
+// signal (kKickSig, a handler of ours without SA_RESTART) interrupts the thread again and again until the guest's handler
+// ran. Most calls return EINTR then, and those XNU restarts for SA_RESTART are made again (restart_kicked_call). Some of
+// Darling's libraries go on waiting by themselves (mach_msg, a mutex): there the guest's handler runs in place, as Darling
+// runs an application's: the signal is raised again, for Darling to end what the thread has under way in darlingserver,
+// and native_handler runs it. Only outside ELF code, which may hold a lock of the translator or of glibc (see the
+// suspension below).
+constexpr int kKickSig = 63, kKicksBeforeInPlace = 3;
+void set_kick(GuestThread &t, long ns) {  // plain system calls: glibc's may allocate
+    itimerspec its{};
+    its.it_value.tv_nsec = ns;
+    syscall(SYS_timer_settime, t.kick_timer, 0, &its, nullptr);
+}
+void arm_kick(GuestThread &t) {
+    if (t.kick_armed || t.no_kick) return;
+    const int pid = (int)syscall(SYS_getpid);
+    if (t.kick_pid != pid) {
+        sigevent sev{};
+        sev.sigev_notify = SIGEV_THREAD_ID;
+        sev.sigev_signo = kKickSig;
+        sev._sigev_un._tid = (int)syscall(SYS_gettid);
+        if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &t.kick_timer) != 0) return;
+        t.kick_pid = pid;
+    }
+    t.kick_tries = t.kicks_in_native = 0;
+    t.kicked.pc = 0;
+    t.kick_armed = true;
+    set_kick(t, 1000000);
+}
+// Before a guest handler runs: a kick must not end a call of its own. One already on its way arrives in this system call.
+void disarm_kick(GuestThread &t) {
+    if (!t.kick_armed) return;
+    if (t.kick_pid == (int)syscall(SYS_getpid)) set_kick(t, 0);  // not in a fork child: the number may be another timer's there
+    t.kick_armed = false;
+}
+void deliver_in_place(GuestThread &t, int sig);
+
 void native_handler(int sig, void *info, void *) {
     GuestThread *t = GuestThread::current();
+    if (t && sig == t->sig_in_place) {
+        t->sig_in_place = 0;
+        deliver_in_place(*t, sig);
+        return;
+    }
     if (!t || !t->jit || sig <= 0 || sig >= 32) {
         static const char m[] = "arm64host: signal on a thread without guest code: dropped\n";
         if (write(2, m, sizeof m - 1) < 0) {}
@@ -73,6 +116,7 @@ void native_handler(int sig, void *info, void *) {
     t->sig_sync[sig].valid = false;
     t->sig_pending.fetch_or(1u << sig);
     t->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+    arm_kick(*t);
 }
 }  // namespace
 
@@ -149,23 +193,57 @@ void h_sigaltstack(GuestThread &t, u32) {
 // and is what it reads back. (XNU's trap signals are not held off by the mask either: a fault still ends the process.)
 constexpr uint32_t kFaultBits = (1u << (kDSIGBUS - 1)) | (1u << (kDSIGSEGV - 1));
 constexpr int kSIG_UNBLOCK = 2;
-void h_sigmask(GuestThread &t, u32 i) {
-    const int how = (int)t.x(0);
-    const auto *set = (const uint32_t *)t.x(1);
-    auto *oset = (uint32_t *)t.x(2);
+// The signals whose handler runs (in_handler) are blocked too, until the guest unblocks them.
+static int guest_sigmask(GuestThread &t, int how, const uint32_t *set, uint32_t *oset, const void *native) {
     uint32_t in = set ? *set : 0;
+    const uint32_t running = t.in_handler >> 1;
     const uint32_t had = t.blocked_faults;
     uint32_t now = had;
     if (set) {
         if (how == kSIG_BLOCK) now |= in & kFaultBits;
         else if (how == kSIG_UNBLOCK) now &= ~in;
         else if (how == kSIG_SETMASK) now = in & kFaultBits;
-        in &= ~kFaultBits;
     }
-    const int r = ((int (*)(int, const uint32_t *, uint32_t *))g_thunks[i].native)(how, set ? &in : nullptr, oset);
-    if (r == 0 && oset) *oset = (*oset & ~kFaultBits) | had;
-    if (r == 0 && set) t.blocked_faults = now & kFaultBits;
-    t.set_x(0, (u32)r);
+    const uint32_t open = !set ? 0 : how == kSIG_UNBLOCK ? in : how == kSIG_SETMASK ? ~in : 0;
+    in &= ~kFaultBits;
+    const int r = ((int (*)(int, const uint32_t *, uint32_t *))native)(how, set ? &in : nullptr, oset);
+    if (r == 0 && oset) *oset = (*oset & ~kFaultBits) | had | running;
+    if (r == 0 && set) t.blocked_faults = now & kFaultBits, t.in_handler &= ~(open << 1);
+    return r;
+}
+void h_sigmask(GuestThread &t, u32 i) {
+    t.set_x(0, (u32)guest_sigmask(t, (int)t.x(0), (const uint32_t *)t.x(1), (uint32_t *)t.x(2), g_thunks[i].native));
+}
+
+// Darling's posix_spawn reads the child's error from a pipe once: ended by a signal, that read makes a failed spawn a
+// success. It comes back by itself, and recorded signals wait for that.
+void h_posix_spawn(GuestThread &t, u32 i) {
+    disarm_kick(t);
+    t.no_kick = true;
+    h_generic(t, i);
+    t.no_kick = false;
+}
+
+// The setjmp family's part that is not guest code (emit_guest_code: the jmp_buf's layout).
+static const void *native_sigmask() { static const void *f = dsym("pthread_sigmask"); return f; }
+void h_setjmp(GuestThread &t, u32) {
+    auto *b = (uint32_t *)(t.x(0) + 104);
+    b[1] = t.x(1) && guest_sigmask(t, kSIG_BLOCK, nullptr, b, native_sigmask()) == 0;
+    t.set_x(0, 0);
+}
+// A handler runs as a nested call() of deliver_one. A jump out of it (a target outside the handler's stack) ends that
+// call; deliver_one then starts longjmp again (x2: its address) in the interrupted context, where the next handler out,
+// if any, is looked at the same way. Not with native code in between (its frames can't be skipped): the jump is made
+// inside the nested call.
+void h_longjmp(GuestThread &t, u32) {
+    const u64 buf = t.x(0), sp = *(const u64 *)(buf + 96);
+    const auto *b = (const uint32_t *)(buf + 104);
+    if (b[1]) guest_sigmask(t, kSIG_SETMASK, b, nullptr, native_sigmask());
+    const auto *f = t.sig_frame;
+    if (!f || t.depth != f->depth || (sp >= f->lo && sp <= f->sp)) return;
+    t.jump = {t.x(2), buf, t.x(1), b[1] != 0};
+    *t.done = true;
+    t.jit->HaltExecution();
 }
 // Also for threads: mldr starts a Darling thread with its creator's Linux mask, and a creator with every signal blocked
 // (Darling's helper threads, a thread inside a handler) passed SIGSEGV blocked on to GCD workers; and libpthread's thread
@@ -229,7 +307,16 @@ static bool deliver_one(GuestThread &t, int sig) {
     // the handler runs as a nested call below the frame
     j.SetSP(sp);
     u64 args[3] = {(u64)sig, (u64)si, (u64)uc};
+    GuestThread::SigFrame frame{sp, to_alt || was_on ? t.alt_sp : 0, t.depth + 1, t.sig_frame};
+    t.sig_frame = &frame;
     t.call(h, args, (flags & kSA_SIGINFO) ? 3 : 1);
+    t.sig_frame = frame.outer;
+    if (t.jump.pc) {  // h_longjmp: the mask is what it left
+        regs[0] = t.jump.buf; regs[1] = t.jump.val;
+        j.SetRegisters(regs); j.SetSP(cur); j.SetPC(t.jump.pc);
+        t.jump.pc = 0;
+        return true;
+    }
     t.in_handler = old_in;
     if (dsigmask) dsigmask(kSIG_SETMASK, &uc->uc_sigmask, nullptr);
     const bool changed = memcmp(&before, mc, offsetof(ArmMcontext, v)) != 0;
@@ -242,8 +329,27 @@ static bool deliver_one(GuestThread &t, int sig) {
     return changed;
 }
 
+// XNU makes a call that a signal ended again if every handler has SA_RESTART, except those that wait for an event or a
+// time, and close (Linux has closed the file by then). The thread is still right behind the call (at the svc, or returned
+// from its stub); its handlers run at the svc.
+static void restart_kicked_call(GuestThread &t) {
+    const auto k = t.kicked;
+    t.kicked.pc = 0;
+    if (!k.pc || (int32_t)t.x(0) != -1 || *g_darwin->error() != EINTR) return;
+    if (const u64 pc = t.jit->GetPC(); pc != k.pc + 4 && pc != t.x(30)) return;
+    for (uint32_t p = t.sig_pending.load(); p; p &= p - 1)
+        if (!(g_act[__builtin_ctz(p)].flags.load() & kSA_RESTART)) return;
+    static const char *const never[] = {"select", "poll", "kevent", "sigsuspend", "semwait", "nanosleep", "sem_wait", "ulock_wait",
+                                        "sigwait", "aio_suspend", "msgrcv", "msgsnd", "semop", "connect", "usleep", "close"};
+    for (const char *n : never) if (g_thunks[k.thunk].name.find(n) != std::string::npos) return;
+    t.set_x(0, k.x0); t.set_x(1, k.x1);
+    t.jit->SetPC(k.pc);
+}
+
 // Called by GuestThread::call() when Run() returned with signals pending; the guest state is at a block boundary.
 void deliver_signals(GuestThread &t) {
+    disarm_kick(t);
+    restart_kicked_call(t);
     while (uint32_t pend = t.sig_pending.load()) {
         int sig = __builtin_ctz(pend);
         t.sig_pending.fetch_and(~(1u << sig));
@@ -267,7 +373,7 @@ bool guest_sync_signal(GuestThread &t, int sig, int code, u64 addr, u64 pc, u64 
 
 extern "C" void a64_call_on_stack(void (*fn)(void *), void *arg, void *stack_top);  // callconv.S
 namespace {
-struct FaultCall { GuestThread *t; int sig; bool changed, switched; unsigned long mask; };
+struct FaultCall { GuestThread *t; int sig; bool changed, switched; unsigned long mask; bool jumped; unsigned long jump_mask; };
 // rt_sigprocmask without glibc's filtering (its sigprocmask leaves its own internal signals alone)
 void raw_mask(int how, const unsigned long *set, unsigned long *old) { syscall(SYS_rt_sigprocmask, how, set, old, sizeof(unsigned long)); }
 void fault_call(void *p) {
@@ -285,7 +391,9 @@ void fault_call(void *p) {
     off.ss_flags = SS_DISABLE;
     const bool alt = f->switched && sigaltstack(nullptr, &old) == 0 && !(old.ss_flags & SS_DISABLE) && sigaltstack(&off, nullptr) == 0;
     if (f->switched) raw_mask(SIG_SETMASK, &f->mask, nullptr);
+    f->t->jump.mask = false;
     f->changed = deliver_one(*f->t, f->sig);
+    if ((f->jumped = f->t->jump.mask)) raw_mask(SIG_SETMASK, nullptr, &f->jump_mask);
     if (f->switched) {
         const unsigned long all = ~0ul;
         raw_mask(SIG_SETMASK, &all, nullptr);
@@ -306,17 +414,23 @@ void fault_backtrace(GuestThread &t) {
     }
 }
 }  // namespace
+static constexpr int kContextRegisters[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                              REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+std::array<u64, 16> context_registers(const void *host_ctx) {
+    std::array<u64, 16> r;
+    for (size_t i = 0; i < r.size(); i++) r[i] = (u64)((const ucontext_t *)host_ctx)->uc_mcontext.gregs[kContextRegisters[i]];
+    return r;
+}
+void set_context_registers(void *host_ctx, const std::array<u64, 16> &regs) {
+    for (size_t i = 0; i < regs.size(); i++) ((ucontext_t *)host_ctx)->uc_mcontext.gregs[kContextRegisters[i]] = (greg_t)regs[i];
+}
 int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_t esr, void *host_ctx, bool in_jit, bool need_alt,
                     int host_sig, int host_code) {
     if (!guest_sig_handled(t, sig)) return 0;
     // a stack overflow: only a handler on the alternate stack can run (XNU kills the process otherwise)
     if (need_alt && (!(g_act[sig].flags.load() & kSA_ONSTACK) || !t.alt_size)) return 0;
     auto *uc = (ucontext_t *)host_ctx;
-    if (in_jit) {
-        const u64 h[4] = {(u64)uc->uc_mcontext.gregs[REG_R12], (u64)uc->uc_mcontext.gregs[REG_R13],
-                          (u64)uc->uc_mcontext.gregs[REG_R14], (u64)uc->uc_mcontext.gregs[REG_RBP]};
-        t.jit->LoadPinnedFromHost(h);
-    }
+    if (in_jit) t.jit->LoadPinnedFromHost(context_registers(uc));
     fill_siginfo(t, sig, code, addr);
     t.sig_sync[sig] = {true, pc, addr, esr};
     // the guest's handler (and the native calls it makes) runs on the interrupted thread's stack below its red zone,
@@ -349,7 +463,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
     const int osig = t.fault_sig;
     const u64 opc = t.fault_pc, oaddr = t.fault_addr;
     t.fault_sig = sig, t.fault_pc = pc, t.fault_addr = addr;
-    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0};
+    FaultCall f{&t, sig, false, !(here < irsp && irsp - here < (1u << 20)), 0, false, 0};
     if (f.switched) {
         // blocked across the switches (fault_call); the guest's handler runs with this handler's mask
         const unsigned long all = ~0ul;
@@ -357,6 +471,7 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
         a64_call_on_stack(fault_call, &f, (void *)((irsp - 256) & ~15ull));
         raw_mask(SIG_SETMASK, &f.mask, nullptr);
     } else fault_call(&f);
+    if (f.jumped) memcpy(&uc->uc_sigmask, &f.jump_mask, sizeof f.jump_mask);  // siglongjmp's mask, not the fault's
     t.fault_sig = osig, t.fault_pc = opc, t.fault_addr = oaddr;
     // rare, and what a crash or a runtime's fault handling (NullReferenceException) went through: one line each
     logf("guest signal %d (code %d) at pc %#lx addr %#lx%s: handler %s%s", sig, code, (unsigned long)pc, (unsigned long)addr,
@@ -364,6 +479,59 @@ int guest_fault_now(GuestThread &t, int sig, int code, u64 addr, u64 pc, uint32_
          f.changed ? where(t.jit->GetPC()).c_str() : "");
     return f.changed ? 2 : 1;
 }
+
+namespace {
+constexpr uint8_t kLinuxSig[32] = {0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 7, 11, 31, 13, 14, 15, 23, 19, 20, 18, 17, 21, 22, 29, 24, 25, 26, 27, 28, 0, 10, 12};
+void kick_handler(int, siginfo_t *, void *ucv) {
+    const int saved_errno = errno;
+    GuestThread *t = GuestThread::current();
+    const uint32_t pend = t ? t->sig_pending.load() : 0;
+    if (pend && t->kick_armed) {
+        const auto *uc = (ucontext_t *)ucv;
+        const int sig = __builtin_ctz(pend), host = kLinuxSig[sig];
+        const bool in_call = t->native && t->in_thunk >= 0 && !in_elf_code((u64)uc->uc_mcontext.gregs[REG_RIP]);
+        if (in_call) t->kicked = {*t->st.pc - 4, t->x(0), t->x(1), t->in_thunk};  // outside ELF code: the result is not in x0 yet
+        // Raised again only where it arrives at once (blocked: Darling's handler of it has yet to return) and only while the
+        // guest handles it: an SA_RESETHAND handler is gone for Darling already, and the default action would end the process.
+        const bool can = in_call && host && !sigismember(&uc->uc_sigmask, host) &&
+                         g_act[sig].handler.load() > 1 && !(g_act[sig].flags.load() & kSA_RESETHAND);
+        if (can && ++t->kicks_in_native > kKicksBeforeInPlace) {
+            t->sig_in_place = sig;
+            t->kick_sp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+            syscall(SYS_tgkill, t->kick_pid, syscall(SYS_gettid), host);
+        }
+        set_kick(*t, 1000000l << std::min(t->kick_tries++ / 8, 6));
+    }
+    errno = saved_errno;
+}
+void install_kick() {
+    struct sigaction sa{};
+    sa.sa_sigaction = kick_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigfillset(&sa.sa_mask);
+    sigaction(kKickSig, &sa, nullptr);
+}
+// In Darling's signal frame, in the native call of a thunk: the guest's state is the svc's, as for a callback (a64_enter_guest).
+void deliver_in_place(GuestThread &t, int sig) {
+    if (!t.native || !(t.sig_pending.load() & (1u << sig))) return;
+    disarm_kick(t);
+    t.sig_pending.fetch_and(~(1u << sig));
+    t.tsd_from_native();
+    t.jump.buf = 0;
+    const u64 here = (u64)__builtin_frame_address(0);
+    FaultCall f{&t, sig, false, !(here < t.kick_sp && t.kick_sp - here < (1u << 20)), 0, false, 0};
+    if (f.switched) {
+        const unsigned long all = ~0ul;
+        raw_mask(SIG_SETMASK, &all, &f.mask);
+        a64_call_on_stack(fault_call, &f, (void *)((t.kick_sp - 256) & ~15ull));
+        raw_mask(SIG_SETMASK, f.jumped ? &f.jump_mask : &f.mask, nullptr);
+    } else fault_call(&f);
+    // a jump out of the handler: the native call's frames can't be skipped, so it is made in here (h_longjmp)
+    if (t.jump.buf) t.call(t.jit->GetPC(), {t.jump.buf, t.jump.val});
+    t.tsd_to_native();
+    if (t.sig_pending.load()) arm_kick(t);
+}
+}  // namespace
 
 // The guest instruction whose access faulted at addr, in the block starting at block_pc: the first load / store whose
 // address (from the Jit state at the fault: the block's register writes before it are there) covers addr. Translated
@@ -576,6 +744,8 @@ void GuestThread::susp_safe_point() {
 
 void susp_thread_init(GuestThread &t) {
     t.tid = (int)syscall(SYS_gettid);
+    static std::once_flag kick;
+    std::call_once(kick, install_kick);
     if (susp_off()) return;
     install_wrapper();  // again per thread: Darling may have re-installed its handler (exec, fork)
     sigevent sev{};
@@ -615,6 +785,7 @@ void susp_thread_fini(GuestThread &t) {
         for (int k = 0; k < kReg; k++) if (g_reg_t[k].load() == &t) { g_reg_port[k].store(0); g_reg_t[k].store(nullptr); break; }
     }
     if (t.susp_timer) { timer_delete((timer_t)t.susp_timer); t.susp_timer = nullptr; }
+    if (t.kick_pid == getpid()) syscall(SYS_timer_delete, t.kick_timer);
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, nullptr, sizeof old);
 }
 

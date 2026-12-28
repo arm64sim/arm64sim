@@ -36,7 +36,14 @@ const XR_HUD: &str = "com.apple.RealityHUD";
 const TV_SYSTEM_UI: &str = "com.apple.TVSystemUIService";
 
 fn is_shell(bundle: &str) -> bool {
-    SHELLS.contains(&bundle) || [TV_HOME, TV_SYSTEM_UI, WATCH_FACE, XR_HOME, XR_HUD].contains(&bundle) || is_wallpaper(bundle)
+    SHELLS.contains(&bundle) || [TV_HOME, TV_SYSTEM_UI, WATCH_FACE, XR_HOME, XR_HUD].contains(&bundle) || is_wallpaper(bundle) || is_widgets(bundle)
+}
+
+/// ChronoKit's widget renderers (WidgetRenderer-Default, -Snapshots: the home screen's and Lock Screen's widgets) draw
+/// in foreground scenes of their own that SpringBoard shows; never the app in front (a retail iPhone's answered as
+/// the front app after an `open URL`)
+fn is_widgets(bundle: &str) -> bool {
+    bundle.starts_with("com.apple.chrono.WidgetRenderer")
 }
 
 /// A wallpaper's process: iOS 27's home and lock screen poster extensions (com.apple.MercuryPoster, PosterBoard, the
@@ -493,8 +500,10 @@ pub(crate) struct Endpoint {
 }
 
 pub(crate) fn endpoints(inst: &Instance) -> Vec<Endpoint> {
-    let dir = inst.ring.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/tmp"));
-    let pre = format!("x86sim-ax-{}-", if inst.udid.is_empty() { "phone" } else { &inst.udid });
+    // a retail device's are in its root (crate::retail::guest), named without a SIMULATOR_UDID
+    let retail = inst.retail.is_some().then(|| crate::retail::guest::at_root(&inst.dir, crate::retail::guest::AX));
+    let dir = retail.clone().or_else(|| inst.ring.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let pre = format!("x86sim-ax-{}-", if inst.udid.is_empty() || retail.is_some() { "phone" } else { &inst.udid });
     let mut v = Vec::new();
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
@@ -514,12 +523,21 @@ fn forget(sock: &Path) {
 /// connect() that never blocks: a suspended process never accepts, and once its backlog is full a blocking connect
 /// would wait forever (EAGAIN here instead)
 pub(crate) fn connect_nb(sock: &Path) -> std::io::Result<UnixStream> {
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    let b = sock.as_os_str().as_bytes();
     let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // a path longer than a sockaddr takes (a retail device's sockets, reached through its root under /proc) through its
+    // folder's descriptor
+    let (dir, short);
+    let mut b = sock.as_os_str().as_bytes();
     if b.len() >= a.sun_path.len() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket path too long"));
+        let (Some(d), Some(n)) = (sock.parent(), sock.file_name()) else { return Err(std::io::ErrorKind::InvalidInput.into()) };
+        dir = std::fs::File::open(d)?;
+        short = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), n.to_string_lossy());
+        b = short.as_bytes();
+        if b.len() >= a.sun_path.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket path too long"));
+        }
     }
     a.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (d, s) in a.sun_path.iter_mut().zip(b) {
@@ -775,6 +793,9 @@ pub struct SnapOpts {
     /// also read the text of the whole screen from its pixels (OCR) and add what no element says; without it only
     /// large views with no elements inside (Metal, OpenGL, games, a web page's canvas) are read
     pub ocr: bool,
+    /// a look at what is on screen that nobody asked to see (health::at_home): no text read from pixels (OCR may have
+    /// its models to download) and the phone's refs and last snapshot (what `--diff` compares with) left as they are
+    pub probe: bool,
 }
 
 fn layer_of(bundle: &str, window: &str, class: &str, id: &str) -> &'static str {
@@ -1353,6 +1374,10 @@ fn snapshot_once(inst: &Instance, opt: SnapOpts) -> Result<Snapshot> {
     for (i, e) in idx.into_iter().zip(home) {
         snap.elements[i] = e;
     }
+    if opt.probe {
+        snap.ms = t0.elapsed().as_millis() as u64;
+        return Ok(snap);
+    }
     // text in pixels (views with no elements, the whole screen with ocr)
     crate::ocr::augment(inst, &mut snap, pixels, opt.ocr);
     let mut next = st.next.max(1);
@@ -1455,10 +1480,18 @@ pub fn role_is(role: &str, want: &str) -> bool {
 }
 
 /// Text as label matching compares it: composed (NFC: Foundation-backed labels such as the Files app's file names come
-/// decomposed, "e" + U+0301, while typed text is "\u{e9}"), every kind of space a plain one, case kept
+/// decomposed, "e" + U+0301, while typed text is "\u{e9}"), every kind of space a plain one, curly quotes straight (iOS
+/// writes "Don\u{2019}t Allow", a keyboard types "Don't Allow"), case kept
 pub(crate) fn canon(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    s.nfc().map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
+    s.nfc()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201c}' | '\u{201d}' => '"',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 /// canon, case-blind
@@ -1813,13 +1846,13 @@ pub fn touch_at(inst: &Instance, sp: Space, x: f64, y: f64, hold_ms: u64) {
     h.touch("down", nx, ny, None);
     if hold_ms > 200 {
         // a still finger keeps reporting (a digitizer does at its scan rate)
-        let end = Instant::now() + Duration::from_millis(hold_ms);
+        let end = Instant::now() + h.time(Duration::from_millis(hold_ms));
         while Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
+            h.rest(Duration::from_millis(50));
             h.touch("move", nx, ny, None);
         }
     } else {
-        std::thread::sleep(Duration::from_millis(hold_ms));
+        h.rest(Duration::from_millis(hold_ms));
     }
     h.touch("up", nx, ny, None);
 }
@@ -2018,7 +2051,8 @@ pub fn outcome(inst: &Instance, did: String, before: Option<Snapshot>, after: Af
 
 /// `outcome` waiting at most `cap` for a still screen (an app's first screens after a launch take longer)
 pub fn outcome_within(inst: &Instance, did: String, before: Option<Snapshot>, after: After, cap: Duration) -> Outcome {
-    if after == After::None {
+    // (a device without the reader: no snapshot to answer with)
+    if after == After::None || crate::caps::lacks(inst, crate::caps::Cap::Ax).is_some() {
         return Outcome { did, ..Default::default() };
     }
     let t0 = Instant::now();
@@ -2610,7 +2644,7 @@ pub fn key(inst: &Instance, combo: &str, action: KeyAction, after: After) -> Res
         h.key(true, u);
     }
     if let KeyAction::Press { hold_ms } = action {
-        std::thread::sleep(Duration::from_millis(hold_ms));
+        h.rest(Duration::from_millis(hold_ms));
     }
     if action != KeyAction::Down {
         h.key(false, u);
@@ -3104,6 +3138,12 @@ pub fn screenshot(inst: &Instance, div: u32) -> Result<(Vec<u8>, u32, u32)> {
     Ok((png_rgb(&rgb, ow, oh)?, ow as u32, oh as u32))
 }
 
+/// The picture that goes with a snapshot just taken: the newest frame, upright as `snap`'s points are
+pub fn screenshot_of(inst: &Instance, snap: &Snapshot, div: u32) -> Result<(Vec<u8>, u32, u32)> {
+    let (rgb, w, h, _) = upright_frame(inst, snap.rot, div)?;
+    Ok((png_rgb(&rgb, w, h)?, w as u32, h as u32))
+}
+
 /// The frame `f` (from [`newest_frame`]) upright as RGB, scaled down by `div`, of a part of the screen when `r` = [x,
 /// y, width, height] in points (clipped to the screen): (pixels, width, height)
 pub fn screenshot_rgb_of(inst: &Instance, f: &crate::ring::Frame, div: u32, r: Option<[f64; 4]>) -> Result<(Vec<u8>, usize, usize)> {
@@ -3545,6 +3585,9 @@ mod tests {
         // non-Latin: Hangul syllables come decomposed into jamo; Japanese voiced kana
         assert_eq!(find_all_q(&snap("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"), &parse_target("\u{d55c}\u{ae00}"), 0).len(), 1);
         assert_eq!(find_all_q(&snap("\u{30ab}\u{3099}\u{30a4}\u{30c9}"), &parse_target("\u{30ac}\u{30a4}\u{30c9}"), 0).len(), 1);
+        // iOS's curly quotes and a keyboard's
+        assert_eq!(find_all_q(&snap("Don\u{2019}t Allow"), &parse_target("Don't Allow"), 0).len(), 1);
+        assert_eq!(find_all_q(&snap("\u{201c}Photos\u{201d} Would Like to Send You Notifications"), &parse_target("\"Photos\" Would"), 2).len(), 1);
         // accents still matter: "Cafe" is not "Caf\u{e9}" exactly
         assert!(find_all_q(&snap(nfd), &parse_target("Cafe M\u{fc}ller.txt"), 0).is_empty());
     }

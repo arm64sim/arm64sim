@@ -6,6 +6,7 @@ use x86sim_core::ax::{self, After, SnapOpts};
 use x86sim_core::instance;
 mod bgtask;
 mod capture;
+mod clock;
 mod compare;
 mod documents;
 mod gpu;
@@ -50,7 +51,7 @@ pub fn main(args: Vec<String>) -> std::process::ExitCode {
 fn run(mut args: Vec<String>) -> Result<()> {
     // the commands with options of their own (x86sim net ...)
     let first = if matches!(args.first().map(String::as_str), Some("--phone" | "-p")) { 2 } else { 0 };
-    if let Some(sub) = args.get(first).filter(|c| matches!(c.as_str(), "compare" | "net" | "documents" | "capture" | "translator" | "ps" | "gpu" | "motion" | "bgtask")).cloned() {
+    if let Some(sub) = args.get(first).filter(|c| matches!(c.as_str(), "compare" | "net" | "documents" | "capture" | "translator" | "ps" | "gpu" | "motion" | "clock" | "bgtask")).cloned() {
         let phone = (first == 2).then(|| args[1].clone());
         let rest = args.split_off(first + 1);
         let device = || pick(phone.as_deref());
@@ -59,6 +60,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
             "capture" => capture::run(device, rest),
             "net" => net::run(&device()?, rest),
             "motion" => motion::run(&device()?, rest),
+            "clock" => clock::run(&device()?, rest),
             "bgtask" => bgtask::run(&device()?, rest),
             "documents" => documents::run(&device()?, rest),
             "translator" => translator::run(&device()?, rest),
@@ -116,6 +118,7 @@ fn run(mut args: Vec<String>) -> Result<()> {
     let wait = opt("--wait");
     let (xlabel, xvalue, xcontains, xcount) = (opt("--label"), opt("--value"), opt("--contains"), opt("--count"));
     // --marks [actionable]: the value is optional (after every opt(): the closure borrows args)
+    let shot = crate::x86sim_parts::args::need(&mut args, "--screenshot")?;
     let marks = match args.iter().position(|a| a == "--marks") {
         Some(i) => {
             args.remove(i);
@@ -170,6 +173,11 @@ fn run(mut args: Vec<String>) -> Result<()> {
                 }
             } else {
                 print!("{}", s.text());
+            }
+            if let Some(out) = shot {
+                let (png, w, h) = ax::screenshot_of(&inst, &s, inst.scale.round().max(1.0) as u32)?;
+                std::fs::write(&out, png)?;
+                eprintln!("{out} ({w}x{h})");
             }
             if !json && !compact {
                 eprintln!("({} elements, {} ms)", s.elements.len(), s.ms);

@@ -29,10 +29,25 @@ $SIM -O1 -o "$O/rawsvc.sim" "$S/rawsvc.c"
 PAUTH="-Xclang -target-feature -Xclang +pauth -mbranch-protection=standard -O1"
 $SIM $PAUTH -o "$O/pauth.sim" "$S/pauth.c"
 $MAC $PAUTH -o "$O/pauth.mac" "$S/pauth.c"
+# GitHub issue #846: jumps out of signal handlers, and the signal mask of setjmp / sigsetjmp
+$SIM -Wall -O1 -o "$O/sigjmp.sim" "$S/sigjmp.c"
+# a signal just before pause()
+$SIM -Wall -O1 -o "$O/sigpause.sim" "$S/sigpause.c"
+# a signal just before and inside every other blocking call
+$SIM -Wall -O1 -o "$O/sigblock.sim" "$S/sigblock.c"
+# GitHub issue #885: freeing out-of-line data in 16K pages takes no neighbour with it
+$SIM -Wall -O1 -o "$O/oolfree.sim" "$S/oolfree.c"
+# GitHub issue #730: file system compressed files (decmpfs) read back their data: libsimshim's stand-in here, APFS on
+# the Mac (decmpfs.mac, for comparison)
+$SIM -O1 -o "$O/decmpfs.sim" "$S/decmpfs.c" -lcompression
+$MAC -O1 -o "$O/decmpfs.mac" "$S/decmpfs.c" -lcompression
 # x86sim/dynarmic#7: a 4-byte invalidation inside a cached block that starts on the page before
 $SIM -O1 -o "$O/icreach.sim" "$S/icreach.c"
+# multiply-adds are rounded once (fused.mac: the Mac's answer)
+$SIM -Wall -O1 -o "$O/fused.sim" "$S/fused.c"
+$MAC -Wall -O1 -o "$O/fused.mac" "$S/fused.c"
 # probes that had no line here (built by hand from their headers' commands)
-for t in threadstack deadname forkstress sigmaskprobe fcntlprobe setattrprobe gheapzero dualbind usr1dfl kparity; do $SIM -O1 -o "$O/$t.sim" "$S/$t.c"; done
+for t in threadstack smallstack deadname forkstress sigmaskprobe fcntlprobe setattrprobe gheapzero dualbind usr1dfl kparity tsdorder; do $SIM -O1 -o "$O/$t.sim" "$S/$t.c"; done
 # GitHub issue #231: a hooking library that rewrites every image's symbol pointers, with libsimshim inserted (the same
 # source builds for tvOS and watchOS: -sdk appletvsimulator / watchsimulator)
 $SIM -o "$O/shimrebind.sim" "$S/shimrebind.c"
@@ -45,6 +60,8 @@ $SIM -o "$O/intrstack.sim" "$S/intrstack.c"
 $SIM -o "$O/getstaterun.sim" "$S/getstaterun.c"
 # and its native fault in dyld_sim's loader scan: images whose mach header is not a valid one (gcsuspend-lib.dylib too)
 $SIM -Wall -o "$O/dyldscan.sim" "$S/dyldscan.c"
+# dyld_sim's functions that libarm64jit replaces, compared with Apple's
+$SIM -Wall -o "$O/dyldfuncs.sim" "$S/dyldfuncs.c"
 # and its install race: a memory entry of a 16K unit holding 4K pages of other mappings leaves those alone
 $SIM -Wall -o "$O/memshare.sim" "$S/memshare.c"
 # GitHub issue #439: a memory entry over a ring whose data pages are remapped onto a mirror shares the data pages
@@ -58,8 +75,12 @@ $SIM -Wall -o "$O/machdup.sim" "$S/machdup.c"
 $SIM -Wall -o "$O/sigctxgc.sim" "$S/sigctxgc.c"
 # hw.cpufrequency answers as on Apple's simulator: ENOENT in an arm64 process, and a length query does not crash
 $SIM -Wall -o "$O/cpufreqprobe.sim" "$S/cpufreqprobe.c"
+# libobjc's hand-over of returned objects and its other thread-local variables: the retain counts each path leaves
+xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 -framework Foundation -o "$O/autorelret.sim" "$S/autorelret.m"
 # proc_pidinfo's platform and UUID of an arm64 program: its own, not arm64host's (installs failed with platform 1)
 $SIM -Wall -o "$O/procident.sim" "$S/procident.c"
+# xpcproxy_sim runs without the injected libraries, the program it becomes has them
+$SIM -Wall -o "$O/proxyinsert.sim" "$S/proxyinsert.c"
 xcrun -sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -mcpu=apple-m1 -O1 -o "$O/fp16x.sim" "$S/fp16x.c"
 for k in sim mac; do
   if [ $k = sim ]; then sdk=iphonesimulator; tgt=arm64-apple-ios17.0-simulator; else sdk=macosx; tgt=arm64-apple-macos14.0; fi

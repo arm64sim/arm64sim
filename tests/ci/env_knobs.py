@@ -113,7 +113,7 @@ def main():
     for k in new:
         path, n = undocumented[k][0]
         error(path, n, f"{k} is read here but documented nowhere: describe it in the docs/*.md that covers this area "
-                       f"(docs/USAGE.md for a user setting, docs/DEBUGGING.md for a diagnostic), x86sim.env.example or "
+                       f"(docs/reference/USAGE.md for a user setting, docs/reference/DEBUGGING.md for a diagnostic), x86sim.env.example or "
                        f"the CLI help (tools/launcher/core/src/bin/x86sim_parts/help.txt); a variable x86Sim sets only "
                        f"for its own child processes goes in docs/DEVELOPMENT.md's Internal variables")
     gone = sorted(known - set(undocumented))

@@ -127,10 +127,13 @@ class Gate(Base):
         a = self.dev("a")
         launcher, boot = self.holder(), self.holder()
         self.assertEqual(self.run_limits("gate", a, "--owner", str(launcher.pid), "--ttl", "120").returncode, 0)
+        since = self.claims()[os.path.realpath(a)]["since"]
         self.assertEqual(self.run_limits("gate", a, "--owner", str(boot.pid)).returncode, 0)
         claims = self.claims()
         self.assertEqual(claims[os.path.realpath(a)]["pid"], boot.pid)
         self.assertEqual(claims[os.path.realpath(a)]["ttl"], 0)
+        # its place among the phones that start together (they share the first one's GPU helper) stays
+        self.assertEqual(claims[os.path.realpath(a)]["since"], since)
 
     def test_claim_ends_with_its_owner(self):
         a, b = self.dev("a"), self.dev("b")

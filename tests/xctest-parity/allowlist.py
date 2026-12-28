@@ -1,5 +1,5 @@
 """x86Sim XCTest parity suite: the differences from Apple that are tolerated, each with its reason. Every entry must
-quote (doc) a phrase of docs/TESTING.md's "Differences from Xcode" section, where the difference is explained to users;
+quote (doc) a phrase of docs/reference/TESTING.md's "Differences from Xcode" section, where the difference is explained to users;
 parity.py refuses to run when one does not, and reports entries that matched nothing (stale: delete them).
 
 An entry matches a difference when all its given keys match:
@@ -11,7 +11,7 @@ An entry matches a difference when all its given keys match:
   apple      regex searched in Apple's value (console: the lines; JSON artifacts: the value as JSON, a string quoted)
   ours       regex searched in ours
   reason     why it can't (yet) match
-  doc        phrase of docs/TESTING.md it corresponds to
+  doc        phrase of docs/reference/TESTING.md it corresponds to
 """
 import fnmatch
 import re
@@ -235,7 +235,7 @@ def check_docs(path):
     flat = " ".join(sec.split())
     bad = [e["id"] for e in ENTRIES if " ".join(e["doc"].split()) not in flat]
     if bad:
-        raise SystemExit("allowlist entries whose doc phrase is not in docs/TESTING.md's Differences from Xcode: %s"
+        raise SystemExit("allowlist entries whose doc phrase is not in docs/reference/TESTING.md's Differences from Xcode: %s"
                          % ", ".join(bad))
     for e in ENTRIES:
         if not e.get("reason"):

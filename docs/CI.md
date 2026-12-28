@@ -1,8 +1,13 @@
 # x86Sim in CI
 
-x86Sim boots Apple's simulator runtimes on an x86-64 Linux machine, so UI tests and agents can run on Linux CI
-runners: no Mac, no KVM, no GPU. This page covers the GitHub Action, the same steps on GitLab CI and self-hosted
-runners, and what the machine needs.
+Run your UI tests, and your agents, on ordinary Linux CI runners: no Mac, no KVM, no GPU.
+
+- [What the machine needs](#what-the-machine-needs)
+- [GitHub Actions](#github-actions)
+- [GitLab CI and other systems](#gitlab-ci-and-other-systems)
+- [Self-hosted runners](#self-hosted-runners) (the best fit: everything is downloaded and prepared once)
+
+Tests run on simulators, which are lighter and support XCTest. [Retail devices](RETAIL.md) don't run XCTest.
 
 ## What the machine needs
 
@@ -10,8 +15,9 @@ runners, and what the machine needs.
 |---|---|
 | **OS** | x86-64 Linux with glibc 2.39 or newer (GitHub's `ubuntu-24.04`, Debian 13, Fedora 39+) |
 | **Kernel** | Linux 6.11 or newer recommended: older kernels lack `PROCMAP_QUERY`, and darlingserver then reads `/proc/<pid>/maps` for each memory lookup (boots run, slower). On Ubuntu 24.04 (6.8) install its HWE kernel, `linux-generic-hwe-24.04`. `x86sim check` warns when the kernel lacks it |
-| **Memory** | about 2.5-3 GB per booted device, plus the job's own needs. A 16 GB runner holds 3-4 devices; more with zram ([LIMITS.md](LIMITS.md#many-devices-on-one-host)) |
+| **Memory** | about 2.5-3 GB per booted device, plus the job's own needs. A 16 GB runner holds 3-4 devices; more with zram ([LIMITS.md](reference/LIMITS.md#many-devices-on-one-host)) |
 | **Disk** | about 45 GB free while the runtime unpacks, about 30 GB after; a device adds little on btrfs / XFS (reflinks), about 3 GB elsewhere (an erase reset there writes only what the device changed). On GitHub's hosted runners `/mnt` has the room, the home directory does not |
+| **inotify** | `fs.inotify.max_user_instances` of 70 per device or more; the kernel's default, 128, is too low for two booting at once ([LIMITS.md](reference/LIMITS.md#many-devices-on-one-host)) |
 | **CPU** | any x86-64 with SSE4.1, POPCNT and CX16; boots and the first pre-translation take longer on 2-4 cores |
 | **KVM** | not needed: x86Sim translates, it does not virtualize |
 | **GPU** | not needed: without one, Metal draws through lavapipe on the CPU (slower, the same pictures) |
@@ -72,7 +78,7 @@ self-hosted runner. The pre-translated code and the base device are a few GB, ke
 runtime, the model and the fidelity.
 
 Devices in the job: take one with `x86sim pool take --pool ci`, spread a test run over all of them with `x86sim test
---shards N --shard-pool ci` ([TESTING.md](TESTING.md#several-devices-at-once-shards)), or name one with `--phone`.
+--shards N --shard-pool ci` ([TESTING.md](reference/TESTING.md#several-devices-at-once-shards)), or name one with `--phone`.
 
 ## GitLab CI and other systems
 
@@ -107,7 +113,7 @@ ui-tests:
 ```
 
 In a container, Darling needs user namespaces or falls back to its nonroot mode (docker / podman: see
-[USAGE.md](USAGE.md#nixos-and-containers)). The script's other settings: `X86SIM_CI_RUNTIME`, `X86SIM_CI_MODEL`,
+[USAGE.md](reference/USAGE.md#nixos-and-containers)). The script's other settings: `X86SIM_CI_RUNTIME`, `X86SIM_CI_MODEL`,
 `X86SIM_CI_FIDELITY`, `X86SIM_CI_POOL`, `X86SIM_CI_BASE`, `X86SIM_CI_ENV`, `X86SIM_CI_BOOT_SECS` (the script's header
 lists them). `X86SIM_CI_DRY=1` prints the commands that would change something instead of running them.
 
@@ -120,7 +126,7 @@ The runtime, the pre-translated code and the base device are made once.
   devices get their caps and the host-wide limits ([LIMITS.md](LIMITS.md)) see every job's devices.
 - Several runners on one machine share the limits (`x86sim limits set X86SIM_MAX_DEVICES=6`); a boot at a limit waits
   or stops short, saying why.
-- Many devices: zram and a slower KSM scan let more fit ([LIMITS.md](LIMITS.md#many-devices-on-one-host)).
+- Many devices: zram and a slower KSM scan let more fit ([LIMITS.md](reference/LIMITS.md#many-devices-on-one-host)).
 - Clean up with the cleanup action (or `x86sim-ci.sh down --delete`) so stopped devices do not pile up.
 
 ## What has been run
